@@ -1,0 +1,15 @@
+# Runtime data (if PATFIXIT_HOME is pointed inside the repo)
+data/
+config/
+logs/
+backups/
+secrets/
+pre-restore_*/
+*.tar.gz
+*.env
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# PatFixIt tests. Uses a fake `docker` and a temporary folder: no real containers,
+# no changes outside that folder.   Run: bash tests/run.sh
+# shellcheck disable=SC2016  # snippets are expanded by the child shell, not here
+set -uo pipefail
+
+SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/patfixit.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+# FAKE_STATE_<app> sets an app's state, FAKE_CRASH names an app that keeps restarting.
+echo "docker $*" >> "$FAKE_LOG"
+app="${*: -1}"; app="${app#patfixit_}"; var="FAKE_STATE_${app//-/_}"
+case "$*" in
+    "compose version"*) exit 0 ;;
+    "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
+    *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
+    inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
+    logs*) echo "fatal: example crash" ;;
+esac
+exit 0
+STUB
+chmod +x "$TMP/bin/docker"
+
+pass=0; fail=0; n=0
+t() {  # t DESCRIPTION SNIPPET  (the snippet's exit code decides)
+    local out; n=$((n + 1))
+    if out=$(env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/docker.log" PATFIXIT_HOME="$TMP/home$n" PATFIXIT_IP=192.0.2.10 \
+        PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true SCRIPT="$SCRIPT" TMP="$TMP" \
+        bash -c 'source "$SCRIPT"; ensure_layout; load_config; detect_compose
+                 '"$2" 2>&1 < /dev/null); then
+        pass=$((pass + 1)); echo "ok   $1"
+    else
+        fail=$((fail + 1)); echo "FAIL $1"; printf '%s\n' "$out" | tail -n 8 | sed 's/^/       /'
+    fi
+}
+
+# --- deleting
+t "purge '' keeps every app's data"        'deploy_many ntfy; ! remove_app "" purge && [[ -d $DATA/ntfy ]]'
+t "purge ../backups keeps backups"         'touch "$BACKUP/x"; ! remove_app ../backups purge && [[ -f $BACKUP/x ]]'
+t "purge .. reports failure"               '! remove_app .. purge'
+t "purge deletes only the named app"       'deploy_many ntfy dozzle; remove_app ntfy purge; [[ ! -e $DATA/ntfy && -d $DATA/dozzle ]]'
+t "remove keeps data, purge works after"   'deploy_many ntfy; remove_app ntfy && [[ -d $DATA/ntfy ]] && remove_app ntfy purge && [[ ! -e $DATA/ntfy ]]'
+t "remove with one bad name does nothing"  'deploy_many ntfy; ! remove_many purge ntfy nope && [[ -d $DATA/ntfy ]]'
+for bad in / /etc /root /home/../etc relative/path "/tmp/a b"; do
+    t "PATFIXIT_HOME='$bad' is refused"    '! (BASE="'"$bad"'"; validate_base)'
+done
+t "normal PATFIXIT_HOME is accepted"       '(BASE=/opt/patfixit; validate_base)'
+
+# --- deploying
+t "every app gets a valid compose file"    'for a in "${APP_ORDER[@]}"; do mkdir -p "$DATA/$a"; write_compose "$a" 0.0.0.0 1234 "$DATA/$a"; done
+                                            python3 -c "import yaml,glob,sys; f=glob.glob(sys.argv[1]+\"/*/docker-compose.yml\"); [yaml.safe_load(open(x))[\"services\"] for x in f]; assert len(f)==int(sys.argv[2])" "$DATA" "${#APP_ORDER[@]}"'
+t "paperless brings redis, redis first"    'deploy_many paperless; [[ "$(deployed_apps | xargs)" == "redis paperless" ]]'
+t "running redis is left alone"            'deploy_many redis; [[ "$(with_needed_apps paperless | xargs)" == paperless ]]'
+t "no duplicates when both are picked"     '[[ "$(with_needed_apps paperless redis ntfy | xargs)" == "redis paperless ntfy" ]]'
+t "typo deploys nothing"                   '! deploy_many ntfy jellyfim && [[ ! -s $APPS_FILE ]]'
+t "crash loop is reported as a failure"    'export FAKE_CRASH=ntfy; ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"keeps crashing"*"example crash"* ]]'
+t "hand edits survive a redeploy"          'deploy_many scrutiny; echo "# c" >> $DATA/scrutiny/docker-compose.yml; sed -i "s/SYS_RAWIO/SYS_ADMIN/" $DATA/scrutiny/docker-compose.yml
+                                            deploy_many scrutiny; grep -q SYS_ADMIN $DATA/scrutiny/docker-compose.yml.bak-*'
+t "unchanged redeploy leaves no backup"    'deploy_many ntfy; deploy_many ntfy; [[ $(ls $DATA/ntfy | wc -l) -eq 1 ]]'
+t "port stays the same on redeploy"        'deploy_many ntfy; a=$(app_port_of ntfy); deploy_many ntfy; [[ $a == "$(app_port_of ntfy)" ]]'
+t "watchtower: API version on Docker 29"   'FAKE_MINAPI=1.44 app_env watchtower - | grep -q "DOCKER_API_VERSION: \"1.44\""'
+t "watchtower: untouched on older Docker"  '! app_env watchtower - | grep -q DOCKER_API_VERSION'
+
+t "activepieces runs without Redis/Postgres" 'mkdir -p $DATA/activepieces; write_compose activepieces 0.0.0.0 8032 $DATA/activepieces
+                                            grep -q "AP_DB_TYPE: \"PGLITE\"" $DATA/activepieces/docker-compose.yml && grep -q "AP_REDIS_TYPE: \"MEMORY\"" $DATA/activepieces/docker-compose.yml'
+t "immich gets its database, redis and ML" 'mkdir -p $DATA/immich; write_compose immich 0.0.0.0 2283 $DATA/immich
+                                            python3 -c "import yaml,sys; c=yaml.safe_load(open(sys.argv[1])); s=c[\"services\"]
+assert sorted(s)==[\"immich\",\"immich-db\",\"immich-ml\",\"immich-redis\"]
+e=s[\"immich\"][\"environment\"]; assert e[\"DB_HOSTNAME\"]==\"immich-db\" and e[\"DB_PASSWORD\"]==s[\"immich-db\"][\"environment\"][\"POSTGRES_PASSWORD\"]
+assert s[\"immich\"][\"container_name\"]==\"patfixit_immich\" and \"immich_internal\" in c[\"networks\"]
+assert s[\"immich-db\"][\"networks\"]==[\"immich_internal\"]" $DATA/immich/docker-compose.yml'
+t "PUID 0 is replaced and saved"           'printf "PUID=0\nPGID=0\n" >> "$ENV_FILE"; load_config 2>/dev/null; [[ $PUID != 0 && $PGID != 0 ]] && grep -q "^PUID=$PUID$" "$ENV_FILE"'
+t "new settings never use root"            '[[ $PUID != 0 && $PGID != 0 ]]'
+t "filebrowser folders belong to PUID"     'd=$DATA/filebrowser; mkdir -p $d; app_prepare_dirs filebrowser $d; write_compose filebrowser 0.0.0.0 8031 $d
+                                            [[ $(stat -c %u $d/config) == "$PUID" ]] && grep -q "user: \"$PUID:$PGID\"" $d/docker-compose.yml'
+t "mongodb: x86 without AVX gets 4.4"      'host_arch() { echo x86_64; }; cpu_flags() { echo "fpu sse2 sse4_2"; }; [[ $(mongo_image 2>/dev/null) == mongo:4.4 ]]'
+t "mongodb: x86 with AVX gets latest"      'host_arch() { echo x86_64; }; cpu_flags() { echo "fpu avx avx2"; }; [[ $(mongo_image) == mongo:latest ]]'
+t "mongodb: Raspberry Pi 4 gets 4.4.18"    'host_arch() { echo aarch64; }; cpu_flags() { echo "fp asimd evtstrm crc32 cpuid"; }; [[ $(mongo_image 2>/dev/null) == mongo:4.4.18 ]]'
+t "mongodb: Raspberry Pi 5 gets latest"    'host_arch() { echo aarch64; }; cpu_flags() { echo "fp asimd atomics fphp dcpop asimddp"; }; [[ $(mongo_image) == mongo:latest ]]'
+t "homarr: new installs get 1.x"           'mkdir -p $DATA/homarr; write_compose homarr 0.0.0.0 8004 $DATA/homarr; f=$DATA/homarr/docker-compose.yml
+                                            grep -q homarr-labs/homarr $f && grep -q SECRET_ENCRYPTION_KEY $f && grep -q ":/appdata" $f'
+t "homarr: 0.x installs are kept as 0.x"   'mkdir -p $DATA/homarr; echo "    image: ghcr.io/ajnart/homarr:latest" > $DATA/homarr/docker-compose.yml
+                                            write_compose homarr 0.0.0.0 8004 $DATA/homarr 2>/dev/null; f=$DATA/homarr/docker-compose.yml
+                                            grep -q ajnart/homarr $f && grep -q /app/data/configs $f && ! grep -q SECRET_ENCRYPTION_KEY $f'
+
+# --- backups
+t "backup is created and verifies"         'deploy_many ntfy; backup_now && verify_backup && [[ -z "$(find "$BACKUP" -name "*.partial")" ]]'
+t "damaged backup is detected"             'backup_now; f=$(list_backups); truncate -s 60 "$BACKUP/$f"; ! verify_backup'
+t "archive without our folders is refused" 'tar -czf "$BACKUP/other.tar.gz" -C / etc/hostname; ! verify_backup other.tar.gz'
+t "failed backup keeps old ones"           'KEEP_BACKUPS=1; backup_now; old=$(list_backups); rm -rf "$SECRETS"; ! backup_now; [[ "$(list_backups)" == "$old" ]]'
+t "restoring a damaged file changes nothing" 'deploy_many ntfy; echo junk > "$BACKUP/bad.tar.gz"; ! restore_backup bad.tar.gz && [[ -d $DATA/ntfy ]] && ! ls -d "$BASE"/pre-restore_*'
+t "restore brings data back"               'deploy_many ntfy; echo one > $DATA/ntfy/f; backup_now; echo two > $DATA/ntfy/f
+                                            restore_backup "$(list_backups)"; [[ $(cat $DATA/ntfy/f) == one && $(cat "$BASE"/pre-restore_*/data/ntfy/f) == two ]]'
+t "nightly script backs up and rotates"    'KEEP_BACKUPS=2; nightly_backup_script > "$TMP/nightly"; for _ in 1 2 3; do bash "$TMP/nightly" || exit 1; sleep 1; done; [[ $(list_backups | wc -l) -eq 2 ]]'
+t "nightly script fails without data loss" 'nightly_backup_script > "$TMP/nightly"; bash "$TMP/nightly"; rm -rf "$SECRETS"; ! bash "$TMP/nightly" && [[ $(list_backups | wc -l) -eq 1 ]]'
+
+# --- status, config, updates
+t "health fails when an app is down"       'deploy_many ntfy; export FAKE_STATE_ntfy=restarting; out=$(health_report); [[ $? -eq 1 && "$out" == *"ntfy: restarting"* ]]'
+t "unhealthy and missing are recognised"   'export FAKE_STATE_a="running unhealthy" FAKE_STATE_b=missing; [[ $(app_state a) == unhealthy && $(app_state b) == missing ]]'
+t "bad settings fall back safely"          'printf "KEEP_BACKUPS=0\nMEM_LIMIT=lots\n" >> "$ENV_FILE"; load_config; [[ $KEEP_BACKUPS == 7 && $MEM_LIMIT == 2g ]]'
+t "broken settings file stops the script"  'echo "TZ=\"oops" >> "$ENV_FILE"; ! (load_config)'
+t "unknown command exits non-zero"         '! bash "$SCRIPT" frobnicate'
+t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
+
+echo; echo "$pass passed, $fail failed"
+[[ $fail -eq 0 ]]

@@ -1,0 +1,92 @@
+# Changelog
+
+## 19.2.0
+
+### Upgrading
+- Redeploy the apps that were failing: `sudo ./patfixit.sh deploy activepieces filebrowser filerise immich mongodb`
+- If `config/patfixit.env` has `PUID=0` or `PGID=0` (PatFixIt run from a root login), it's changed to a normal user on the next start. Redeploy apps afterwards so they pick it up.
+- Homarr 0.x installs are left on 0.x. To move to 1.x: `sudo ./patfixit.sh remove homarr && sudo mv ~/patfixit/data/homarr ~/patfixit/data/homarr-0.x && sudo ./patfixit.sh deploy homarr`, then import the old `configs` folder in Homarr's setup screen.
+- Immich now stores photos in `data/immich/library` (Immich 2+ uses `/data`). The old `data/immich/upload` folder isn't used.
+
+### Fixed
+- Activepieces wouldn't start ("Host is required"): it looked for a Redis server. It now uses its built-in database and queue
+- Immich crashed with "getaddrinfo EAI_AGAIN database": it was deployed without its database. It now gets Postgres, Redis and machine learning, on a network of their own
+- FileRise wouldn't start ("Apache … running as root") and other apps ran as root when PatFixIt was run from a root login: `PUID`/`PGID` were 0. They now default to the first normal user, and 0 is replaced
+- Filebrowser crash-looped ("can't create '/config/settings.json'"): Filebrowser 2.33+ runs as a normal user, and its folders belonged to root
+- MongoDB crashed with "Illegal instruction" on CPUs without AVX, including Proxmox VMs with the default CPU type and the Raspberry Pi 4. It now falls back to MongoDB 4.4 there and says so
+- A port in use could occasionally be reported as free, and the docker group check could fail, because of `grep -q` in a pipeline
+
+### Changed
+- New Homarr installs get Homarr 1.x (`ghcr.io/homarr-labs/homarr`). 0.x adds every app imported from Docker as `http://localhost:<port>` and is archived; 1.x asks for your server's address
+
+## 19.1.0
+
+### Upgrading
+- Already using nightly backups? Run Backup & Recovery → *Set up nightly backups* once to install the safer nightly script.
+- Already using Watchtower on Docker 29+? Run `sudo ./patfixit.sh deploy watchtower` so it can talk to Docker again.
+- `health` now exits with code 1 when an app is down or 10 GB or less is free, and `purge`/`restore` ask for confirmation in a terminal. Scripts and cron jobs are not asked.
+
+### Fixed
+- `purge ""` deleted every app's data, and `purge ../backups` deleted all backups. Only apps PatFixIt deployed can be removed now
+- `PATFIXIT_HOME` could be set to a system folder or your home folder, which Uninstall would then delete
+- Apps stuck in a crash loop were reported as deployed and healthy. Each new app is now watched for 6 seconds, and its log is shown if it crashes
+- Logs, status, help and other text windows were blank in a standard 80×24 terminal
+- Paperless was deployed without Redis everywhere except the wizard
+- Redeploying an app silently discarded edits to its compose file. The previous version is now kept as `docker-compose.yml.bak-<date>`
+- Watchtower couldn't connect to Docker 29+
+- A damaged archive was only noticed after a restore had stopped your apps and moved your data
+- Restoring on another machine could change file ownership
+- The menu wouldn't open with less than 10 GB free, so you couldn't use it to free up space
+- Cancelling the wizard's app list continued to the next step
+- Updates were reported as successful even when some apps failed
+- A typo in `deploy` was only reported after installing Docker
+- Invalid `KEEP_BACKUPS` or `MEM_LIMIT` settings, and syntax errors in the settings file, are now caught
+
+### Added
+- `verify-backup` command and menu item. New backups, including nightly ones, are checked before older ones are deleted
+- `remove` and `purge` accept several apps
+- `NO_COLOR` and `PATFIXIT_STARTUP_WAIT` settings
+- Test suite (`tests/run.sh`), run by GitHub Actions
+
+### Changed
+- Menus and text windows fit the terminal, from small SSH windows to large screens
+- "No" is preselected for purge, restore, clean-up, deleting backups and uninstall
+- Docker clean-up says that it affects the whole server, not only PatFixIt
+- The Docker Compose download is checked against its published checksum
+- README: added updating, troubleshooting, backup checks, and notes on Homarr and Watchtower
+- GitHub Actions: read-only permissions, newer checkout action, and one run per pull request update instead of two
+
+## 19.0.0
+
+### Removed
+- Traefik reverse proxy (and its SSL/self-signed certificate handling and port-conflict logic for 80/443/8080)
+- Jump Server (Ubuntu Desktop + xRDP + `Administrator`/`Password1` account)
+- Prometheus, Netdata and Node Exporter (Node Exporter only fed Prometheus)
+- "Security & VPN Setup" menu (UFW/Fail2ban hardening, WireGuard, SSL)
+- "Cloudflare & Networking" menu (Cloudflare Tunnel, Speedtest, AdGuard)
+- Background watchdog — Docker's `restart: unless-stopped` already restarts crashed apps
+- Unused `MASTER_PASS` setting
+
+### Added
+- Single app catalog — every menu, category and the CLI read from one list
+- Command-line mode: `deploy`, `deploy-all`, `remove`, `purge`, `status`, `backup`, `restore`, `update`, `health`, `list`
+- "Choose Apps to Deploy" checklist (the wizard's "Custom" option previously called a function that didn't exist)
+- Persistent data folders for every app (previously most apps lost their data on update)
+- Generated random passwords stored in `secrets/credentials.env` instead of `patfixit123` / `admin`
+- Databases bound to `127.0.0.1` by default
+- Restore keeps your current data in `pre-restore_<date>/` instead of deleting it
+- Settings for bind address, memory limit and backup retention
+- GitHub Actions ShellCheck workflow
+
+### Fixed
+- Script exited on the first app because `((count++))` returns non-zero under `set -e`
+- `secrets/` directory was `chmod 600`, making it unusable
+- Menu options for single apps passed literal `\n`, producing broken compose files
+- IP detection read the wrong field from `ip route get`
+- Ports were bound to the detected IP, breaking apps whenever the IP changed
+- Nightly backup script hard-coded `/root/patfixit` and appended duplicate cron entries
+- Docker cleanup used `--volumes`, which could delete data
+- `ntfy`, `rustdesk`, `homepage`, `glances` and `watchtower` were missing the command, environment or Docker socket they need to start
+- Immich container port (2283), Portainer/Dozzle/Watchtower Docker socket access
+- Fake health checks (`|| exit 0` always reported healthy) removed
+- Obsolete `version:` key removed from compose files

@@ -1,0 +1,1551 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  PatFixIt — one-script self-hosted homelab manager
+#
+#  Deploys and manages 30+ self-hosted apps with Docker Compose, from an
+#  interactive menu or straight from the command line.
+#
+#  Usage:   sudo ./patfixit.sh            (interactive menu)
+#           sudo ./patfixit.sh help       (all commands)
+#
+#  License: MIT — see LICENSE
+# ==============================================================================
+
+# No `set -e`: this is an interactive tool, and errors are handled where they
+# happen so one failed app never kills the whole menu.
+set -Euo pipefail
+
+readonly VERSION="19.2.0"
+
+# ========================= COLORS =========================
+if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'
+    CYAN=$'\033[0;36m'; BOLD=$'\033[1m'; NC=$'\033[0m'
+else
+    RED=""; GREEN=""; YELLOW=""; CYAN=""; BOLD=""; NC=""
+fi
+
+# ========================= PATHS & DEFAULTS =========================
+REAL_USER="${SUDO_USER:-${USER:-root}}"
+HOME_DIR="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6)"
+[[ -n "$HOME_DIR" ]] || HOME_DIR="/root"
+
+BASE="${PATFIXIT_HOME:-$HOME_DIR/patfixit}"
+DATA="$BASE/data"
+CFG="$BASE/config"
+LOG_DIR="$BASE/logs"
+BACKUP="$BASE/backups"
+SECRETS="$BASE/secrets"
+
+ENV_FILE="$CFG/patfixit.env"      # user-editable settings
+APPS_FILE="$CFG/apps.map"         # "name port" for every deployed app
+PORTS_FILE="$CFG/ports.map"       # "name:port" reserved host ports
+CREDS_FILE="$SECRETS/credentials.env"
+LOG_FILE="$LOG_DIR/patfixit.log"
+
+NETWORK="patfixit_net"
+NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+STARTUP_WAIT="${PATFIXIT_STARTUP_WAIT:-6}"   # seconds to watch a new container for crashes
+[[ "$STARTUP_WAIT" =~ ^[0-9]+$ ]] || STARTUP_WAIT=6
+COMPOSE=()
+
+SERVER_IP=""; NETWORK_TYPE=""
+# Defaults, overridden by $ENV_FILE
+TZ="UTC"; PUID=1000; PGID=1000
+BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
+SERVER_IP_OVERRIDE=""
+
+# ========================= LOGGING =========================
+_log() {
+    local color=$1; shift
+    local line; line="$(date '+%F %T') | $*"
+    printf '%s%s%s\n' "$color" "$line" "$NC" >&2
+    if [[ -d "$LOG_DIR" ]]; then printf '%s\n' "$line" >> "$LOG_FILE"; fi
+}
+log()   { _log "$GREEN"  "$@"; }
+info()  { _log "$CYAN"   "$@"; }
+warn()  { _log "$YELLOW" "$@"; }
+error() { _log "$RED"    "$@"; }
+die()   { error "$@"; exit 1; }
+
+pause() {
+    [[ "$NON_INTERACTIVE" == "true" ]] && return 0
+    read -rp "Press Enter to continue..." _ || true
+}
+
+require_root() {
+    [[ $EUID -eq 0 ]] || die "⛔ PatFixIt needs root. Run: sudo $0 ${*:-}"
+}
+
+ask_tty() {  # ask_tty QUESTION -> for destructive CLI commands; scripts and cron are not asked
+    [[ "$NON_INTERACTIVE" == "true" || ! -t 0 ]] && return 0
+    local reply
+    read -rp "$1 [y/N] " reply || return 1
+    [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+validate_base() {  # PATFIXIT_HOME gets deleted on uninstall, so never accept a system folder
+    local path
+    [[ "$BASE" == /* ]] || die "PATFIXIT_HOME must be an absolute path (got: $BASE)"
+    [[ "$BASE" =~ ^[A-Za-z0-9/._@+-]+$ ]] || die "PATFIXIT_HOME can't contain spaces or special characters (got: $BASE)"
+    path=$(realpath -m -- "$BASE") || die "Can't resolve PATFIXIT_HOME: $BASE"
+    case "$path" in
+        /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/usr/local|/var|/var/lib)
+            die "PATFIXIT_HOME can't be $path — use a folder of its own, e.g. /opt/patfixit" ;;
+    esac
+    [[ "$path" != "$(realpath -m -- "$HOME_DIR")" ]] || die "PATFIXIT_HOME can't be your home folder — use e.g. $HOME_DIR/patfixit"
+}
+
+# ========================= APP CATALOG =========================
+# One place to add, remove or change an app. Everything else reads from here.
+declare -A APP_IMAGE=() APP_PORT=() APP_INTERNAL=() APP_CAT=() APP_DESC=()
+APP_ORDER=()
+
+# app  NAME  IMAGE  HOST_PORT  CONTAINER_PORT  CATEGORY  DESCRIPTION
+# Use "-" as ports for apps with no web UI.
+app() {
+    APP_ORDER+=("$1")
+    APP_IMAGE[$1]=$2; APP_PORT[$1]=$3; APP_INTERNAL[$1]=$4
+    APP_CAT[$1]=$5;   APP_DESC[$1]=$6
+}
+
+# Dashboards & management
+app homarr        ghcr.io/homarr-labs/homarr:latest                 8004  7575  dashboards    "Homelab start page"
+app portainer     portainer/portainer-ce:latest                     9000  9000  dashboards    "Docker management UI"
+app yacht         selfhostedpro/yacht:latest                        8001  8000  dashboards    "Docker web UI"
+app dockhand      fnsys/dockhand:latest                             3010  3000  dashboards    "Docker web UI"
+app homepage      ghcr.io/gethomepage/homepage:latest               3003  3000  dashboards    "YAML-configured dashboard"
+# Monitoring
+app dozzle        amir20/dozzle:latest                              8888  8080  monitoring    "Live container logs"
+app uptime-kuma   louislam/uptime-kuma:1                            3001  3001  monitoring    "Uptime monitoring"
+app glances       nicolargo/glances:latest                          61208 61208 monitoring    "System monitor"
+app beszel        henrygd/beszel:latest                             8090  8090  monitoring    "Lightweight server monitoring"
+app scrutiny      ghcr.io/analogj/scrutiny:master-omnibus           8086  8080  monitoring    "Disk S.M.A.R.T. monitoring"
+# Security apps
+app vaultwarden   vaultwarden/server:latest                         8012  80    security      "Password manager (needs HTTPS)"
+app wazuh         wazuh/wazuh-manager:latest                        1515  1515  security      "Wazuh manager (agent enrollment)"
+# Files
+app filebrowser   filebrowser/filebrowser:latest                    8031  80    files         "Web file manager"
+app filerise      error311/filerise-docker:latest                   3005  80    files         "File sharing"
+app nextcloud     nextcloud:latest                                  8006  80    files         "Cloud storage suite"
+app paperless     ghcr.io/paperless-ngx/paperless-ngx:latest        8010  8000  files         "Documents (needs redis)"
+# Media
+app jellyfin      jellyfin/jellyfin:latest                          8096  8096  media         "Movies & TV"
+app navidrome     deluan/navidrome:latest                           4533  4533  media         "Music streaming"
+app immich        ghcr.io/immich-app/immich-server:release          2283  2283  media         "Photos (with its own database, Redis and ML)"
+# Tools
+app it-tools      corentinth/it-tools:latest                        8085  80    tools         "Developer utilities"
+app stirling-pdf  stirlingtools/stirling-pdf:latest                 8088  8080  tools         "PDF toolbox"
+app termix        ghcr.io/lukegus/termix:latest                     9292  8080  tools         "Web SSH terminal"
+# Automation
+app homeassistant ghcr.io/home-assistant/home-assistant:stable      8123  8123  automation    "Home automation"
+app activepieces  activepieces/activepieces:latest                  8032  80    automation    "Workflow automation"
+# Communication
+app ntfy          binwiederhier/ntfy:latest                         8087  80    communication "Push notifications"
+app rustdesk      rustdesk/rustdesk-server:latest                   21116 21116 communication "Remote desktop ID server (hbbs)"
+# Maintenance
+app watchtower    containrrr/watchtower:latest                      -     -     maintenance   "Nightly automatic image updates"
+# Metrics (optional extras)
+app grafana       grafana/grafana:latest                            3000  3000  metrics       "Dashboards & graphs"
+app cadvisor      gcr.io/cadvisor/cadvisor:latest                   8080  8080  metrics       "Per-container resource usage"
+# Databases (bound to 127.0.0.1 by default)
+app postgres      postgres:16-alpine                                5432  5432  databases     "PostgreSQL"
+app mariadb       mariadb:lts                                       3306  3306  databases     "MariaDB"
+app redis         redis:alpine                                      6379  6379  databases     "Redis"
+app mongodb       mongo:latest                                      27017 27017 databases     "MongoDB"
+# Backup
+app duplicati     lscr.io/linuxserver/duplicati:latest              8200  8200  backup        "Backup UI (to cloud/NAS)"
+
+# Apps that can't work without another app. Added automatically on deploy.
+declare -A APP_NEEDS=([paperless]="redis")
+
+# Images that change with the host or with what's already installed
+HOMARR_LEGACY_IMAGE="ghcr.io/ajnart/homarr:latest"   # 0.x, archived; kept only for existing installs
+IMMICH_ML_IMAGE="ghcr.io/immich-app/immich-machine-learning:release"
+IMMICH_REDIS_IMAGE="docker.io/valkey/valkey:9"
+IMMICH_DB_IMAGE="ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
+HOMARR_LEGACY=false   # set by write_compose for the homarr app
+
+host_arch() { uname -m; }
+cpu_flags() { awk -F: '/^(flags|Features)/ {print $2; exit}' /proc/cpuinfo 2>/dev/null; }
+
+mongo_image() {  # MongoDB 5+ needs AVX (x86) or ARMv8.2 (ARM, e.g. not a Pi 4) and crashes with "Illegal instruction" without it
+    local flags; flags=" $(cpu_flags) "
+    case "$(host_arch)" in
+        x86_64|amd64)
+            [[ "$flags" == *" avx "* ]] && { echo "${APP_IMAGE[mongodb]}"; return; }
+            warn "⚠️ This CPU has no AVX, which MongoDB 5+ needs — using mongo:4.4 (no longer updated)."
+            warn "   On a Proxmox VM, set the CPU type to 'host' to get AVX, then redeploy mongodb."
+            echo "mongo:4.4" ;;
+        aarch64|arm64)
+            [[ "$flags" == *" atomics "* && "$flags" == *" dcpop "* ]] && { echo "${APP_IMAGE[mongodb]}"; return; }
+            warn "⚠️ This CPU is older than ARMv8.2 (e.g. Raspberry Pi 4), which MongoDB 5+ needs — using mongo:4.4.18."
+            echo "mongo:4.4.18" ;;
+        *)  echo "${APP_IMAGE[mongodb]}" ;;
+    esac
+}
+
+homarr_is_legacy() {  # homarr_is_legacy DIR -> an existing Homarr 0.x install, which 1.x can't read
+    [[ -f "$1/docker-compose.yml" ]] && grep -q 'ajnart/homarr' "$1/docker-compose.yml" && [[ ! -d "$1/appdata" ]]
+}
+
+app_image() {  # app_image NAME -> image to deploy on this host
+    case "$1" in
+        mongodb) mongo_image ;;
+        homarr)  if [[ "$HOMARR_LEGACY" == true ]]; then echo "$HOMARR_LEGACY_IMAGE"; else echo "${APP_IMAGE[homarr]}"; fi ;;
+        *)       echo "${APP_IMAGE[$1]}" ;;
+    esac
+}
+
+CORE_CATEGORIES=(dashboards monitoring security files media tools automation communication maintenance)
+declare -A CAT_LABEL=(
+    [dashboards]="Dashboards & Management"
+    [monitoring]="Monitoring"
+    [security]="Security apps (Vaultwarden, Wazuh)"
+    [files]="File Management"
+    [media]="Media Servers"
+    [tools]="Developer Tools"
+    [automation]="Automation"
+    [communication]="Communication"
+    [maintenance]="Maintenance"
+    [metrics]="Metrics (Grafana + cAdvisor)"
+    [databases]="Databases"
+    [backup]="Backup"
+)
+
+apps_in() {  # apps_in CATEGORY... -> prints app names
+    local name cat
+    for name in "${APP_ORDER[@]}"; do
+        for cat in "$@"; do
+            [[ "${APP_CAT[$name]}" == "$cat" ]] && { echo "$name"; break; }
+        done
+    done
+}
+
+is_known_app() { [[ -n "${1:-}" && -n "${APP_IMAGE[$1]:-}" ]]; }
+
+is_managed_app() {  # deployed now, or removed with its data kept. Guards every rm -rf "$DATA/<name>"
+    [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
+    [[ -n "$(app_port_of "$1")" || -f "$DATA/$1/docker-compose.yml" ]]
+}
+
+check_app_names() {  # check_app_names APP... -> reports every unknown name at once
+    local name bad=()
+    for name in "$@"; do is_known_app "$name" || bad+=("'$name'"); done
+    [[ ${#bad[@]} -eq 0 ]] || { error "❌ Unknown app: ${bad[*]} (see: $0 list)"; return 1; }
+}
+
+with_needed_apps() {  # with_needed_apps APP... -> the same apps, with requirements first
+    local name need
+    local -A seen=()
+    for name in "$@"; do
+        for need in ${APP_NEEDS[$name]:-}; do
+            [[ -n "${seen[$need]:-}" ]] && continue
+            # Already running and not asked for: leave it alone
+            if [[ " $* " != *" $need "* && -n "$(app_port_of "$need")" ]]; then continue; fi
+            seen[$need]=1; echo "$need"
+        done
+        [[ -n "${seen[$name]:-}" ]] || { seen[$name]=1; echo "$name"; }
+    done
+}
+
+# ========================= PER-APP SETTINGS =========================
+# Extra environment variables (printed as compose map entries).
+env_line() { printf '      %s: "%s"\n' "$1" "$2"; }
+
+app_env() {
+    local name=$1 port=$2
+    case "$name" in
+        glances)      env_line GLANCES_OPT "-w" ;;
+        homepage)     env_line HOMEPAGE_ALLOWED_HOSTS "*" ;;
+        paperless)
+            env_line PAPERLESS_REDIS "redis://patfixit_redis:6379"
+            env_line PAPERLESS_SECRET_KEY "$(get_secret PAPERLESS_SECRET_KEY 32)"
+            env_line USERMAP_UID "$PUID"
+            env_line USERMAP_GID "$PGID" ;;
+        homarr)
+            [[ "$HOMARR_LEGACY" == true ]] || env_line SECRET_ENCRYPTION_KEY "$(get_secret HOMARR_SECRET_ENCRYPTION_KEY 32)" ;;
+        activepieces)
+            # Single-container mode: embedded Postgres (PGLite) and in-process queue, no Redis needed
+            env_line AP_DB_TYPE "PGLITE"
+            env_line AP_REDIS_TYPE "MEMORY"
+            env_line AP_ENCRYPTION_KEY "$(get_secret AP_ENCRYPTION_KEY 16)"
+            env_line AP_JWT_SECRET "$(get_secret AP_JWT_SECRET 32)"
+            env_line AP_FRONTEND_URL "http://$SERVER_IP:$port" ;;
+        watchtower)
+            env_line WATCHTOWER_CLEANUP "true"
+            env_line WATCHTOWER_SCHEDULE "0 0 4 * * *"
+            # Watchtower asks for API 1.25, which Docker 29+ rejects. Use the oldest it accepts.
+            local api; api=$(docker version --format '{{.Server.MinAPIVersion}}' 2>/dev/null)
+            if [[ "$api" =~ ^1\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > 25 )); then env_line DOCKER_API_VERSION "$api"; fi ;;
+        grafana)      env_line GF_SECURITY_ADMIN_PASSWORD "$(get_secret GRAFANA_ADMIN_PASSWORD)" ;;
+        postgres)
+            env_line POSTGRES_PASSWORD "$(get_secret POSTGRES_PASSWORD)"
+            env_line POSTGRES_DB "patfixit" ;;
+        mariadb)
+            env_line MARIADB_ROOT_PASSWORD "$(get_secret MARIADB_ROOT_PASSWORD)"
+            env_line MARIADB_DATABASE "patfixit" ;;
+        mongodb)
+            env_line MONGO_INITDB_ROOT_USERNAME "admin"
+            env_line MONGO_INITDB_ROOT_PASSWORD "$(get_secret MONGODB_ROOT_PASSWORD)" ;;
+        duplicati)    env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)" ;;
+    esac
+}
+
+# Volumes, commands and other service options. Every app keeps its data in
+# $DATA/<app>/ so it survives updates and is included in backups.
+vols() { echo "    volumes:"; local v; for v in "$@"; do printf '      - %s\n' "$v"; done; }
+
+app_opts() {
+    local name=$1 d=$2
+    local sock="/var/run/docker.sock:/var/run/docker.sock"
+
+    case "$name" in
+        homarr)       if [[ "$HOMARR_LEGACY" == true ]]; then vols "$sock:ro" "$d/configs:/app/data/configs" "$d/icons:/app/public/icons" "$d/data:/data"
+                      else vols "$sock:ro" "$d/appdata:/appdata"; fi ;;
+        portainer)    vols "$sock" "$d/data:/data" ;;
+        yacht)        vols "$sock" "$d/config:/config" ;;
+        dockhand)     vols "$sock" "$d/data:/app/data" ;;
+        homepage)     vols "$sock:ro" "$d/config:/app/config" ;;
+        dozzle)       vols "$sock:ro" ;;
+        uptime-kuma)  vols "$d/data:/app/data" ;;
+        glances)      echo "    pid: host"; vols "$sock:ro" ;;
+        beszel)       vols "$d/data:/beszel_data" ;;
+        scrutiny)
+            echo "    cap_add: [SYS_RAWIO]"
+            vols "/run/udev:/run/udev:ro" "$d/config:/opt/scrutiny/config" "$d/influxdb:/opt/scrutiny/influxdb" ;;
+        vaultwarden)  vols "$d/data:/data" ;;
+        filebrowser)  echo "    user: \"$PUID:$PGID\""; vols "$d/srv:/srv" "$d/database:/database" "$d/config:/config" ;;
+        filerise)     vols "$d/uploads:/var/www/uploads" "$d/users:/var/www/users" "$d/metadata:/var/www/metadata" ;;
+        nextcloud)    vols "$d/html:/var/www/html" ;;
+        paperless)    vols "$d/data:/usr/src/paperless/data" "$d/media:/usr/src/paperless/media" "$d/consume:/usr/src/paperless/consume" ;;
+        jellyfin)     vols "$d/config:/config" "$d/cache:/cache" "$d/media:/media" ;;
+        navidrome)    vols "$d/data:/data" "$d/music:/music:ro" ;;
+        stirling-pdf) vols "$d/configs:/configs" ;;
+        termix)       vols "$d/data:/app/data" ;;
+        homeassistant) vols "$d/config:/config" "/etc/localtime:/etc/localtime:ro" ;;
+        activepieces) vols "$d/data:/root/.activepieces" ;;
+        ntfy)         echo "    command: serve"; vols "$d/cache:/var/cache/ntfy" "$d/etc:/etc/ntfy" ;;
+        rustdesk)     echo "    command: hbbs"; vols "$d/data:/root" ;;
+        watchtower)   vols "$sock" ;;
+        grafana)      echo "    user: \"$PUID:$PGID\""; vols "$d/data:/var/lib/grafana" ;;
+        cadvisor)     vols "/:/rootfs:ro" "/var/run:/var/run:ro" "/sys:/sys:ro" "/var/lib/docker/:/var/lib/docker:ro" "/dev/disk/:/dev/disk:ro" ;;
+        postgres)     vols "$d/data:/var/lib/postgresql/data" ;;
+        mariadb)      vols "$d/data:/var/lib/mysql" ;;
+        redis)        echo "    command: redis-server --appendonly yes"; vols "$d/data:/data" ;;
+        mongodb)      vols "$d/data:/data/db" ;;
+        duplicati)    vols "$d/config:/config" "$BACKUP:/backups" "$DATA:/source:ro" ;;
+    esac
+}
+
+app_prepare_dirs() {  # fix ownership for images that don't run as root
+    local name=$1 d=$2
+    case "$name" in
+        grafana) mkdir -p "$d/data"; chown -R "$PUID:$PGID" "$d/data" ;;
+        # Filebrowser 2.33+ runs as a normal user and copies settings.json into /config on start
+        filebrowser) mkdir -p "$d/srv" "$d/database" "$d/config"
+                     chown -R "$PUID:$PGID" "$d/database" "$d/config"; chown "$PUID:$PGID" "$d/srv" ;;
+    esac
+}
+
+# ========================= SECRETS & CONFIG =========================
+gen_secret() {  # gen_secret BYTES -> hex string
+    local bytes=${1:-16}
+    openssl rand -hex "$bytes" 2>/dev/null \
+        || head -c 256 /dev/urandom | sha256sum | cut -c1-$((bytes * 2))
+}
+
+get_secret() {  # get_secret KEY [BYTES] -> existing or newly generated value
+    local key=$1 val
+    val=$(grep -m1 "^${key}=" "$CREDS_FILE" 2>/dev/null | cut -d= -f2-)
+    if [[ -z "$val" ]]; then
+        val=$(gen_secret "${2:-16}")
+        echo "${key}=${val}" >> "$CREDS_FILE"
+    fi
+    printf '%s' "$val"
+}
+
+set_config() {  # set_config KEY VALUE
+    local key=$1 val=$2
+    if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
+        sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
+    else
+        echo "${key}=${val}" >> "$ENV_FILE"
+    fi
+}
+
+ensure_layout() {
+    mkdir -p "$DATA" "$CFG" "$LOG_DIR" "$BACKUP" "$SECRETS"
+    touch "$APPS_FILE" "$PORTS_FILE" "$LOG_FILE" "$CREDS_FILE"
+    chmod 700 "$SECRETS" "$BACKUP"
+    chmod 600 "$CREDS_FILE"
+}
+
+detect_network() {
+    SERVER_IP="${PATFIXIT_IP:-}"
+    if [[ -z "$SERVER_IP" ]] && command -v ip >/dev/null 2>&1; then
+        SERVER_IP=$(ip -4 route get 1.1.1.1 2>/dev/null \
+            | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+    fi
+    [[ -z "$SERVER_IP" ]] && SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+    [[ -z "$SERVER_IP" ]] && SERVER_IP="127.0.0.1"
+
+    if [[ "$SERVER_IP" =~ ^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.) ]]; then
+        NETWORK_TYPE="local"
+    else
+        NETWORK_TYPE="public"
+    fi
+}
+
+default_ids() {  # default_ids -> "UID GID" of the user apps should run as; never root
+    local uid="" gid=""
+    if [[ "$REAL_USER" != root ]]; then
+        uid=$(id -u "$REAL_USER" 2>/dev/null); gid=$(id -g "$REAL_USER" 2>/dev/null)
+    fi
+    if [[ -z "$uid" || "$uid" == 0 ]]; then   # logged in as root: use the first normal user, e.g. pi or ubuntu
+        read -r uid gid < <(getent passwd 2>/dev/null | awk -F: '$3 >= 1000 && $3 < 65534 {print $3, $4; exit}')
+    fi
+    echo "${uid:-1000} ${gid:-1000}"
+}
+
+load_config() {
+    local ids
+    detect_network
+    if [[ ! -s "$ENV_FILE" ]]; then
+        local tz
+        read -r -a ids < <(default_ids)
+        tz=$(timedatectl show --property=Timezone --value 2>/dev/null || true)
+        [[ -n "$tz" ]] || tz=$(cat /etc/timezone 2>/dev/null || echo UTC)
+        cat > "$ENV_FILE" <<EOF
+# PatFixIt configuration — generated $(date '+%F %T')
+# Edit freely; changes apply the next time an app is (re)deployed.
+TZ=$tz
+PUID=${ids[0]}
+PGID=${ids[1]}
+# Address app ports listen on (0.0.0.0 = all interfaces, 127.0.0.1 = this machine only)
+BIND_ADDR=${PATFIXIT_BIND:-0.0.0.0}
+# Databases listen on this address (keep 127.0.0.1 unless you know you need more)
+DB_BIND=127.0.0.1
+# Memory limit per container
+MEM_LIMIT=2g
+# How many backups to keep
+KEEP_BACKUPS=7
+# Set to show a different IP in URLs (empty = auto-detect)
+SERVER_IP_OVERRIDE=
+EOF
+        chmod 600 "$ENV_FILE"
+        log "📝 Created $ENV_FILE"
+    fi
+    bash -n "$ENV_FILE" 2>/dev/null || die "❌ $ENV_FILE has a syntax error. Check it with: bash -n $ENV_FILE"
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+    [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { warn "⚠️ KEEP_BACKUPS='$KEEP_BACKUPS' isn't a number above 0 — using 7"; KEEP_BACKUPS=7; }
+    [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
+    if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
+        read -r -a ids < <(default_ids)
+        warn "⚠️ PUID/PGID '$PUID:$PGID' would run apps as root, which breaks FileRise, Filebrowser and others — using ${ids[0]}:${ids[1]} (saved in $ENV_FILE)"
+        set_config PUID "${ids[0]}"; set_config PGID "${ids[1]}"
+        PUID=${ids[0]}; PGID=${ids[1]}
+    fi
+    [[ -n "${PATFIXIT_BIND:-}" ]] && BIND_ADDR=$PATFIXIT_BIND
+    [[ -n "${SERVER_IP_OVERRIDE:-}" ]] && SERVER_IP=$SERVER_IP_OVERRIDE
+    return 0
+}
+
+# ========================= HOST SETUP =========================
+detect_pkg_manager() {
+    local pm
+    for pm in apt-get dnf yum pacman apk zypper; do
+        command -v "$pm" >/dev/null 2>&1 && { echo "$pm"; return; }
+    done
+    echo none
+}
+
+pkg_install() {
+    case "$(detect_pkg_manager)" in
+        apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
+        dnf)     dnf install -y "$@" ;;
+        yum)     yum install -y "$@" ;;
+        pacman)  pacman -Sy --noconfirm --needed "$@" ;;
+        apk)     apk add --no-cache "$@" ;;
+        zypper)  zypper --non-interactive install "$@" ;;
+        *)       warn "No supported package manager — install manually: $*"; return 1 ;;
+    esac
+}
+
+bootstrap_os() {
+    local missing=() cmd
+    for cmd in curl openssl tar whiptail ip ss; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+
+    log "📦 Installing system packages (missing: ${missing[*]})..."
+    local pm; pm=$(detect_pkg_manager)
+    case "$pm" in
+        apt-get) apt-get update -qq; pkg_install curl openssl tar whiptail iproute2 ca-certificates cron ;;
+        dnf|yum) pkg_install curl openssl tar newt iproute ca-certificates cronie ;;
+        pacman)  pkg_install curl openssl tar libnewt iproute2 ca-certificates cronie ;;
+        apk)     pkg_install curl openssl tar newt iproute2 ca-certificates ;;
+        zypper)  pkg_install curl openssl tar newt iproute2 ca-certificates cron ;;
+        *)       warn "Please install: ${missing[*]}" ;;
+    esac
+}
+
+check_prerequisites() {  # check_prerequisites [menu] -> the menu still opens on a full disk, so you can clean up
+    local avail_gb mem_mb
+    avail_gb=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')
+    avail_gb=${avail_gb:-0}
+    if (( avail_gb < 10 )) && [[ "${1:-}" == "menu" ]]; then
+        warn "⚠️ Only ${avail_gb}GB free on $BASE — free up space before deploying (Maintenance → Clean up Docker)"
+    elif (( avail_gb < 10 )); then
+        die "❌ Only ${avail_gb}GB free on $BASE — at least 10GB needed (20GB+ recommended)."
+    elif (( avail_gb < 20 )); then
+        warn "⚠️ ${avail_gb}GB free — 20GB+ recommended for the full stack"
+    else
+        log "✅ Disk: ${avail_gb}GB free"
+    fi
+
+    mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
+    mem_mb=${mem_mb:-0}
+    if (( mem_mb < 3800 )); then
+        warn "⚠️ ${mem_mb}MB RAM — 4GB+ recommended; deploy fewer apps on small machines"
+    else
+        log "✅ Memory: ${mem_mb}MB"
+    fi
+}
+
+detect_compose() {
+    if docker compose version >/dev/null 2>&1; then
+        COMPOSE=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        COMPOSE=(docker-compose)
+    else
+        return 1
+    fi
+}
+
+install_compose_plugin() {
+    log "📦 Installing Docker Compose plugin..."
+    local arch
+    case "$(uname -m)" in
+        x86_64)        arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        armv7l)        arch=armv7 ;;
+        *)             arch=$(uname -m) ;;
+    esac
+    local url="https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${arch}"
+    local dir=/usr/local/lib/docker/cli-plugins tmp want got
+    tmp=$(mktemp) || return 1
+    want=$(curl -fsSL "$url.sha256" | awk '{print $1; exit}')
+    if ! curl -fsSL "$url" -o "$tmp"; then rm -f "$tmp"; error "❌ Could not download Docker Compose"; return 1; fi
+    got=$(sha256sum "$tmp" | awk '{print $1}')
+    if [[ -z "$want" || "$want" != "$got" ]]; then
+        rm -f "$tmp"; error "❌ Docker Compose download failed its checksum — not installed"; return 1
+    fi
+    mkdir -p "$dir" && install -m 755 "$tmp" "$dir/docker-compose"
+    local rc=$?; rm -f "$tmp"; return "$rc"
+}
+
+install_docker() {
+    if command -v docker >/dev/null 2>&1; then
+        log "✅ Docker $(docker --version | awk '{print $3}' | tr -d ',') found"
+    else
+        log "📦 Installing Docker..."
+        if [[ "$(detect_pkg_manager)" == "pacman" ]]; then
+            pkg_install docker docker-compose || return 1
+        else
+            # Official convenience script: Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS, RHEL
+            local installer; installer=$(mktemp) || return 1
+            if ! { curl -fsSL https://get.docker.com -o "$installer" && sh "$installer"; }; then
+                rm -f "$installer"; return 1
+            fi
+            rm -f "$installer"
+        fi
+    fi
+
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    if [[ "$REAL_USER" != "root" ]] && ! grep -qw docker <<< "$(id -nG "$REAL_USER" 2>/dev/null)"; then
+        usermod -aG docker "$REAL_USER" 2>/dev/null \
+            && info "ℹ️ Added $REAL_USER to the docker group (log out and back in to use docker without sudo)"
+    fi
+
+    detect_compose || { install_compose_plugin && detect_compose; } || return 1
+    log "✅ Using: ${COMPOSE[*]}"
+}
+
+ensure_network() {
+    docker network inspect "$NETWORK" >/dev/null 2>&1 && return 0
+    docker network create "$NETWORK" >/dev/null && log "✅ Docker network $NETWORK created"
+}
+
+setup_host() {  # setup_host [menu]
+    check_prerequisites "${1:-}"
+    bootstrap_os
+    install_docker || die "❌ Docker installation failed — see $LOG_FILE"
+    docker info >/dev/null 2>&1 || die "❌ Docker is installed but not running (try: systemctl start docker)"
+    ensure_network || die "❌ Could not create Docker network $NETWORK"
+}
+
+need_docker() {
+    command -v docker >/dev/null 2>&1 || die "Docker isn't installed yet. Run: sudo $0 install"
+    detect_compose || die "Docker Compose not found. Run: sudo $0 install"
+}
+
+# ========================= THERMAL GUARD =========================
+thermal_guard() {  # pause on hot single-board computers (e.g. Raspberry Pi)
+    local zone="/sys/class/thermal/thermal_zone0/temp" temp
+    [[ -r "$zone" ]] || return 0
+    temp=$(( $(cat "$zone" 2>/dev/null || echo 0) / 1000 ))
+    if (( temp > 75 )); then
+        warn "🔥 CPU at ${temp}°C — cooling down for 45s..."
+        sleep 45
+    fi
+}
+
+# ========================= PORTS =========================
+port_in_use() { grep -Eq "[:.]$1\$" <<< "$(ss -Htuln 2>/dev/null | awk '{print $5}')"; }
+port_reserved() { awk -F: -v p="$1" '$2 == p {found = 1} END {exit !found}' "$PORTS_FILE"; }
+
+get_port() {  # get_port NAME BASE_PORT -> stable host port for this app
+    local name=$1 p=$2 existing
+    existing=$(awk -F: -v n="$name" '$1 == n {print $2; exit}' "$PORTS_FILE")
+    if [[ -n "$existing" ]]; then echo "$existing"; return; fi
+    while port_in_use "$p" || port_reserved "$p"; do p=$((p + 1)); done
+    echo "$name:$p" >> "$PORTS_FILE"
+    echo "$p"
+}
+
+app_bind() { [[ "${APP_CAT[$1]:-}" == "databases" ]] && echo "$DB_BIND" || echo "$BIND_ADDR"; }
+
+app_url() {  # app_url NAME PORT
+    local name=$1 port=$2 bind
+    [[ "$port" == "-" || -z "$port" ]] && { echo "(no web UI)"; return; }
+    bind=$(app_bind "$name")
+    case "${APP_CAT[$name]:-}" in
+        databases) echo "$bind:$port" ;;
+        *) if [[ "$bind" == "127.0.0.1" ]]; then echo "http://127.0.0.1:$port"; else echo "http://$SERVER_IP:$port"; fi ;;
+    esac
+}
+
+record_app() {
+    sed -i "/^$1 /d" "$APPS_FILE"
+    echo "$1 $2" >> "$APPS_FILE"
+}
+
+deployed_apps() { awk 'NF {print $1}' "$APPS_FILE"; }
+app_port_of() { awk -v n="$1" '$1 == n {print $2; exit}' "$APPS_FILE"; }
+
+# ========================= DEPLOY =========================
+service_limits() {  # memory limit and log rotation, the same for every service
+    echo "    deploy:"
+    echo "      resources:"
+    echo "        limits:"
+    echo "          memory: $MEM_LIMIT"
+    echo "    logging:"
+    echo "      driver: json-file"
+    echo "      options:"
+    echo "        max-size: \"10m\""
+    echo "        max-file: \"3\""
+}
+
+immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Postgres, as in Immich's own compose file
+    local bind=$1 port=$2 d=$3 pw
+    pw=$(get_secret IMMICH_DB_PASSWORD 16)   # hex only, as Immich requires
+    echo "  immich:"
+    echo "    image: ${APP_IMAGE[immich]}"
+    echo "    container_name: patfixit_immich"
+    echo "    restart: unless-stopped"
+    echo "    networks: [$NETWORK, immich_internal]"
+    echo "    ports:"
+    echo "      - \"$bind:$port:2283\""
+    echo "    environment:"
+    env_line TZ "$TZ"
+    env_line DB_HOSTNAME "immich-db"
+    env_line DB_USERNAME "postgres"
+    env_line DB_PASSWORD "$pw"
+    env_line DB_DATABASE_NAME "immich"
+    env_line REDIS_HOSTNAME "immich-redis"
+    env_line IMMICH_MACHINE_LEARNING_URL "http://immich-ml:3003"
+    vols "$d/library:/data" "/etc/localtime:/etc/localtime:ro"
+    echo "    depends_on: [immich-db, immich-redis]"
+    service_limits
+    echo "  immich-ml:"
+    echo "    image: $IMMICH_ML_IMAGE"
+    echo "    container_name: patfixit_immich_ml"
+    echo "    restart: unless-stopped"
+    echo "    networks: [immich_internal]"
+    echo "    environment:"
+    env_line TZ "$TZ"
+    vols "$d/model-cache:/cache"
+    service_limits
+    echo "  immich-redis:"
+    echo "    image: $IMMICH_REDIS_IMAGE"
+    echo "    container_name: patfixit_immich_redis"
+    echo "    restart: unless-stopped"
+    echo "    networks: [immich_internal]"
+    echo "    healthcheck:"
+    echo "      test: redis-cli ping | grep -q PONG || exit 1"
+    service_limits
+    echo "  immich-db:"
+    echo "    image: $IMMICH_DB_IMAGE"
+    echo "    container_name: patfixit_immich_db"
+    echo "    restart: unless-stopped"
+    echo "    networks: [immich_internal]"
+    echo "    shm_size: 128mb"
+    echo "    environment:"
+    env_line POSTGRES_PASSWORD "$pw"
+    env_line POSTGRES_USER "postgres"
+    env_line POSTGRES_DB "immich"
+    env_line POSTGRES_INITDB_ARGS "--data-checksums"
+    vols "$d/postgres:/var/lib/postgresql/data"
+    service_limits
+}
+
+write_compose() {
+    local name=$1 bind=$2 port=$3 dir=$4
+    local internal=${APP_INTERNAL[$name]} image
+    HOMARR_LEGACY=false
+    if [[ "$name" == homarr ]] && homarr_is_legacy "$dir"; then
+        HOMARR_LEGACY=true
+        warn "⚠️ Keeping Homarr 0.x (archived): your dashboards are in its old format. To move to Homarr 1.x:"
+        warn "   sudo $0 remove homarr && sudo mv $dir $dir-0.x && sudo $0 deploy homarr"
+        warn "   then import $dir-0.x/configs in Homarr's setup screen."
+    fi
+    image=$(app_image "$name")
+    (
+        umask 077   # compose files can contain generated passwords
+        {
+            echo "# Generated by PatFixIt $VERSION — redeploying the app overwrites this file."
+            echo "services:"
+            if [[ "$name" == immich ]]; then
+                immich_services "$bind" "$port" "$dir"
+            else
+                echo "  $name:"
+                echo "    image: $image"
+                echo "    container_name: patfixit_$name"
+                echo "    restart: unless-stopped"
+                echo "    networks: [$NETWORK]"
+                if [[ "$port" != "-" ]]; then
+                    echo "    ports:"
+                    echo "      - \"$bind:$port:$internal\""
+                    # RustDesk clients also need the NAT-test and websocket ports
+                    if [[ "$name" == "rustdesk" ]]; then
+                        echo "      - \"$bind:21115:21115\""
+                        echo "      - \"$bind:21116:21116/udp\""
+                        echo "      - \"$bind:21118:21118\""
+                    fi
+                fi
+                echo "    environment:"
+                env_line TZ "$TZ"
+                env_line PUID "$PUID"
+                env_line PGID "$PGID"
+                app_env "$name" "$port"
+                app_opts "$name" "$dir"
+                service_limits
+            fi
+            echo ""
+            echo "networks:"
+            echo "  $NETWORK:"
+            echo "    external: true"
+            if [[ "$name" == immich ]]; then echo "  immich_internal: {}"; fi
+        } > "$dir/docker-compose.yml"
+    )
+}
+
+app_state() {  # app_state NAME -> running, unhealthy, restarting, exited, missing...
+    local out
+    out=$(docker inspect -f '{{.State.Status}}{{if .State.Health}} {{.State.Health.Status}}{{end}}' "patfixit_$1" 2>/dev/null) \
+        || { echo missing; return; }
+    case "$out" in
+        "running unhealthy") echo unhealthy ;;
+        "running starting")  echo starting ;;
+        *)                   echo "${out%% *}" ;;
+    esac
+}
+
+# Menus only use emoji that whiptail measures correctly; newer ones push the box border out of line
+state_icon() { case "$1" in running) echo "✅" ;; starting) echo "⏳" ;; *) echo "🔴" ;; esac; }
+
+stays_up() {  # stays_up NAME -> false if the container stops or restarts within STARTUP_WAIT
+    local c="patfixit_$1" first now waited=0
+    first=$(docker inspect -f '{{.RestartCount}}' "$c" 2>/dev/null) || return 1
+    while (( waited < STARTUP_WAIT )); do
+        sleep 2; waited=$((waited + 2))
+        now=$(docker inspect -f '{{.RestartCount}}' "$c" 2>/dev/null) || return 1
+        [[ "$now" == "$first" ]] || return 1
+        case "$(app_state "$1")" in restarting|exited|dead|missing) return 1 ;; esac
+    done
+}
+
+keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeploying changed anything in it
+    local old=$1 new=$2 saved
+    if diff -q <(grep -v '^#' "$old") <(grep -v '^#' "$new") >/dev/null; then rm -f "$old"; return 0; fi
+    saved="$new.bak-$(date +%F_%H%M%S)"
+    mv "$old" "$saved"
+    warn "⚠️ The compose file changed. Previous version, with any edits of yours: $saved"
+}
+
+deploy_app() {
+    local name=$1
+    is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
+    thermal_guard
+
+    local dir="$DATA/$name" port="-" bind
+    bind=$(app_bind "$name")
+    [[ "${APP_INTERNAL[$name]}" != "-" ]] && port=$(get_port "$name" "${APP_PORT[$name]}")
+
+    mkdir -p "$dir"
+    app_prepare_dirs "$name" "$dir"
+    local file="$dir/docker-compose.yml"
+    [[ -f "$file" ]] && cp -p "$file" "$file.previous"
+    write_compose "$name" "$bind" "$port" "$dir" || { error "❌ Could not write $file"; return 1; }
+    [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
+
+    info "🚀 Deploying $name..."
+    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+        warn "⚠️ Could not pull the image for $name — trying a cached copy"
+    fi
+    if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1); then
+        record_app "$name" "$port"
+        if ! stays_up "$name"; then
+            error "❌ $name started but keeps crashing. Its last log lines:"
+            docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' >&2
+            return 1
+        fi
+        log "✅ $name → $(app_url "$name" "$port")"
+        return 0
+    fi
+    error "❌ $name failed to start — details in $LOG_FILE"
+    return 1
+}
+
+deploy_many() {  # deploy_many APP... ; returns 1 if any failed
+    local name ok=0 failed=() n=0 apps total
+    check_app_names "$@" || return 1
+    mapfile -t apps < <(with_needed_apps "$@")
+    total=${#apps[@]}
+    for name in "${apps[@]}"; do
+        n=$((n + 1))
+        info "[$n/$total] $name"
+        if deploy_app "$name"; then ok=$((ok + 1)); else failed+=("$name"); fi
+    done
+    echo >&2
+    log "Done: ${ok}/${total} deployed"
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        error "Failed: ${failed[*]}"
+        return 1
+    fi
+}
+
+remove_app() {  # remove_app NAME [purge]
+    local name=$1 purge=${2:-} dir="$DATA/$1"
+    is_managed_app "$name" || { error "❌ '$name' isn't deployed here (see: $0 status)"; return 1; }
+    if [[ -f "$dir/docker-compose.yml" ]]; then
+        (cd "$dir" && "${COMPOSE[@]}" down >> "$LOG_FILE" 2>&1) || docker rm -f "patfixit_$name" >/dev/null 2>&1
+    else
+        docker rm -f "patfixit_$name" >/dev/null 2>&1
+    fi
+    sed -i "/^$name /d" "$APPS_FILE"
+    if [[ "$purge" == "purge" ]]; then
+        rm -rf "${DATA:?}/${name:?}" || { error "❌ Could not delete all of $dir"; return 1; }
+        sed -i "/^$name:/d" "$PORTS_FILE"
+        log "🗑️ Removed $name and deleted its data"
+    else
+        log "🗑️ Removed $name (data kept in $dir)"
+    fi
+}
+
+remove_many() {  # remove_many "purge"|"" APP...
+    local mode=$1 name rc=0; shift
+    for name in "$@"; do is_managed_app "$name" || { error "❌ '$name' isn't deployed here — nothing was removed"; return 1; }; done
+    for name in "$@"; do remove_app "$name" "$mode" || rc=1; done
+    return "$rc"
+}
+
+compose_each() {  # compose_each ARGS... -> run compose in every deployed app's folder; 1 if any failed
+    local name failed=()
+    for name in $(deployed_apps); do
+        [[ -f "$DATA/$name/docker-compose.yml" ]] || continue
+        info "→ $name: ${COMPOSE[*]} $*"
+        (cd "$DATA/$name" && "${COMPOSE[@]}" "$@" >> "$LOG_FILE" 2>&1) || { warn "⚠️ $name: '$*' failed"; failed+=("$name"); }
+    done
+    [[ ${#failed[@]} -eq 0 ]]
+}
+
+update_containers() {
+    local rc=0
+    log "🔄 Pulling new images and recreating containers..."
+    compose_each pull -q || rc=1
+    compose_each up -d || rc=1
+    docker image prune -f >/dev/null 2>&1 || true
+    if (( rc == 0 )); then log "✅ Containers updated"
+    else error "❌ Some apps didn't update — see the warnings above and $LOG_FILE"; fi
+    return "$rc"
+}
+
+update_os() {
+    log "🔄 Updating system packages..."
+    case "$(detect_pkg_manager)" in
+        apt-get) apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;;
+        dnf)     dnf upgrade -y ;;
+        yum)     yum update -y ;;
+        pacman)  pacman -Syu --noconfirm ;;
+        apk)     apk upgrade ;;
+        zypper)  zypper --non-interactive update ;;
+        *)       error "❌ No supported package manager"; return 1 ;;
+    esac || { error "❌ System update failed"; return 1; }
+    log "✅ System packages updated"
+}
+
+# ========================= BACKUPS =========================
+backup_is_valid() {  # backup_is_valid FILE -> reads the whole archive, checks all three folders are in it
+    tar -tzf "$1" 2>> "$LOG_FILE" \
+        | awk -F/ '{seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}'
+}
+
+find_backup() {  # find_backup FILE_OR_NAME -> full path
+    if [[ -f "$1" ]]; then echo "$1"
+    elif [[ -f "$BACKUP/$1" ]]; then echo "$BACKUP/$1"
+    else error "Backup not found: $1"; return 1; fi
+}
+
+verify_backup() {  # verify_backup [FILE] -> newest backup by default
+    local file=${1:-}
+    if [[ -z "$file" ]]; then
+        file=$(list_backups | head -n 1)
+        [[ -n "$file" ]] || { error "No backups yet."; return 1; }
+    fi
+    file=$(find_backup "$file") || return 1
+    info "🔍 Checking $file ..."
+    if backup_is_valid "$file"; then log "✅ Backup is readable and complete: $(basename "$file")"
+    else error "❌ Backup is damaged or incomplete: $file"; return 1; fi
+}
+
+backup_now() {
+    local archive rc
+    archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
+    log "💾 Creating backup (data, config, secrets)..."
+    # Written as .partial and renamed once checked, so a bad backup never replaces a good one
+    (umask 077; tar -czf "$archive.partial" -C "$BASE" data config secrets 2>> "$LOG_FILE")
+    rc=$?
+    # tar exit code 1 = some files changed while being read (normal for running apps)
+    if (( rc > 1 )) || ! backup_is_valid "$archive.partial" || ! mv "$archive.partial" "$archive"; then
+        rm -f "$archive.partial"
+        error "❌ Backup failed, older backups were kept — see $LOG_FILE"
+        return 1
+    fi
+    (( rc == 1 )) && warn "⚠️ Some files changed during backup. Stop apps first for a fully consistent copy of databases."
+    prune_backups "$KEEP_BACKUPS"
+    log "✅ Backup created and checked: $archive ($(du -h "$archive" | cut -f1))"
+}
+
+prune_backups() {
+    local keep=${1:-$KEEP_BACKUPS}
+    find "$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | tail -n +$((keep + 1)) | cut -d' ' -f2- | xargs -r rm -f
+}
+
+list_backups() {
+    find "$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %f\n' 2>/dev/null \
+        | sort -rn | cut -d' ' -f2-
+}
+
+nightly_backup_script() {
+    cat <<EOF
+#!/usr/bin/env bash
+# Installed by PatFixIt $VERSION — nightly backup of $BASE
+set -uo pipefail
+umask 077
+BASE="$BASE"
+BACKUP="$BACKUP"
+KEEP=$KEEP_BACKUPS
+ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
+fail() { rm -f "\$ARCHIVE.partial"; echo "\$(date '+%F %T') backup FAILED: \$1 (older backups kept)"; exit 1; }
+tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
+rc=\$?
+(( rc > 1 )) && fail "tar exit \$rc"
+tar -tzf "\$ARCHIVE.partial" | awk -F/ '{seen[\$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' \\
+    || fail "archive check"
+mv "\$ARCHIVE.partial" "\$ARCHIVE" || fail "rename"
+find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn \\
+    | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | xargs -r rm -f
+echo "\$(date '+%F %T') backup OK: \$ARCHIVE"
+EOF
+}
+
+setup_automated_backups() {
+    log "💾 Setting up nightly backups..."
+    nightly_backup_script > /usr/local/bin/patfixit-backup || { error "❌ Could not write /usr/local/bin/patfixit-backup"; return 1; }
+    chmod 755 /usr/local/bin/patfixit-backup
+
+    # /etc/cron.d is idempotent — re-running this never adds duplicate jobs
+    echo "0 2 * * * root /usr/local/bin/patfixit-backup >> $LOG_DIR/backup.log 2>&1" > /etc/cron.d/patfixit
+    chmod 644 /etc/cron.d/patfixit
+    command -v crontab >/dev/null 2>&1 || warn "⚠️ cron doesn't seem to be installed — install it so the nightly job runs"
+
+    log "✅ Nightly backup at 02:00 (keeps $KEEP_BACKUPS). Log: $LOG_DIR/backup.log"
+    deploy_app duplicati || true
+}
+
+restore_backup() {  # restore_backup FILE
+    local file stamp
+    file=$(find_backup "$1") || return 1
+    file=$(realpath -- "$file")
+    verify_backup "$file" || { error "Nothing was changed."; return 1; }
+    stamp=$(date +%F_%H%M%S)
+
+    log "🛑 Stopping apps..."
+    compose_each stop
+    log "📦 Moving current data to $BASE/pre-restore_$stamp ..."
+    mkdir -p "$BASE/pre-restore_$stamp"
+    local part
+    for part in data config secrets; do
+        [[ -e "$BASE/$part" ]] && mv "$BASE/$part" "$BASE/pre-restore_$stamp/"
+    done
+    if ! tar --numeric-owner -xzf "$file" -C "$BASE"; then
+        error "❌ Restore failed — putting the previous data back"
+        rm -rf "${BASE:?}/data" "${BASE:?}/config" "${BASE:?}/secrets"
+        mv "$BASE/pre-restore_$stamp/"* "$BASE/"
+        compose_each up -d
+        return 1
+    fi
+    log "🚀 Starting apps..."
+    compose_each up -d
+    log "✅ Restored $(basename "$file"). Previous data kept in $BASE/pre-restore_$stamp"
+}
+
+# ========================= REPORTS =========================
+status_report() {
+    local name port state
+    echo "PatFixIt $VERSION — $(hostname) — $SERVER_IP ($NETWORK_TYPE)"
+    echo
+    printf '%-16s %-11s %s\n' "APP" "STATE" "URL"
+    printf '%-16s %-11s %s\n' "---" "-----" "---"
+    while read -r name port; do
+        [[ -z "$name" ]] && continue
+        state=$(app_state "$name")
+        printf '%-16s %-11s %s\n' "$name" "$state" "$(app_url "$name" "$port")"
+    done < "$APPS_FILE"
+    [[ -s "$APPS_FILE" ]] || echo "(no apps deployed yet)"
+}
+
+list_catalog() {
+    local name
+    printf '%-15s %-14s %-6s %s\n' "APP" "CATEGORY" "PORT" "DESCRIPTION"
+    for name in "${APP_ORDER[@]}"; do
+        printf '%-15s %-14s %-6s %s\n' "$name" "${APP_CAT[$name]}" "${APP_PORT[$name]}" "${APP_DESC[$name]}"
+    done
+}
+
+system_overview() {
+    echo "=== System ==="
+    echo "Hostname : $(hostname)"
+    echo "IP       : $SERVER_IP ($NETWORK_TYPE)"
+    echo "Uptime   : $(uptime -p 2>/dev/null)"
+    echo "Load     : $(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null)"
+    free -h | awk '/^Mem:/ {print "Memory   : " $3 " used / " $2}'
+    df -h "$BASE" | awk 'NR==2 {print "Disk     : " $3 " used / " $2 " (" $5 ")"}'
+    if [[ -r /sys/class/thermal/thermal_zone0/temp ]]; then
+        echo "CPU temp : $(( $(cat /sys/class/thermal/thermal_zone0/temp) / 1000 ))°C"
+    fi
+    echo
+    echo "=== Docker ==="
+    echo "Containers: $(docker ps -q | wc -l) running / $(docker ps -aq | wc -l) total"
+    echo "Images    : $(docker images -q | wc -l)"
+    echo
+    echo "=== PatFixIt ==="
+    echo "Apps deployed : $(deployed_apps | wc -l)"
+    echo "Bind address  : $BIND_ADDR   (databases: $DB_BIND)"
+    echo "Data folder   : $BASE"
+}
+
+health_report() {  # returns 1 if an app is down or the disk is nearly full (useful for monitoring)
+    local name state total=0 bad=() disk mem rc=0
+    for name in $(deployed_apps); do
+        total=$((total + 1)); state=$(app_state "$name")
+        case "$state" in running|starting) ;; *) bad+=("$name: $state") ;; esac
+    done
+    disk=$(df -Pk "$BASE" | awk 'NR==2 {print int($4 / 1048576)}')
+    mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    echo "=== Health check — $(date '+%F %T') ==="
+    echo
+    if (( total == 0 )); then echo "ℹ️ Apps: none deployed yet"
+    elif [[ ${#bad[@]} -eq 0 ]]; then echo "✅ Apps: $total/$total running"
+    else echo "⚠️ Apps: $((total - ${#bad[@]}))/$total running"; printf '   %s\n' "${bad[@]}"; rc=1
+    fi
+    if (( disk > 10 )); then echo "✅ Disk: ${disk}GB free"; else echo "⚠️ Disk: only ${disk}GB free"; rc=1; fi
+    if (( mem > 1024 )); then echo "✅ Memory: ${mem}MB available"; else echo "⚠️ Memory: only ${mem}MB available"; fi
+    if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then echo "✅ Internet reachable"; else echo "⚠️ Internet not reachable"; fi
+    if [[ -f /etc/cron.d/patfixit ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
+    return "$rc"
+}
+
+# ========================= UI HELPERS (whiptail) =========================
+UI_H=24; UI_W=80
+fit() {  # fit MAX_HEIGHT MAX_WIDTH -> sets UI_H/UI_W so the box always fits the terminal
+    local rows cols
+    read -r rows cols < <(stty size 2>/dev/null < /dev/tty) || true
+    [[ "${rows:-0}" -gt 0 ]] || rows=24
+    [[ "${cols:-0}" -gt 0 ]] || cols=80
+    UI_H=$(( $1 < rows ? $1 : rows )); UI_W=$(( $2 < cols ? $2 : cols ))
+}
+list_rows() { local n=$((UI_H - 9)); echo $(( n > 1 ? n : 1 )); }  # room left for list items
+
+menu() {  # menu TITLE PROMPT TAG ITEM...
+    local title=$1 prompt=$2; shift 2
+    fit 24 90
+    whiptail --title "$title" --menu "$prompt" "$UI_H" "$UI_W" "$(list_rows)" "$@" 3>&1 1>&2 2>&3
+}
+checklist() {  # checklist TITLE PROMPT TAG ITEM STATE... -> one tag per line
+    local title=$1 prompt=$2; shift 2
+    fit 44 90
+    whiptail --title "$title" --separate-output --checklist "$prompt" "$UI_H" "$UI_W" "$(list_rows)" "$@" 3>&1 1>&2 2>&3
+}
+msg() { fit 16 74; whiptail --title "$1" --msgbox "$2" "$UI_H" "$UI_W"; }
+confirm() { [[ "$NON_INTERACTIVE" == "true" ]] && return 0; fit 15 74; whiptail --title "Confirm" --yesno "$1" "$UI_H" "$UI_W"; }
+confirm_danger() {  # like confirm, but "No" is preselected so Enter never destroys anything
+    [[ "$NON_INTERACTIVE" == "true" ]] && return 0
+    fit 15 74
+    whiptail --title "Please check" --defaultno --yesno "$1" "$UI_H" "$UI_W"
+}
+show_text() {  # cmd | show_text TITLE
+    local tmp; tmp=$(mktemp)
+    sed $'s/\033\\[[0-9;]*[A-Za-z]//g' > "$tmp"   # app logs contain color codes
+    [[ -s "$tmp" ]] || echo "(nothing to show)" > "$tmp"
+    fit 44 120
+    whiptail --title "$1" --scrolltext --textbox "$tmp" "$UI_H" "$UI_W"
+    rm -f "$tmp"
+}
+input() { fit 10 74; whiptail --title "$1" --inputbox "$2" "$UI_H" "$UI_W" "${3:-}" 3>&1 1>&2 2>&3; }
+
+run_and_pause() {  # run a command in the terminal, then wait for Enter
+    clear
+    "$@"
+    echo
+    pause
+}
+
+app_checklist_items() {  # app_checklist_items APP... -> whiptail checklist args
+    local name
+    for name in "$@"; do
+        printf '%s\n%s\n%s\n' "$name" "${APP_DESC[$name]}" "OFF"
+    done
+}
+
+# ========================= MENUS =========================
+main_menu() {
+    local choice running total
+    while true; do
+        running=$(docker ps -q --filter "name=patfixit_" 2>/dev/null | wc -l)
+        total=$(docker ps -aq --filter "name=patfixit_" 2>/dev/null | wc -l)
+        choice=$(menu "PatFixIt $VERSION" "Server: $SERVER_IP    Apps running: $running/$total" \
+            1  "🚀 Quick Deploy Wizard (recommended)" \
+            2  "📦 Deploy Complete Stack (all core apps)" \
+            3  "🎯 Deploy by Category" \
+            4  "✅ Choose Apps to Deploy" \
+            5  "📊 Metrics & Databases" \
+            6  "💾 Backup & Recovery" \
+            7  "🔧 Application Manager" \
+            8  "📈 System Dashboard & Status" \
+            9  "🔄 Maintenance & Updates" \
+            10 "🔩 Advanced Settings" \
+            11 "❓ Help" \
+            0  "Exit") || choice=0
+
+        case "$choice" in
+            1)  quick_deploy_wizard ;;
+            2)  if confirm "Deploy all $(apps_in "${CORE_CATEGORIES[@]}" | wc -l) core apps?\n\nThis can take a while and needs about 4GB+ RAM."; then
+                    clear; mapfile -t _apps < <(apps_in "${CORE_CATEGORIES[@]}")
+                    deploy_many "${_apps[@]}"; pause; deployment_summary
+                fi ;;
+            3)  category_menu ;;
+            4)  custom_selection_menu ;;
+            5)  metrics_db_menu ;;
+            6)  backup_menu ;;
+            7)  app_manager ;;
+            8)  system_menu ;;
+            9)  maintenance_menu ;;
+            10) advanced_menu ;;
+            11) show_help ;;
+            0)  clear; log "👋 Bye!"; exit 0 ;;
+        esac
+    done
+}
+
+quick_deploy_wizard() {
+    local kind features apps=() f picked
+    kind=$(menu "Quick Deploy — Step 1/3" "What do you want to set up?" \
+        essential "Essentials: dashboard, Portainer, files, passwords, uptime" \
+        media     "Media server: Jellyfin, Navidrome, Immich + Homarr" \
+        complete  "Complete homelab (all core apps)" \
+        custom    "Let me pick the apps") || return 0
+
+    case "$kind" in
+        essential) apps=(homarr portainer filebrowser vaultwarden uptime-kuma) ;;
+        media)     apps=(homarr jellyfin navidrome immich) ;;
+        complete)  mapfile -t apps < <(apps_in "${CORE_CATEGORIES[@]}") ;;
+        custom)
+            local items core; mapfile -t core < <(apps_in "${CORE_CATEGORIES[@]}")
+            mapfile -t items < <(app_checklist_items "${core[@]}")
+            picked=$(checklist "Quick Deploy — Step 1/3" "SPACE selects, ENTER confirms" "${items[@]}") || return 0
+            [[ -n "$picked" ]] && mapfile -t apps <<< "$picked" ;;
+    esac
+
+    features=$(checklist "Quick Deploy — Step 2/3" "Optional extras (SPACE selects, ENTER confirms)" \
+        metrics   "Metrics: Grafana + cAdvisor" ON \
+        databases "Databases: PostgreSQL, MariaDB, Redis, MongoDB" OFF \
+        backups   "Nightly backups + Duplicati" ON) || return 0
+
+    for f in $features; do
+        case "$f" in
+            metrics)   mapfile -t -O "${#apps[@]}" apps < <(apps_in metrics) ;;
+            databases) mapfile -t -O "${#apps[@]}" apps < <(apps_in databases) ;;
+        esac
+    done
+    [[ ${#apps[@]} -gt 0 ]] || { msg "Quick Deploy" "Nothing selected."; return 0; }
+    mapfile -t apps < <(with_needed_apps "${apps[@]}")   # so the next screen shows everything
+    confirm "Step 3/3 — Ready to deploy ${#apps[@]} apps:\n\n$(printf '%s ' "${apps[@]}")\n\nBackups: $([[ $features == *backups* ]] && echo yes || echo no)\n\nContinue?" || return 0
+
+    clear
+    deploy_many "${apps[@]}"
+    [[ "$features" == *backups* ]] && setup_automated_backups
+    pause
+    deployment_summary
+}
+
+deployment_summary() {
+    {
+        status_report
+        echo
+        echo "=== Next steps ==="
+        echo "1. Open each app and create its admin account (first visitor usually becomes admin)."
+        echo "2. Generated passwords are in: $CREDS_FILE"
+        echo "3. Set up backups (menu 6) if you haven't."
+        echo "4. Don't expose these ports to the internet without a reverse proxy + HTTPS."
+        echo
+        echo "Config: $ENV_FILE"
+        echo "Log:    $LOG_FILE"
+    } | show_text "Deployment Summary"
+}
+
+category_menu() {
+    local items=() cat choice apps
+    for cat in "${CORE_CATEGORIES[@]}"; do
+        items+=("$cat" "${CAT_LABEL[$cat]} ($(apps_in "$cat" | tr '\n' ' ' | sed 's/ $//'))")
+    done
+    choice=$(menu "Deploy by Category" "Pick a category:" "${items[@]}") || return 0
+    mapfile -t apps < <(apps_in "$choice")
+    confirm "Deploy ${CAT_LABEL[$choice]}?\n\n${apps[*]}" || return 0
+    clear; deploy_many "${apps[@]}"; pause
+}
+
+custom_selection_menu() {
+    local items apps picked
+    mapfile -t items < <(app_checklist_items "${APP_ORDER[@]}")
+    picked=$(checklist "Choose Apps" "SPACE selects, ENTER confirms" "${items[@]}") || return 0
+    [[ -n "$picked" ]] || { msg "Choose Apps" "Nothing selected. Press SPACE on an app to select it."; return 0; }
+    mapfile -t apps <<< "$picked"
+    clear; deploy_many "${apps[@]}"; pause
+}
+
+metrics_db_menu() {
+    local items=(metrics "Metrics stack: Grafana + cAdvisor" databases "All databases") name choice apps
+    for name in $(apps_in metrics databases); do items+=("$name" "Only ${APP_DESC[$name]}"); done
+    choice=$(menu "Metrics & Databases" "Databases listen on $DB_BIND only (change in Advanced Settings)." "${items[@]}") || return 0
+    case "$choice" in
+        metrics|databases) mapfile -t apps < <(apps_in "$choice") ;;
+        *) apps=("$choice") ;;
+    esac
+    clear; deploy_many "${apps[@]}"
+    echo; info "Generated passwords are stored in $CREDS_FILE"
+    pause
+}
+
+backup_menu() {
+    local choice items=() f keep
+    choice=$(menu "Backup & Recovery" "Backups are stored in $BACKUP" \
+        1 "💾 Create backup now" \
+        2 "⏰ Set up nightly backups (+ Duplicati UI)" \
+        3 "📋 List backups" \
+        4 "📂 Restore a backup" \
+        5 "❌ Delete old backups" \
+        6 "🔍 Check the newest backup") || return 0
+    case "$choice" in
+        1) run_and_pause backup_now ;;
+        2) run_and_pause setup_automated_backups ;;
+        3) { list_backups; [[ -n "$(list_backups)" ]] || echo "No backups yet."; } | show_text "Backups" ;;
+        4)
+            while read -r f; do [[ -n "$f" ]] && items+=("$f" ""); done < <(list_backups)
+            [[ ${#items[@]} -gt 0 ]] || { msg "Restore" "No backups available."; return 0; }
+            f=$(menu "Restore" "Pick a backup (newest first):" "${items[@]}") || return 0
+            confirm_danger "Restore $f?\n\nAll apps stop, current data is moved aside (not deleted), then the backup is unpacked and apps restart." \
+                && run_and_pause restore_backup "$f" ;;
+        5)
+            keep=$(input "Delete old backups" "Keep how many recent backups?" "$KEEP_BACKUPS") || return 0
+            [[ "$keep" =~ ^[1-9][0-9]*$ ]] || { msg "Error" "Please enter a number, 1 or more."; return 0; }
+            local extra=$(( $(list_backups | wc -l) - keep ))
+            (( extra > 0 )) || { msg "Nothing to delete" "You have $keep or fewer backups."; return 0; }
+            confirm_danger "Delete the $extra oldest backup(s)?\n\nThis cannot be undone." || return 0
+            prune_backups "$keep"; msg "Done" "Kept the $keep most recent backups." ;;
+        6) run_and_pause verify_backup ;;
+    esac
+}
+
+app_manager() {
+    local items name port status choice
+    while true; do
+        items=()
+        while read -r name port; do
+            [[ -z "$name" ]] && continue
+            status=$(app_state "$name")
+            items+=("$name" "$(state_icon "$status") $(printf '%-11s' "$status") $(app_url "$name" "$port")")
+        done < "$APPS_FILE"
+        [[ ${#items[@]} -gt 0 ]] || { msg "Application Manager" "No apps deployed yet."; return 0; }
+        choice=$(menu "Application Manager" "Pick an app:" "${items[@]}") || return 0
+        manage_app "$choice"
+    done
+}
+
+manage_app() {
+    local name=$1 action c="patfixit_$1"
+    while true; do
+        action=$(menu "Manage: $name" "$(app_state "$name")   $(app_url "$name" "$(app_port_of "$name")")" \
+            logs    "View logs (last 200 lines)" \
+            restart "Restart" \
+            stop    "Stop" \
+            start   "Start" \
+            update  "Pull latest image & recreate" \
+            stats   "Resource usage" \
+            remove  "Remove container (keep data)" \
+            purge   "Remove container AND delete its data") || return 0
+        case "$action" in
+            logs)    docker logs --tail 200 "$c" 2>&1 | show_text "Logs: $name" ;;
+            restart|stop|start)
+                if docker "$action" "$c" >/dev/null 2>&1; then msg "$name" "Done: $action"
+                else msg "$name" "Could not $action $name — check its logs."; fi ;;
+            update)  clear; deploy_app "$name"; pause ;;
+            stats)   docker stats --no-stream "$c" 2>&1 | show_text "Stats: $name" ;;
+            remove)  confirm "Remove $name? Its data stays in $DATA/$name." && { remove_app "$name"; return 0; } ;;
+            purge)   confirm_danger "Remove $name and DELETE $DATA/$name?\n\nThis cannot be undone." && { remove_app "$name" purge; return 0; } ;;
+        esac
+    done
+}
+
+system_menu() {
+    local choice
+    choice=$(menu "System Dashboard & Status" "" \
+        1 "📊 System overview" \
+        2 "🌐 App status & URLs" \
+        3 "🐳 Container resource usage" \
+        4 "📡 Network & listening ports" \
+        5 "💾 Disk usage" \
+        6 "💓 Health check") || return 0
+    case "$choice" in
+        1) system_overview | show_text "System Overview" ;;
+        2) status_report | show_text "Apps" ;;
+        3) docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}" | show_text "Container Usage" ;;
+        4) { echo "Server IP : $SERVER_IP ($NETWORK_TYPE)"
+             echo "Public IP : $(curl -s4 --max-time 3 https://ifconfig.me 2>/dev/null || echo unknown)"
+             echo; echo "=== Listening ports ==="; ss -tulpn 2>/dev/null | grep LISTEN
+           } | show_text "Network" ;;
+        5) { df -h -x tmpfs -x devtmpfs -x overlay 2>/dev/null; echo; echo "=== PatFixIt ==="
+             du -sh "$DATA"/* "$BACKUP" 2>/dev/null | sort -h; } | show_text "Disk Usage" ;;
+        6) health_report | show_text "Health Check" ;;
+    esac
+}
+
+maintenance_menu() {
+    local choice
+    choice=$(menu "Maintenance & Updates" "" \
+        1 "🔄 Update all apps (pull new images)" \
+        2 "💻 Update system packages" \
+        3 "🔁 Restart all apps" \
+        4 "🛑 Stop all apps" \
+        5 "🚀 Start all apps" \
+        6 "✨ Clean up Docker (unused images, stopped containers)" \
+        7 "📋 View PatFixIt log") || return 0
+    case "$choice" in
+        1) run_and_pause update_containers ;;
+        2) run_and_pause update_os ;;
+        3) run_and_pause compose_each restart ;;
+        4) run_and_pause compose_each stop ;;
+        5) run_and_pause compose_each up -d ;;
+        6) confirm_danger "Remove ALL stopped containers, unused networks and unused images on this server?\n\nThis includes ones PatFixIt didn't create, and PatFixIt apps you stopped.\n(Volumes and app data are NOT touched.)" \
+               && run_and_pause docker system prune -af ;;
+        7) tail -n 300 "$LOG_FILE" | show_text "PatFixIt Log" ;;
+    esac
+}
+
+advanced_menu() {
+    local choice val
+    choice=$(menu "Advanced Settings" "Settings file: $ENV_FILE" \
+        1 "📝 Edit settings file" \
+        2 "🔑 Show generated passwords" \
+        3 "🌐 Change IP shown in URLs" \
+        4 "🔌 Change bind address (who can reach apps)" \
+        5 "📏 Change per-container memory limit" \
+        6 "💣 Uninstall PatFixIt") || return 0
+    case "$choice" in
+        1) "${EDITOR:-nano}" "$ENV_FILE"; load_config ;;
+        2) { echo "Stored in $CREDS_FILE (readable by root only)"; echo; cat "$CREDS_FILE"; } | show_text "Credentials" ;;
+        3) val=$(input "Server IP" "IP or hostname to show in URLs (empty = auto-detect):" "$SERVER_IP_OVERRIDE") || return 0
+           [[ "$val" =~ ^[A-Za-z0-9._:-]*$ ]] || { msg "Error" "Enter an IP address or hostname only."; return 0; }
+           set_config SERVER_IP_OVERRIDE "$val"; load_config; msg "Saved" "URLs now use $SERVER_IP." ;;
+        4) val=$(menu "Bind address" "Where should app ports listen?" \
+               0.0.0.0   "All networks (LAN access)" \
+               127.0.0.1 "This machine only" \
+               "$SERVER_IP" "Only $SERVER_IP") || return 0
+           set_config BIND_ADDR "$val"; load_config
+           msg "Saved" "New bind address: $val\n\nRedeploy apps (Application Manager → update) to apply it." ;;
+        5) val=$(input "Memory limit" "Per-container memory limit (e.g. 1g, 2g, 512m):" "$MEM_LIMIT") || return 0
+           [[ "$val" =~ ^[0-9]+[mMgG]$ ]] || { msg "Error" "Use a format like 512m or 2g."; return 0; }
+           set_config MEM_LIMIT "$val"; load_config; msg "Saved" "Applies when apps are next (re)deployed." ;;
+        6) uninstall ;;
+    esac
+}
+
+uninstall() {
+    confirm_danger "Uninstall PatFixIt?\n\nAll PatFixIt containers and the Docker network will be removed." || return 0
+    local wipe=false val
+    fit 12 70
+    if whiptail --title "Delete data?" --defaultno --yesno \
+        "Also DELETE everything in $BASE?\n\nThis includes app data, passwords AND backups. It cannot be undone." "$UI_H" "$UI_W"; then
+        val=$(input "Final check" "Type DELETE to permanently erase $BASE:" "") || return 0
+        [[ "$val" == "DELETE" ]] && wipe=true
+    fi
+    clear
+    compose_each down
+    docker ps -aq --filter "name=patfixit_" | xargs -r docker rm -f >/dev/null
+    docker network rm "$NETWORK" >/dev/null 2>&1 || true
+    rm -f /etc/cron.d/patfixit /usr/local/bin/patfixit-backup
+    if [[ "$wipe" == true ]]; then
+        rm -rf "${BASE:?}"
+        echo "💥 PatFixIt removed and $BASE deleted."
+    else
+        log "PatFixIt removed. Your data is still in $BASE."
+    fi
+    exit 0
+}
+
+show_help() {
+    show_text "Help" <<EOF
+PatFixIt $VERSION
+
+QUICK START
+  1. Run the Quick Deploy Wizard, or pick apps by category.
+  2. Open the URLs shown at the end and create each app's admin account.
+  3. Turn on nightly backups (Backup & Recovery).
+
+WHERE THINGS ARE
+  App data      $DATA/<app>/
+  Settings      $ENV_FILE
+  Passwords     $CREDS_FILE
+  Backups       $BACKUP/
+  Log           $LOG_FILE
+
+COMMAND LINE (no menu)
+  sudo $0 deploy jellyfin navidrome
+  sudo $0 status | list | backup | verify-backup | update | health
+  sudo $0 help
+
+SECURITY NOTES
+  • Apps are served over plain HTTP on your LAN. Use a VPN or your own
+    reverse proxy with HTTPS before exposing anything to the internet.
+  • Vaultwarden's web vault only works over HTTPS.
+  • Databases listen on $DB_BIND only by default.
+
+APPS THAT NEED EXTRA SETUP
+  immich    deploys 4 containers (server, ML, Redis, Postgres); photos are
+            in $DATA/immich/library. The ML container needs ~2GB RAM.
+  homarr    on first visit, set "Usual server address" to $SERVER_IP so
+            apps imported from Docker don't get http://localhost URLs.
+  paperless needs the redis app (added automatically).
+  scrutiny  needs your disks passed in (edit its docker-compose.yml).
+  rustdesk  this is only the ID server (hbbs); add a relay (hbbr) if needed.
+EOF
+}
+
+# ========================= CLI =========================
+usage() {
+    cat <<EOF
+PatFixIt $VERSION — self-hosted homelab manager
+
+Usage: sudo $0 [command] [args]
+
+Commands:
+  menu                 Interactive menu (default)
+  install              Install Docker + dependencies only
+  deploy <app>...      Deploy one or more apps
+  deploy-all           Deploy every core app
+  remove <app>...      Remove app containers (data kept)
+  purge <app>...       Remove apps AND delete their data (asks first)
+  list                 Show all available apps
+  status | urls        Show deployed apps, state and URLs
+  backup               Create a backup now
+  verify-backup [file] Check a backup is readable and complete (default: newest)
+  restore <file>       Restore a backup from $BACKUP (asks first)
+  update               Pull new images and recreate containers
+  health               Run a health check (exit code 1 = app down or disk low)
+  version              Print version
+  help                 Show this help
+
+Environment variables:
+  PATFIXIT_HOME        Where data lives (default: ~/patfixit of the sudo user)
+  PATFIXIT_BIND        Bind address for app ports (default: 0.0.0.0)
+  PATFIXIT_IP          IP to show in URLs (default: auto-detect)
+  PATFIXIT_STARTUP_WAIT  Seconds to watch a new app for crashes (default: 6, 0 = off)
+  NON_INTERACTIVE      true = never prompt
+  NO_COLOR             any value = no colors
+EOF
+}
+
+main() {
+    local cmd=${1:-menu}
+    [[ $# -gt 0 ]] && shift
+    case "$cmd" in
+        -h|--help|help)       usage; exit 0 ;;
+        -v|--version|version) echo "PatFixIt $VERSION"; exit 0 ;;
+        list)                 list_catalog; exit 0 ;;
+    esac
+
+    # Catch typos before installing or changing anything
+    case "$cmd" in
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health) ;;
+        deploy|remove|purge|restore) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
+        *) usage >&2; die "Unknown command: $cmd" ;;
+    esac
+    if [[ "$cmd" == "deploy" ]]; then check_app_names "$@" || exit 1; fi
+
+    require_root "$cmd" "$@"
+    validate_base
+    ensure_layout
+    load_config
+
+    case "$cmd" in
+        menu)
+            [[ -t 0 && -t 1 ]] || die "The menu needs an interactive terminal. Try: $0 help"
+            clear
+            echo "${GREEN}${BOLD}PatFixIt $VERSION${NC} — preparing your server..." >&2
+            setup_host menu
+            main_menu ;;
+        install)    setup_host; log "✅ Ready. Run: sudo $0" ;;
+        deploy)     setup_host; deploy_many "$@" ;;
+        deploy-all) setup_host; mapfile -t _apps < <(apps_in "${CORE_CATEGORIES[@]}"); deploy_many "${_apps[@]}" ;;
+        remove)     need_docker; remove_many "" "$@" ;;
+        purge)      need_docker
+                    ask_tty "Delete $* and ALL of their data? This cannot be undone." || die "Cancelled."
+                    remove_many purge "$@" ;;
+        status|urls) need_docker; status_report ;;
+        backup)     backup_now ;;
+        verify-backup) verify_backup "${1:-}" ;;
+        restore)    need_docker
+                    ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
+                    restore_backup "$1" ;;
+        update)     need_docker; update_containers ;;
+        health)     need_docker; health_report ;;
+    esac
+}
+
+# Run only when executed, not when sourced (lets tests load the functions)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

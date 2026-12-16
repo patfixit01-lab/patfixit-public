@@ -1,0 +1,200 @@
+# 💎 PatFixIt
+
+**One script to set up and run a self-hosted homelab.** PatFixIt installs Docker, then deploys and manages 30+ popular self-hosted apps — dashboards, media servers, file sync, monitoring, databases and backups — from a friendly terminal menu or straight from the command line.
+
+![ShellCheck](https://github.com/patfixit01-lab/patfixit/actions/workflows/shellcheck.yml/badge.svg)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+
+## Features
+
+- 🚀 **Quick Deploy Wizard** — pick a preset (Essentials, Media, Complete) or choose apps yourself
+- 📦 **34 apps** in one catalog, each with its own folder, persistent data and stable port
+- 🔑 **Generated passwords** — no shared default passwords; secrets are stored root-only
+- 🔒 **Safe defaults** — databases only listen on `127.0.0.1`; compose files are `chmod 600`
+- 💾 **Backups** — one-click or nightly (cron), checked after creation, with rotation and a safe restore that never deletes your current data
+- 🚨 **Crash detection** — watches each new app for a few seconds and shows its log if it keeps crashing
+- 🔧 **App manager** — logs, restart, update, remove, per-app stats
+- 🩺 **Dashboard & health check** — disk, memory, containers, network
+- 🖥️ **CLI mode** — everyday actions are scriptable (`deploy`, `status`, `backup`, `update`…)
+- 🌡️ **Raspberry Pi friendly** — pauses deployments when the CPU runs hot
+
+## Requirements
+
+| | Minimum | Recommended |
+|---|---|---|
+| OS | Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS/RHEL, Arch | Ubuntu 22.04+/Debian 12+ |
+| RAM | 2 GB (a few apps) | 4 GB+ (full stack) |
+| Disk | 10 GB free | 20 GB+ free |
+| Access | `sudo` / root | |
+
+Docker and Docker Compose are installed automatically if missing.
+
+## Quick start
+
+Read the script before running it as root — it installs Docker and manages containers.
+
+```bash
+git clone https://github.com/patfixit01-lab/patfixit-public.git patfixit
+cd patfixit
+sudo ./patfixit.sh
+```
+
+Then choose **🚀 Quick Deploy Wizard**. When it finishes you'll get a list of URLs like `http://192.168.1.50:8004`.
+
+## Command line
+
+```bash
+sudo ./patfixit.sh                      # interactive menu
+sudo ./patfixit.sh install              # install Docker + dependencies only
+sudo ./patfixit.sh deploy jellyfin ntfy # deploy specific apps
+sudo ./patfixit.sh deploy-all           # deploy every core app
+sudo ./patfixit.sh status               # what's running + URLs
+sudo ./patfixit.sh backup               # back up now
+sudo ./patfixit.sh verify-backup        # check the newest backup
+sudo ./patfixit.sh health               # exit code 1 = app down or disk low
+sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
+sudo ./patfixit.sh update               # pull new images, recreate containers
+sudo ./patfixit.sh remove jellyfin      # remove container, keep data (accepts several apps)
+sudo ./patfixit.sh purge jellyfin       # remove container AND data (asks first)
+./patfixit.sh list                      # show the app catalog
+./patfixit.sh version
+./patfixit.sh help
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PATFIXIT_HOME` | `~/patfixit` (of the sudo user) | Where all data lives. Must be a folder of its own, not a system folder or your home folder, with no spaces |
+| `PATFIXIT_BIND` | `0.0.0.0` | Address app ports listen on |
+| `PATFIXIT_IP` | auto-detected | IP shown in URLs |
+| `PATFIXIT_STARTUP_WAIT` | `6` | Seconds to watch a new app for crashes (`0` = off) |
+| `NO_COLOR` | unset | Any value turns colors off |
+| `NON_INTERACTIVE` | `false` | `true` = never prompt (for automation) |
+
+In a terminal, `purge` and `restore` ask for confirmation. Scripts and cron jobs are not asked, so check the app name first.
+
+## Apps
+
+Ports are the defaults — if one is taken, PatFixIt picks the next free port and remembers it.
+
+| App | Category | Port | Notes |
+|---|---|---|---|
+| `homarr` | Dashboards & Management | 8004 | Homelab start page |
+| `portainer` | Dashboards & Management | 9000 | Docker management UI |
+| `yacht` | Dashboards & Management | 8001 | Docker web UI |
+| `dockhand` | Dashboards & Management | 3010 | Docker web UI |
+| `homepage` | Dashboards & Management | 3003 | YAML-configured dashboard |
+| `dozzle` | Monitoring | 8888 | Live container logs |
+| `uptime-kuma` | Monitoring | 3001 | Uptime monitoring |
+| `glances` | Monitoring | 61208 | System monitor |
+| `beszel` | Monitoring | 8090 | Lightweight server monitoring |
+| `scrutiny` | Monitoring | 8086 | Disk S.M.A.R.T. monitoring |
+| `vaultwarden` | Security apps (Vaultwarden, Wazuh) | 8012 | Password manager (needs HTTPS) |
+| `wazuh` | Security apps (Vaultwarden, Wazuh) | 1515 | Wazuh manager (agent enrollment) |
+| `filebrowser` | File Management | 8031 | Web file manager |
+| `filerise` | File Management | 3005 | File sharing |
+| `nextcloud` | File Management | 8006 | Cloud storage suite |
+| `paperless` | File Management | 8010 | Documents (needs redis) |
+| `jellyfin` | Media Servers | 8096 | Movies & TV |
+| `navidrome` | Media Servers | 4533 | Music streaming |
+| `immich` | Media Servers | 2283 | Photos (with its own database, Redis and ML) |
+| `it-tools` | Developer Tools | 8085 | Developer utilities |
+| `stirling-pdf` | Developer Tools | 8088 | PDF toolbox |
+| `termix` | Developer Tools | 9292 | Web SSH terminal |
+| `homeassistant` | Automation | 8123 | Home automation |
+| `activepieces` | Automation | 8032 | Workflow automation |
+| `ntfy` | Communication | 8087 | Push notifications |
+| `rustdesk` | Communication | 21116 | Remote desktop ID server (hbbs) |
+| `watchtower` | Maintenance | — | Nightly automatic image updates |
+| `grafana` | Metrics (Grafana + cAdvisor) | 3000 | Dashboards & graphs |
+| `cadvisor` | Metrics (Grafana + cAdvisor) | 8080 | Per-container resource usage |
+| `postgres` | Databases | 5432 | PostgreSQL |
+| `mariadb` | Databases | 3306 | MariaDB |
+| `redis` | Databases | 6379 | Redis |
+| `mongodb` | Databases | 27017 | MongoDB |
+| `duplicati` | Backup | 8200 | Backup UI (to cloud/NAS) |
+
+### Apps that need extra setup
+
+- **Immich** — deploys four containers, like Immich's own compose file: the server, machine learning, Redis (Valkey) and Postgres with the vector extensions. Photos are stored in `data/immich/library`. The ML container needs about 2 GB of RAM.
+- **Paperless-ngx** — needs the `redis` app (added automatically).
+- **Vaultwarden** — the web vault only works over **HTTPS**. Put it behind your own reverse proxy, or reach it through a VPN/tunnel that provides HTTPS.
+- **Scrutiny** — edit `data/scrutiny/docker-compose.yml` to pass your disks in (`devices:`).
+- **RustDesk** — this is the ID server (`hbbs`) only; add a relay (`hbbr`) if your clients need one.
+- **Homarr** — new installs get Homarr 1.x. On first visit, set **Usual server address** to your server's IP, so apps imported from Docker don't get `http://localhost` URLs. Existing 0.x installs stay on 0.x, because 1.x can't read its data; the deploy output shows how to move to 1.x and import your old dashboards.
+- **Watchtower** — updates **every** container on the server each night at 04:00, including ones PatFixIt didn't create. Skip it if you'd rather update by hand with `sudo ./patfixit.sh update`. The project is archived; PatFixIt sets the API version it needs to work with Docker 29+.
+- **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
+- **MongoDB** — version 5 and later needs a CPU with AVX (x86) or ARMv8.2 (ARM). Without it PatFixIt installs `mongo:4.4` (`4.4.18` on a Raspberry Pi 4), which no longer gets updates. On a Proxmox VM, set the CPU type to `host` instead.
+- **Nextcloud / Home Assistant** — finish setup in the web UI on first visit.
+
+## Where things live
+
+```
+~/patfixit/
+├── data/<app>/            # each app's docker-compose.yml + persistent data
+├── config/patfixit.env    # your settings (timezone, bind address, memory limit…)
+├── config/apps.map        # deployed apps and their ports
+├── secrets/credentials.env# generated passwords (root-only)
+├── backups/               # backup archives (root-only)
+└── logs/patfixit.log
+```
+
+To change an app beyond what PatFixIt offers, edit its `data/<app>/docker-compose.yml` and run `docker compose up -d` in that folder. Note that redeploying the app from PatFixIt regenerates the file; if that changes anything, your version is kept beside it as `docker-compose.yml.bak-<date>`.
+
+## Security notes
+
+- Apps are served over **plain HTTP**. That's fine on a home LAN, but **don't port-forward them to the internet**. Use a VPN (e.g. WireGuard/Tailscale) or a reverse proxy with HTTPS that you set up yourself.
+- Databases listen on `127.0.0.1` only. Change `DB_BIND` in `config/patfixit.env` if another machine needs them.
+- Set `BIND_ADDR=127.0.0.1` (Advanced Settings) if you only want to reach apps from the server itself.
+- Several management apps (Portainer, Yacht, Dockhand, Watchtower) get access to the Docker socket, which is equivalent to root on the host. Only deploy the ones you use.
+- Most apps make the **first visitor the admin** — open them right after deploying.
+
+## Backups
+
+- **Create now:** menu → Backup & Recovery, or `sudo ./patfixit.sh backup`
+- **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site.
+- **Check:** every new backup is checked before older ones are deleted. Check one yourself with `sudo ./patfixit.sh verify-backup [file]`.
+- **Restore:** checks the archive, then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
+- **Databases:** backups are taken while apps are running. For a fully consistent copy, stop the apps first (menu → Maintenance & Updates).
+
+Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
+
+Backups include `secrets/`, so treat the archives as sensitive.
+
+## Updating PatFixIt
+
+```bash
+cd patfixit
+git pull
+./patfixit.sh version
+```
+
+This updates the script only. Running apps aren't touched until you redeploy or update them. Check the *Upgrading* notes in [CHANGELOG.md](CHANGELOG.md) for each version.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| An app "keeps crashing" | Read the log lines shown, or `sudo docker logs patfixit_<app>`. Full log: `~/patfixit/logs/patfixit.log` |
+| "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker |
+| Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
+| An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
+| Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>` |
+| FileRise: "Apache has not been designed to serve pages while running as root" | `PUID`/`PGID` were 0. PatFixIt 19.2.0 fixes the setting on start; then redeploy: `sudo ./patfixit.sh deploy filerise` |
+| Filebrowser: "cp: can't create '/config/settings.json': Permission denied" | Redeploy with 19.2.0: `sudo ./patfixit.sh deploy filebrowser` |
+| MongoDB: "Illegal instruction" / "requires a CPU with AVX" | Redeploy with 19.2.0 (falls back to 4.4), or give the VM a CPU type with AVX (Proxmox: `host`) |
+| Homarr adds apps as `http://localhost:<port>` | Homarr 0.x always does this. Move to 1.x (see *Apps that need extra setup*) and set *Usual server address* |
+
+## Uninstall
+
+Menu → Advanced Settings → **Uninstall**. You choose whether to keep or delete `~/patfixit` (deleting requires typing `DELETE`).
+
+## Contributing
+
+1. Fork the repository and create a branch.
+2. To add an app, add **one line** to the catalog (`app name image port container-port category "description"`) and, if it needs volumes or environment variables, a case in `app_opts` / `app_env`.
+3. Run `shellcheck patfixit.sh tests/run.sh` and `bash tests/run.sh` (uses a fake Docker, needs Python 3 with PyYAML) — CI runs both on every push and pull request.
+4. Open a pull request.
+
+## License
+
+[MIT](LICENSE)
