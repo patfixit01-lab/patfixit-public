@@ -58,6 +58,21 @@ selected_apps() {
     fi
 }
 
+newest_backup() {  # full path of the newest backup, or nothing
+    local n; n=$(list_backups | head -n 1)
+    [[ -n "$n" ]] && echo "$BACKUP/$n"
+}
+
+preview_compose() {  # preview_compose APP SCRATCH_DIR CREDS -> writes what a redeploy would generate, with real paths
+    local a=$1 d=$2 creds=$3
+    mkdir -p "$d"
+    [[ -f "$DATA/$a/docker-compose.yml" ]] && cp "$DATA/$a/docker-compose.yml" "$d/"   # lets write_compose see an old Homarr
+    ( CREDS_FILE="$creds"; write_compose "$a" "$(app_bind "$a")" "$(app_port_of "$a")" "$d" ) 2>/dev/null || return 1
+    sed -i "s#$d#$DATA/$a#g" "$d/docker-compose.yml"   # volumes point at the real data folder, not the scratch copy
+    [[ -f "$DATA/$a/docker-compose.override.yml" ]] && cp "$DATA/$a/docker-compose.override.yml" "$d/"
+    return 0
+}
+
 arch_name() { case "$(uname -m)" in x86_64|amd64) echo amd64 ;; aarch64|arm64) echo arm64 ;; armv7l) echo arm ;; *) uname -m ;; esac; }
 
 # Where a host-side check reaches the app: 0.0.0.0 -> 127.0.0.1
@@ -207,10 +222,8 @@ preflight() {
     arch=$(arch_name)
     local changed="" invalid="" noimg="" deps=""
     for a in "${apps[@]}"; do
-        local d="$tmp/$a" port; mkdir -p "$d"; port=$(app_port_of "$a")
-        [[ -f "$DATA/$a/docker-compose.yml" ]] && cp "$DATA/$a/docker-compose.yml" "$d/"
-        if ! ( CREDS_FILE="$tmp/creds"; write_compose "$a" "$(app_bind "$a")" "$port" "$d" ) 2>/dev/null; then invalid+="$a "; continue; fi
-        [[ -f "$DATA/$a/docker-compose.override.yml" ]] && cp "$DATA/$a/docker-compose.override.yml" "$d/"
+        local d="$tmp/$a"
+        preview_compose "$a" "$d" "$tmp/creds" || { invalid+="$a "; continue; }
         (cd "$d" && docker compose config -q 2>/dev/null) || invalid+="$a "
         cmp -s <(grep -v '^#' "$d/docker-compose.yml") <(grep -v '^#' "$DATA/$a/docker-compose.yml" 2>/dev/null) || changed+="$a "
         while read -r img; do
@@ -249,7 +262,7 @@ preflight() {
 
     # 6. Backups
     local newest age
-    newest=$(list_backups | head -n 1)
+    newest=$(newest_backup)
     if [[ -z "$newest" ]]; then chk critical FAIL "Recent backup" "none — deploy creates one, or run: sudo ./patfixit.sh backup"
     else
         age=$(( ( $(date +%s) - $(stat -c %Y "$newest") ) / 3600 ))
@@ -367,8 +380,8 @@ deploy_release() {
 
     snapshot "$ts" "${apps[@]}"
     backup_now || { error "❌ Backup failed. Nothing was deployed."; exit 1; }
-    newest=$(list_backups | head -n 1)
-    backup_is_valid "$newest" || { error "❌ The new backup didn't verify. Nothing was deployed."; exit 1; }
+    newest=$(newest_backup)
+    [[ -n "$newest" ]] && backup_is_valid "$newest" || { error "❌ The new backup didn't verify. Nothing was deployed."; exit 1; }
     echo "BACKUP=$newest" >> "$snap/meta"
     log "💾 Pre-deploy backup verified: $newest"
 

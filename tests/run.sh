@@ -131,6 +131,17 @@ t "release: snapshot + rollback restore"   "$R"'; record_app ntfy 8090; mkdir -p
                                             [[ $(cat $DATA/ntfy/docker-compose.yml) == old ]] && grep -q "tag sha256:old binwiederhold/ntfy:latest" $BASE/calls \
                                               && grep -q "compose up -d --force-recreate" $BASE/calls'
 
+t "release: newest backup is a full path"  "$R"'; touch -d "2 days ago" $BACKUP/patfixit_old.tar.gz; touch $BACKUP/patfixit_new.tar.gz
+                                            [[ $(newest_backup) == "$BACKUP/patfixit_new.tar.gz" ]]'
+t "release: no backups -> empty, no crash" "$R"'; [[ -z $(newest_backup) ]]'
+t "release: unchanged app isn't 'changed'" "$R"'; record_app uptime-kuma 3001; mkdir -p $DATA/uptime-kuma
+                                            write_compose uptime-kuma "$(app_bind uptime-kuma)" 3001 $DATA/uptime-kuma
+                                            preview_compose uptime-kuma $BASE/scratch/uptime-kuma "$CREDS_FILE"
+                                            cmp -s <(grep -v "^#" $BASE/scratch/uptime-kuma/docker-compose.yml) <(grep -v "^#" $DATA/uptime-kuma/docker-compose.yml)'
+t "release: changed app is detected"       "$R"'; record_app uptime-kuma 3001; mkdir -p $DATA/uptime-kuma; echo "services: {}" > $DATA/uptime-kuma/docker-compose.yml
+                                            preview_compose uptime-kuma $BASE/scratch/uptime-kuma "$CREDS_FILE"
+                                            ! cmp -s <(grep -v "^#" $BASE/scratch/uptime-kuma/docker-compose.yml) <(grep -v "^#" $DATA/uptime-kuma/docker-compose.yml)'
+
 # --- backups
 t "backup is created and verifies"         'deploy_many ntfy; backup_now && verify_backup && [[ -z "$(find "$BACKUP" -name "*.partial")" ]]'
 t "damaged backup is detected"             'backup_now; f=$(list_backups); truncate -s 60 "$BACKUP/$f"; ! verify_backup'

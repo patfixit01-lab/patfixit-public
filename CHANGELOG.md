@@ -1,5 +1,20 @@
 # Changelog
 
+## 19.3.2
+
+### Fixed
+- `tools/release.sh preflight` crashed at the backup check, and `deploy` would have stopped after taking its backup: backup names were treated as full paths (introduced in 19.3.1)
+- `preflight` reported every app with a data folder as "will change" even when a redeploy would change nothing
+
+### Added
+- CI: compose validation of all 34 apps (`tests/compose_validate.sh`), YAML lint, gitleaks secret scan of the full history (checksum-verified download), a check that the script version has a CHANGELOG section and matches the release tag, and job timeouts
+- CI fails if the release preflight crashes instead of finishing its checklist
+
+### Changed
+- GitHub Actions are pinned to commit SHAs
+- `patfixit-public` is the only maintained repository
+
+
 ## 19.3.1
 
 ### Fixed
