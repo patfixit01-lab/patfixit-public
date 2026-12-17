@@ -67,7 +67,8 @@ preview_compose() {  # preview_compose APP SCRATCH_DIR CREDS -> writes what a re
     local a=$1 d=$2 creds=$3
     mkdir -p "$d"
     [[ -f "$DATA/$a/docker-compose.yml" ]] && cp "$DATA/$a/docker-compose.yml" "$d/"   # lets write_compose see an old Homarr
-    ( CREDS_FILE="$creds"; write_compose "$a" "$(app_bind "$a")" "$(app_port_of "$a")" "$d" ) 2>/dev/null || return 1
+    local CREDS_FILE=$creds   # dynamic scope: write_compose reads the scratch copy, the real file is untouched
+    write_compose "$a" "$(app_bind "$a")" "$(app_port_of "$a")" "$d" 2>/dev/null || return 1
     sed -i "s#$d#$DATA/$a#g" "$d/docker-compose.yml"   # volumes point at the real data folder, not the scratch copy
     [[ -f "$DATA/$a/docker-compose.override.yml" ]] && cp "$DATA/$a/docker-compose.override.yml" "$d/"
     return 0
