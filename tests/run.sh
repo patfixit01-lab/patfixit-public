@@ -99,6 +99,38 @@ t "database dumps are written"             'docker() { case "$1 $2" in "inspect 
 t "a failed dump leaves no empty file"     'docker() { case "$1 $2" in "inspect -f") echo true ;; *) return 1 ;; esac; }
                                             ! dump_databases $DATA 2>/dev/null && [[ ! -e $DATA/mariadb/dumps/mariadb.sql.gz.partial ]]'
 
+t "stable app without healthcheck passes"  'STARTUP_WAIT=4; sleep() { :; }
+                                            docker() { case "$*" in *RestartCount*) echo 0 ;; *State.Health*) echo "" ;; *) return 1 ;; esac; }
+                                            app_state() { echo running; }; stays_up demo'
+t "crash-looping app fails"                'STARTUP_WAIT=4; sleep() { :; }; echo 0 > $BASE/rc
+                                            docker() { case "$*" in *RestartCount*) n=$(( $(cat $BASE/rc) + 1 )); echo $n > $BASE/rc; echo $n ;; *) echo "" ;; esac; }
+                                            app_state() { echo running; }; ! stays_up demo'
+t "unhealthy app fails"                    'STARTUP_WAIT=4; sleep() { :; }
+                                            docker() { case "$*" in *RestartCount*) echo 0 ;; *State.Health*) echo yes ;; esac; }
+                                            app_state() { echo unhealthy; }; ! stays_up demo'
+t "healthy app passes early"               'STARTUP_WAIT=4; sleep() { :; }
+                                            docker() { case "$*" in *RestartCount*) echo 0 ;; *State.Health*) echo yes ;; esac; }
+                                            app_state() { echo running; }; stays_up demo'
+
+# --- release tool (tools/release.sh)
+R='source "${SCRIPT%/*}/tools/release.sh"; REPO=$BASE; ensure_layout; load_config'
+t "release: critical FAIL blocks deploy"   "$R"'; chk normal FAIL x y >/dev/null; (( BLOCKED == 0 )) && chk critical FAIL a b >/dev/null && (( BLOCKED == 1 ))'
+t "release: immich must answer pong"       "$R"'; record_app immich 2283; app_state() { echo running; }
+                                            curl() { echo pong; }; docker() { echo true; }; functional_check immich'
+t "release: immich without DB fails"       "$R"'; record_app immich 2283; app_state() { echo running; }
+                                            curl() { echo pong; }; docker() { echo false; }; ! functional_check immich'
+t "release: activepieces flags must be 200" "$R"'; record_app activepieces 8032; app_state() { echo running; }
+                                            curl() { echo 500; }; ! functional_check activepieces && curl() { echo 200; } && functional_check activepieces'
+t "release: no answer is a failure"        "$R"'; record_app it-tools 8085; app_state() { echo running; }; curl() { echo 000; }; ! functional_check it-tools'
+t "release: stopped container fails"       "$R"'; record_app it-tools 8085; app_state() { echo exited; }; ! functional_check it-tools'
+t "release: admin apps checked locally"    "$R"'; ADMIN_BIND=127.0.0.1; BIND_ADDR=0.0.0.0; [[ $(app_host dozzle) == 127.0.0.1 && $(app_host jellyfin) == 127.0.0.1 ]]'
+t "release: snapshot + rollback restore"   "$R"'; record_app ntfy 8090; mkdir -p $DATA/ntfy; echo old > $DATA/ntfy/docker-compose.yml
+                                            docker() { case "$1" in ps) echo patfixit_ntfy ;; inspect) [[ "$3" == *Config.Image* ]] && echo binwiederhold/ntfy:latest || echo sha256:old ;; *) echo "docker $*" >> $BASE/calls ;; esac; }
+                                            snapshot 20260101-000000 ntfy >/dev/null 2>&1; echo new > $DATA/ntfy/docker-compose.yml
+                                            rollback $BASE/releases/20260101-000000 >/dev/null 2>&1
+                                            [[ $(cat $DATA/ntfy/docker-compose.yml) == old ]] && grep -q "tag sha256:old binwiederhold/ntfy:latest" $BASE/calls \
+                                              && grep -q "compose up -d --force-recreate" $BASE/calls'
+
 # --- backups
 t "backup is created and verifies"         'deploy_many ntfy; backup_now && verify_backup && [[ -z "$(find "$BACKUP" -name "*.partial")" ]]'
 t "damaged backup is detected"             'backup_now; f=$(list_backups); truncate -s 60 "$BACKUP/$f"; ! verify_backup'

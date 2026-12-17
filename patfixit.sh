@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.3.0"
+readonly VERSION="19.3.1"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -837,9 +837,10 @@ stays_up() {  # stays_up NAME -> false if the container stops, restarts or turns
         [[ "$now" == "$first" ]] || return 1
         case "$(app_state "$1")" in
             restarting|exited|dead|missing|unhealthy) return 1 ;;
-            running) [[ "$health" == yes ]] && return 0 ;;   # healthcheck passed
+            running) if [[ "$health" == yes ]]; then return 0; fi ;;   # healthcheck passed
         esac
     done
+    return 0   # stayed up for the whole watch
 }
 
 keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeploying changed anything in it

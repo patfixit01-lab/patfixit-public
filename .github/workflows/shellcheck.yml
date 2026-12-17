@@ -16,7 +16,7 @@ jobs:
       - name: Syntax check
         run: bash -n patfixit.sh
       - name: ShellCheck
-        run: shellcheck patfixit.sh tests/run.sh
+        run: shellcheck -x patfixit.sh tests/run.sh tools/release.sh
       - name: Smoke test (help, version, catalog)
         run: |
           ./patfixit.sh help
@@ -40,6 +40,8 @@ jobs:
       - name: Status
         if: always()
         run: sudo -E ./patfixit.sh status
+      - name: Functional checks (tools/release.sh verify)
+        run: sudo -E VERIFY_TIMEOUT=120 tools/release.sh verify
       - name: Backup with database dumps
         run: |
           sudo -E ./patfixit.sh deploy postgres

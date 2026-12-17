@@ -1,5 +1,18 @@
 # Changelog
 
+## 19.3.1
+
+### Fixed
+- Deploy reported every app without a Docker healthcheck as "keeps crashing", even when it was running fine (introduced in 19.3.0)
+
+### Added
+- `tools/release.sh` for production roll-outs:
+  - `preflight` — read-only checklist with PASS / WARN / FAIL: code matches the release, Docker, disk, settings, PUID, secret permissions, every compose file validated with `docker compose config`, images available for this CPU, app dependencies, database data versions, MongoDB image changes, backup age and integrity, current health, HTTP, and HTTPS certificates (`HTTPS_URLS`)
+  - `deploy` — runs the preflight, asks you to type `DEPLOY <version>`, snapshots compose files, settings and the exact images now running, takes and verifies a backup, redeploys, checks that each app actually works (not just that it runs), and rolls back automatically if one doesn't
+  - `verify`, `rollback [snapshot]`, `snapshots`
+- CI runs the functional checks against real containers
+
+
 ## 19.3.0
 
 ### Upgrading

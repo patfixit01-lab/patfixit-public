@@ -173,6 +173,21 @@ Backups are stored on the same server as your data. Copy them to another machine
 
 Backups include `secrets/`, so treat the archives as sensitive.
 
+## Production roll-outs
+
+`tools/release.sh` wraps an update in checks and a way back:
+
+```bash
+sudo tools/release.sh preflight     # read-only checklist: PASS / WARN / FAIL
+sudo tools/release.sh deploy        # asks you to type "DEPLOY <version>" first
+sudo tools/release.sh verify        # does each app actually work?
+sudo tools/release.sh rollback      # back to the last snapshot
+```
+
+`deploy` refuses to start if a critical check fails. Before changing anything it snapshots every app's compose files, your settings and the exact image each container runs, then takes and verifies a backup. After redeploying, it checks each app properly: Immich must answer its ping API with its database, Redis and ML running, Activepieces must serve its API, databases must accept connections, and every web app must respond. If any check fails, it rolls back to the snapshot on its own. Set `HTTPS_URLS="https://photos.example.com …"` to check your proxied sites and certificates as well.
+
+Rollback restores containers, compose files and settings. It does not roll back app data, because an app may have migrated its database during the deploy. If that happened, restore the pre-deploy backup, whose path is in the release log. Logs and snapshots are kept in `~/patfixit/releases/`.
+
 ## Updating PatFixIt
 
 ```bash
