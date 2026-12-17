@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.2.0"
+readonly VERSION="19.3.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -45,14 +45,17 @@ LOG_FILE="$LOG_DIR/patfixit.log"
 
 NETWORK="patfixit_net"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
-STARTUP_WAIT="${PATFIXIT_STARTUP_WAIT:-6}"   # seconds to watch a new container for crashes
-[[ "$STARTUP_WAIT" =~ ^[0-9]+$ ]] || STARTUP_WAIT=6
+STARTUP_WAIT="${PATFIXIT_STARTUP_WAIT:-15}"  # seconds to watch a new container for crashes (x4 if it has a healthcheck)
+[[ "$STARTUP_WAIT" =~ ^[0-9]+$ ]] || STARTUP_WAIT=15
 COMPOSE=()
 
 SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
-BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
+BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
+AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""
+# Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
+ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 SERVER_IP_OVERRIDE=""
 
 # ========================= LOGGING =========================
@@ -274,6 +277,8 @@ app_env() {
             env_line AP_FRONTEND_URL "http://$SERVER_IP:$port" ;;
         watchtower)
             env_line WATCHTOWER_CLEANUP "true"
+            # Report new images only, unless AUTO_UPDATE=true: unreviewed :latest images shouldn't go live overnight
+            [[ "$AUTO_UPDATE" == true ]] || env_line WATCHTOWER_MONITOR_ONLY "true"
             env_line WATCHTOWER_SCHEDULE "0 0 4 * * *"
             # Watchtower asks for API 1.25, which Docker 29+ rejects. Use the oldest it accepts.
             local api; api=$(docker version --format '{{.Server.MinAPIVersion}}' 2>/dev/null)
@@ -408,6 +413,30 @@ default_ids() {  # default_ids -> "UID GID" of the user apps should run as; neve
     echo "${uid:-1000} ${gid:-1000}"
 }
 
+is_ipv4() { [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] \
+    && (( BASH_REMATCH[1] < 256 && BASH_REMATCH[2] < 256 && BASH_REMATCH[3] < 256 && BASH_REMATCH[4] < 256 )); }
+
+read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never runs the file as code
+    local line key val n=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if ! [[ "$line" =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+            warn "⚠️ $1 line $n isn't KEY=VALUE — ignored"; continue
+        fi
+        key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+        val=${val%%[[:space:]]#*}                       # trailing comment
+        val=${val%"${val##*[![:space:]]}"}              # trailing spaces
+        if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
+        elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
+        case "$key" in
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE)
+                printf -v "$key" '%s' "$val" ;;
+            *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
+        esac
+    done < "$1"
+}
+
 load_config() {
     local ids
     detect_network
@@ -424,8 +453,13 @@ PUID=${ids[0]}
 PGID=${ids[1]}
 # Address app ports listen on (0.0.0.0 = all interfaces, 127.0.0.1 = this machine only)
 BIND_ADDR=${PATFIXIT_BIND:-0.0.0.0}
+# Admin apps that can control Docker or the host (Portainer, Yacht, Dockhand, Dozzle,
+# Glances, cAdvisor, Termix). Reach them via Nginx Proxy Manager or an SSH tunnel.
+ADMIN_BIND=127.0.0.1
 # Databases listen on this address (keep 127.0.0.1 unless you know you need more)
 DB_BIND=127.0.0.1
+# Watchtower: false = only report new images, true = install them nightly
+AUTO_UPDATE=false
 # Memory limit per container
 MEM_LIMIT=2g
 # How many backups to keep
@@ -436,9 +470,15 @@ EOF
         chmod 600 "$ENV_FILE"
         log "📝 Created $ENV_FILE"
     fi
-    bash -n "$ENV_FILE" 2>/dev/null || die "❌ $ENV_FILE has a syntax error. Check it with: bash -n $ENV_FILE"
-    # shellcheck source=/dev/null
-    source "$ENV_FILE"
+    read_env_file "$ENV_FILE"
+    local var
+    for var in BIND_ADDR ADMIN_BIND DB_BIND; do
+        if ! is_ipv4 "${!var}"; then
+            warn "⚠️ $var='${!var}' isn't an IPv4 address — using 127.0.0.1"
+            printf -v "$var" '%s' 127.0.0.1
+        fi
+    done
+    [[ "$AUTO_UPDATE" == true || "$AUTO_UPDATE" == false ]] || { warn "⚠️ AUTO_UPDATE='$AUTO_UPDATE' must be true or false — using false"; AUTO_UPDATE=false; }
     [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { warn "⚠️ KEEP_BACKUPS='$KEEP_BACKUPS' isn't a number above 0 — using 7"; KEEP_BACKUPS=7; }
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
@@ -449,7 +489,20 @@ EOF
     fi
     [[ -n "${PATFIXIT_BIND:-}" ]] && BIND_ADDR=$PATFIXIT_BIND
     [[ -n "${SERVER_IP_OVERRIDE:-}" ]] && SERVER_IP=$SERVER_IP_OVERRIDE
+    refresh_nightly_script
     return 0
+}
+
+refresh_nightly_script() {  # keeps an installed nightly backup script in step with this version
+    local f=/usr/local/bin/patfixit-backup
+    [[ -f "$f" && -w "$f" ]] || return 0
+    grep -qxF "BASE=\"$BASE\"" "$f" || return 0          # belongs to another PATFIXIT_HOME
+    grep -qF "PatFixIt $VERSION —" "$f" && return 0
+    if nightly_backup_script > "$f.new" && chmod 755 "$f.new" && mv "$f.new" "$f"; then
+        log "🔄 Updated the nightly backup script to $VERSION"
+    else
+        rm -f "$f.new"
+    fi
 }
 
 # ========================= HOST SETUP =========================
@@ -616,7 +669,11 @@ get_port() {  # get_port NAME BASE_PORT -> stable host port for this app
     echo "$p"
 }
 
-app_bind() { [[ "${APP_CAT[$1]:-}" == "databases" ]] && echo "$DB_BIND" || echo "$BIND_ADDR"; }
+app_bind() {  # app_bind NAME -> address the app's port listens on
+    if [[ "${APP_CAT[$1]:-}" == "databases" ]]; then echo "$DB_BIND"
+    elif [[ "$ADMIN_APPS" == *" $1 "* ]]; then echo "$ADMIN_BIND"
+    else echo "$BIND_ADDR"; fi
+}
 
 app_url() {  # app_url NAME PORT
     local name=$1 port=$2 bind
@@ -624,7 +681,8 @@ app_url() {  # app_url NAME PORT
     bind=$(app_bind "$name")
     case "${APP_CAT[$name]:-}" in
         databases) echo "$bind:$port" ;;
-        *) if [[ "$bind" == "127.0.0.1" ]]; then echo "http://127.0.0.1:$port"; else echo "http://$SERVER_IP:$port"; fi ;;
+        *) if [[ "$bind" == "127.0.0.1" ]]; then echo "http://127.0.0.1:$port (this machine only — ssh -L $port:127.0.0.1:$port)"
+           else echo "http://$SERVER_IP:$port"; fi ;;
     esac
 }
 
@@ -717,6 +775,7 @@ write_compose() {
         umask 077   # compose files can contain generated passwords
         {
             echo "# Generated by PatFixIt $VERSION — redeploying the app overwrites this file."
+            echo "# Your own changes go in docker-compose.override.yml next to it; Compose merges it in."
             echo "services:"
             if [[ "$name" == immich ]]; then
                 immich_services "$bind" "$port" "$dir"
@@ -767,14 +826,19 @@ app_state() {  # app_state NAME -> running, unhealthy, restarting, exited, missi
 # Menus only use emoji that whiptail measures correctly; newer ones push the box border out of line
 state_icon() { case "$1" in running) echo "✅" ;; starting) echo "⏳" ;; *) echo "🔴" ;; esac; }
 
-stays_up() {  # stays_up NAME -> false if the container stops or restarts within STARTUP_WAIT
-    local c="patfixit_$1" first now waited=0
+stays_up() {  # stays_up NAME -> false if the container stops, restarts or turns unhealthy while watched
+    local c="patfixit_$1" first now waited=0 limit=$STARTUP_WAIT health
     first=$(docker inspect -f '{{.RestartCount}}' "$c" 2>/dev/null) || return 1
-    while (( waited < STARTUP_WAIT )); do
+    health=$(docker inspect -f '{{if .State.Health}}yes{{end}}' "$c" 2>/dev/null)
+    [[ "$health" == yes ]] && limit=$((STARTUP_WAIT * 4))   # wait for the image's own healthcheck verdict
+    while (( waited < limit )); do
         sleep 2; waited=$((waited + 2))
         now=$(docker inspect -f '{{.RestartCount}}' "$c" 2>/dev/null) || return 1
         [[ "$now" == "$first" ]] || return 1
-        case "$(app_state "$1")" in restarting|exited|dead|missing) return 1 ;; esac
+        case "$(app_state "$1")" in
+            restarting|exited|dead|missing|unhealthy) return 1 ;;
+            running) [[ "$health" == yes ]] && return 0 ;;   # healthcheck passed
+        esac
     done
 }
 
@@ -784,6 +848,7 @@ keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeployi
     saved="$new.bak-$(date +%F_%H%M%S)"
     mv "$old" "$saved"
     warn "⚠️ The compose file changed. Previous version, with any edits of yours: $saved"
+    warn "   Put your own changes in $(dirname "$new")/docker-compose.override.yml — redeploys never touch it."
 }
 
 deploy_app() {
@@ -922,8 +987,41 @@ verify_backup() {  # verify_backup [FILE] -> newest backup by default
     else error "❌ Backup is damaged or incomplete: $file"; return 1; fi
 }
 
+# Database dumps, written next to each database's files before every backup, so a backup
+# can be restored even if the live files were mid-write. Copied into the nightly script.
+# shellcheck disable=SC2016  # the commands are expanded inside the database container, on purpose
+dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database failed to dump
+    local data=$1 rc=0 c out
+    running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
+    dump() {  # dump CONTAINER FILE COMMAND
+        local c=$1 file=$2; shift 2
+        mkdir -p "$(dirname "$file")"
+        if ( umask 077; docker exec "$c" sh -c "$*" | gzip > "$file.partial" ) && [[ -s "$file.partial" ]]; then
+            mv "$file.partial" "$file"
+        else
+            rm -f "$file.partial"; echo "database dump FAILED: $c" >&2; return 1
+        fi
+    }
+    for c in postgres immich_db; do
+        running "patfixit_$c" || continue
+        out="$data/${c%%_db}/dumps/$c.sql.gz"
+        dump "patfixit_$c" "$out" 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' || rc=1
+    done
+    if running patfixit_mariadb; then
+        dump patfixit_mariadb "$data/mariadb/dumps/mariadb.sql.gz" \
+            'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump --all-databases --single-transaction -uroot' || rc=1
+    fi
+    if running patfixit_mongodb; then
+        dump patfixit_mongodb "$data/mongodb/dumps/mongodb.archive.gz" \
+            'mongodump --quiet --archive -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin' || rc=1
+    fi
+    return $rc
+}
+
 backup_now() {
     local archive rc
+    log "🗄️ Dumping databases..."
+    dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup still has its raw files. See $LOG_FILE"
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
     log "💾 Creating backup (data, config, secrets)..."
     # Written as .partial and renamed once checked, so a bad backup never replaces a good one
@@ -935,7 +1033,7 @@ backup_now() {
         error "❌ Backup failed, older backups were kept — see $LOG_FILE"
         return 1
     fi
-    (( rc == 1 )) && warn "⚠️ Some files changed during backup. Stop apps first for a fully consistent copy of databases."
+    (( rc == 1 )) && info "ℹ️ Some files changed while being read (normal for running apps); databases are covered by their dumps in data/<app>/dumps/."
     prune_backups "$KEEP_BACKUPS"
     log "✅ Backup created and checked: $archive ($(du -h "$archive" | cut -f1))"
 }
@@ -962,6 +1060,8 @@ BACKUP="$BACKUP"
 KEEP=$KEEP_BACKUPS
 ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
 fail() { rm -f "\$ARCHIVE.partial"; echo "\$(date '+%F %T') backup FAILED: \$1 (older backups kept)"; exit 1; }
+$(declare -f dump_databases)
+dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
 tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
 rc=\$?
 (( rc > 1 )) && fail "tar exit \$rc"
@@ -1494,7 +1594,7 @@ Environment variables:
   PATFIXIT_HOME        Where data lives (default: ~/patfixit of the sudo user)
   PATFIXIT_BIND        Bind address for app ports (default: 0.0.0.0)
   PATFIXIT_IP          IP to show in URLs (default: auto-detect)
-  PATFIXIT_STARTUP_WAIT  Seconds to watch a new app for crashes (default: 6, 0 = off)
+  PATFIXIT_STARTUP_WAIT  Seconds to watch a new app for crashes (default: 15, x4 with a healthcheck, 0 = off)
   NON_INTERACTIVE      true = never prompt
   NO_COLOR             any value = no colors
 EOF

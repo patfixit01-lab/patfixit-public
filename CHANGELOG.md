@@ -1,5 +1,24 @@
 # Changelog
 
+## 19.3.0
+
+### Upgrading
+- **Admin apps become local-only on redeploy.** Portainer, Yacht, Dockhand, Dozzle, Glances, cAdvisor and Termix now listen on `ADMIN_BIND` (default `127.0.0.1`). Reach them through Nginx Proxy Manager or `ssh -L <port>:127.0.0.1:<port> you@server`. To keep the old behaviour, add `ADMIN_BIND=0.0.0.0` to `config/patfixit.env` before redeploying.
+- **Watchtower stops installing updates** once redeployed: it only reports them. Add `AUTO_UPDATE=true` to `config/patfixit.env` to keep automatic updates.
+- `config/patfixit.env` is no longer run as shell code. Plain `KEY=VALUE` lines keep working; anything else (commands, `export`, unknown keys) is ignored with a warning, and an unclosed quote stops the script.
+- If nightly backups are set up, the nightly script is updated automatically the next time you run PatFixIt, so it also dumps databases.
+
+### Added
+- Database dumps before every backup: Postgres, Immich, MariaDB and MongoDB are dumped to `data/<app>/dumps/` while running
+- `docker-compose.override.yml` support documented and pointed to from every generated compose file — your changes survive redeploys
+- `ADMIN_BIND` and `AUTO_UPDATE` settings
+
+### Changed
+- Deploy watches a new app for 15 seconds instead of 6. Apps with a healthcheck (e.g. Immich) are watched up to 60 seconds and pass as soon as they report healthy; an unhealthy result now counts as a failed deploy
+- `BIND_ADDR`, `ADMIN_BIND` and `DB_BIND` must be IPv4 addresses; anything else falls back to `127.0.0.1`
+- CI also deploys a few real apps in Docker and checks that they stay up
+
+
 ## 19.2.0
 
 ### Upgrading

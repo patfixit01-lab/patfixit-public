@@ -104,7 +104,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 | `activepieces` | Automation | 8032 | Workflow automation |
 | `ntfy` | Communication | 8087 | Push notifications |
 | `rustdesk` | Communication | 21116 | Remote desktop ID server (hbbs) |
-| `watchtower` | Maintenance | — | Nightly automatic image updates |
+| `watchtower` | Maintenance | — | Nightly check for new images (reports only, unless `AUTO_UPDATE=true`) |
 | `grafana` | Metrics (Grafana + cAdvisor) | 3000 | Dashboards & graphs |
 | `cadvisor` | Metrics (Grafana + cAdvisor) | 8080 | Per-container resource usage |
 | `postgres` | Databases | 5432 | PostgreSQL |
@@ -121,7 +121,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 - **Scrutiny** — edit `data/scrutiny/docker-compose.yml` to pass your disks in (`devices:`).
 - **RustDesk** — this is the ID server (`hbbs`) only; add a relay (`hbbr`) if your clients need one.
 - **Homarr** — new installs get Homarr 1.x. On first visit, set **Usual server address** to your server's IP, so apps imported from Docker don't get `http://localhost` URLs. Existing 0.x installs stay on 0.x, because 1.x can't read its data; the deploy output shows how to move to 1.x and import your old dashboards.
-- **Watchtower** — updates **every** container on the server each night at 04:00, including ones PatFixIt didn't create. Skip it if you'd rather update by hand with `sudo ./patfixit.sh update`. The project is archived; PatFixIt sets the API version it needs to work with Docker 29+.
+- **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy it to install updates automatically. The project is archived; PatFixIt sets the API version it needs to work with Docker 29+.
 - **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
 - **MongoDB** — version 5 and later needs a CPU with AVX (x86) or ARMv8.2 (ARM). Without it PatFixIt installs `mongo:4.4` (`4.4.18` on a Raspberry Pi 4), which no longer gets updates. On a Proxmox VM, set the CPU type to `host` instead.
 - **Nextcloud / Home Assistant** — finish setup in the web UI on first visit.
@@ -138,14 +138,27 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 └── logs/patfixit.log
 ```
 
-To change an app beyond what PatFixIt offers, edit its `data/<app>/docker-compose.yml` and run `docker compose up -d` in that folder. Note that redeploying the app from PatFixIt regenerates the file; if that changes anything, your version is kept beside it as `docker-compose.yml.bak-<date>`.
+To change an app beyond what PatFixIt offers, create `data/<app>/docker-compose.override.yml` and run `docker compose up -d` in that folder. Compose merges it with the generated file, and PatFixIt never touches it, so your changes survive redeploys and updates. For example, to publish Dozzle on the LAN:
+
+```yaml
+services:
+  dozzle:
+    ports: !override
+      - "0.0.0.0:8888:8080"
+```
+
+Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version is kept beside it as `docker-compose.yml.bak-<date>`).
 
 ## Security notes
 
 - Apps are served over **plain HTTP**. That's fine on a home LAN, but **don't port-forward them to the internet**. Use a VPN (e.g. WireGuard/Tailscale) or a reverse proxy with HTTPS that you set up yourself.
 - Databases listen on `127.0.0.1` only. Change `DB_BIND` in `config/patfixit.env` if another machine needs them.
-- Set `BIND_ADDR=127.0.0.1` (Advanced Settings) if you only want to reach apps from the server itself.
-- Several management apps (Portainer, Yacht, Dockhand, Watchtower) get access to the Docker socket, which is equivalent to root on the host. Only deploy the ones you use.
+- Docker publishes ports with its own firewall rules, so **UFW does not block them**. Choose what listens where with these settings in `config/patfixit.env`:
+  - `BIND_ADDR` — normal apps (default `0.0.0.0`, the whole LAN). Set `127.0.0.1` and put [Nginx Proxy Manager](https://nginxproxymanager.com) with HTTPS in front to expose only what you choose.
+  - `ADMIN_BIND` — apps that control Docker or the host, or have no login of their own: Portainer, Yacht, Dockhand, Dozzle, Glances, cAdvisor and Termix (default `127.0.0.1`, this machine only). Reach them through Nginx Proxy Manager with an access list, or an SSH tunnel: `ssh -L 8888:127.0.0.1:8888 you@server`.
+  - `DB_BIND` — databases (default `127.0.0.1`).
+- Mounting the Docker socket read-only (`:ro`) does **not** make the Docker API read-only. Homarr, Homepage, Dozzle and Glances can still control Docker, which is equivalent to root on the host. Only deploy the ones you use.
+- `config/patfixit.env` is read as `KEY=VALUE` settings, never run as code.
 - Most apps make the **first visitor the admin** — open them right after deploying.
 
 ## Backups
@@ -154,7 +167,7 @@ To change an app beyond what PatFixIt offers, edit its `data/<app>/docker-compos
 - **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site.
 - **Check:** every new backup is checked before older ones are deleted. Check one yourself with `sudo ./patfixit.sh verify-backup [file]`.
 - **Restore:** checks the archive, then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
-- **Databases:** backups are taken while apps are running. For a fully consistent copy, stop the apps first (menu → Maintenance & Updates).
+- **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
 
 Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
 
@@ -178,7 +191,8 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker |
 | Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
 | An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
-| Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>` |
+| Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>`. Move them to `docker-compose.override.yml` |
+| Portainer, Dozzle, Glances… unreachable after updating to 19.3.0 | They now listen on `127.0.0.1` only. Use an SSH tunnel or Nginx Proxy Manager, or set `ADMIN_BIND=0.0.0.0` and redeploy them |
 | FileRise: "Apache has not been designed to serve pages while running as root" | `PUID`/`PGID` were 0. PatFixIt 19.2.0 fixes the setting on start; then redeploy: `sudo ./patfixit.sh deploy filerise` |
 | Filebrowser: "cp: can't create '/config/settings.json': Permission denied" | Redeploy with 19.2.0: `sudo ./patfixit.sh deploy filebrowser` |
 | MongoDB: "Illegal instruction" / "requires a CPU with AVX" | Redeploy with 19.2.0 (falls back to 4.4), or give the VM a CPU type with AVX (Proxmox: `host`) |

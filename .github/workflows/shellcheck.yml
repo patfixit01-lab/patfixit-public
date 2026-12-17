@@ -24,3 +24,27 @@ jobs:
           ./patfixit.sh list
       - name: Tests
         run: bash tests/run.sh
+
+  deploy-smoke:
+    # Deploys real apps in Docker and checks they stay up, so a broken app config fails CI, not your server
+    runs-on: ubuntu-latest
+    needs: shellcheck
+    env:
+      PATFIXIT_HOME: /opt/patfixit-ci
+      PATFIXIT_STARTUP_WAIT: "30"
+      NON_INTERACTIVE: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Deploy apps
+        run: sudo -E ./patfixit.sh deploy it-tools uptime-kuma filebrowser activepieces
+      - name: Status
+        if: always()
+        run: sudo -E ./patfixit.sh status
+      - name: Backup with database dumps
+        run: |
+          sudo -E ./patfixit.sh deploy postgres
+          sudo -E ./patfixit.sh backup
+          sudo test -s "$PATFIXIT_HOME/data/postgres/dumps/postgres.sql.gz"
+      - name: Logs on failure
+        if: failure()
+        run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done

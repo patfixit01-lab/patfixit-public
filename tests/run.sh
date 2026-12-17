@@ -85,6 +85,20 @@ t "homarr: 0.x installs are kept as 0.x"   'mkdir -p $DATA/homarr; echo "    ima
                                             write_compose homarr 0.0.0.0 8004 $DATA/homarr 2>/dev/null; f=$DATA/homarr/docker-compose.yml
                                             grep -q ajnart/homarr $f && grep -q /app/data/configs $f && ! grep -q SECRET_ENCRYPTION_KEY $f'
 
+t "settings file is never run as code"     'printf "BIND_ADDR=0.0.0.0\n\$(touch /tmp/pwned_patfixit)\nMEM_LIMIT=1g # note\nTZ=\"Europe/Paris\"\n" > "$ENV_FILE"; rm -f /tmp/pwned_patfixit
+                                            load_config 2>/dev/null; [[ ! -e /tmp/pwned_patfixit && $MEM_LIMIT == 1g && $TZ == Europe/Paris ]]'
+t "bad bind address falls back to local"   'printf "BIND_ADDR=0.0.0.0;rm\n" > "$ENV_FILE"; load_config 2>/dev/null; [[ $BIND_ADDR == 127.0.0.1 ]]'
+t "admin apps listen on ADMIN_BIND"        'ADMIN_BIND=127.0.0.1; BIND_ADDR=0.0.0.0; [[ $(app_bind dozzle) == 127.0.0.1 && $(app_bind portainer) == 127.0.0.1 && $(app_bind jellyfin) == 0.0.0.0 ]]'
+t "ADMIN_BIND can open admin apps up"      'ADMIN_BIND=0.0.0.0; [[ $(app_bind glances) == 0.0.0.0 ]]'
+t "watchtower only reports by default"     'AUTO_UPDATE=false; mkdir -p $DATA/watchtower; write_compose watchtower 0.0.0.0 - $DATA/watchtower; grep -q WATCHTOWER_MONITOR_ONLY $DATA/watchtower/docker-compose.yml'
+t "watchtower updates when AUTO_UPDATE=true" 'AUTO_UPDATE=true; write_compose watchtower 0.0.0.0 - $DATA/watchtower; ! grep -q WATCHTOWER_MONITOR_ONLY $DATA/watchtower/docker-compose.yml'
+t "compose files point to the override"    'mkdir -p $DATA/it-tools; write_compose it-tools 0.0.0.0 8085 $DATA/it-tools; grep -q docker-compose.override.yml $DATA/it-tools/docker-compose.yml'
+t "nightly script is valid and dumps DBs"  'nightly_backup_script > $BASE/nb.sh; bash -n $BASE/nb.sh && grep -q "dump_databases \"\$BASE/data\"" $BASE/nb.sh'
+t "database dumps are written"             'docker() { case "$1 $2" in "inspect -f") echo true ;; "exec patfixit_postgres") echo "-- dump" ;; *) return 1 ;; esac; }
+                                            dump_databases $DATA 2>/dev/null; zcat $DATA/postgres/dumps/postgres.sql.gz | grep -q "^-- dump"'
+t "a failed dump leaves no empty file"     'docker() { case "$1 $2" in "inspect -f") echo true ;; *) return 1 ;; esac; }
+                                            ! dump_databases $DATA 2>/dev/null && [[ ! -e $DATA/mariadb/dumps/mariadb.sql.gz.partial ]]'
+
 # --- backups
 t "backup is created and verifies"         'deploy_many ntfy; backup_now && verify_backup && [[ -z "$(find "$BACKUP" -name "*.partial")" ]]'
 t "damaged backup is detected"             'backup_now; f=$(list_backups); truncate -s 60 "$BACKUP/$f"; ! verify_backup'
