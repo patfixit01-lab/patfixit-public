@@ -115,6 +115,14 @@ jobs:
       - name: Inventory, clean-up dry run and update (read-only / no-op on fresh images)
         run: |
           $PF ./patfixit.sh inventory
+          # diagnose must pass on real containers (warnings are fine) and logs must show output
+          rc=0; out=$($PF ./patfixit.sh diagnose) || rc=$?
+          printf '%s\n' "$out"
+          [[ $rc -eq 0 ]]
+          grep -q "it-tools: running" <<< "$out"
+          grep -q "Newest backup .*checksum matches" <<< "$out"
+          out=$($PF ./patfixit.sh logs it-tools 5); [[ -n "$out" ]]
+          $PF ./patfixit.sh inventory --tsv | awk -F'\t' 'NR == 1 && $9 == "version" && $10 == "image_id" {h = 1} $1 == "patfixit_postgres" && $10 ~ /^[0-9a-f]{12}$/ {p = 1} END {exit !(h && p)}'
           $PF ./patfixit.sh inventory --tsv | awk -F'\t' '$1 == "patfixit_postgres" && $7 == "yes" {found = 1} END {exit !found}'
           before=$(sudo docker ps -aq | sort)
           $PF ./patfixit.sh cleanup --dry-run
