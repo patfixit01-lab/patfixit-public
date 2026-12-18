@@ -56,7 +56,6 @@ BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"
 AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
-SERVER_IP_OVERRIDE=""
 
 # ========================= LOGGING =========================
 _log() {

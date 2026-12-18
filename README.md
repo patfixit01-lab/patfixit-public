@@ -2,7 +2,7 @@
 
 **One script to set up and run a self-hosted homelab.** PatFixIt installs Docker, then deploys and manages 30+ popular self-hosted apps — dashboards, media servers, file sync, monitoring, databases and backups — from a friendly terminal menu or straight from the command line.
 
-![ShellCheck](https://github.com/patfixit01-lab/patfixit/actions/workflows/shellcheck.yml/badge.svg)
+[![CI](https://github.com/patfixit01-lab/patfixit-public/actions/workflows/shellcheck.yml/badge.svg?branch=main)](https://github.com/patfixit01-lab/patfixit-public/actions/workflows/shellcheck.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 ## Features
@@ -66,7 +66,7 @@ sudo ./patfixit.sh purge jellyfin       # remove container AND data (asks first)
 | `PATFIXIT_HOME` | `~/patfixit` (of the sudo user) | Where all data lives. Must be a folder of its own, not a system folder or your home folder, with no spaces |
 | `PATFIXIT_BIND` | `0.0.0.0` | Address app ports listen on |
 | `PATFIXIT_IP` | auto-detected | IP shown in URLs |
-| `PATFIXIT_STARTUP_WAIT` | `6` | Seconds to watch a new app for crashes (`0` = off) |
+| `PATFIXIT_STARTUP_WAIT` | `15` | Seconds to watch a new or updated app for crashes (×4 for apps with a healthcheck, `0` = off) |
 | `NO_COLOR` | unset | Any value turns colors off |
 | `NON_INTERACTIVE` | `false` | `true` = never prompt (for automation) |
 

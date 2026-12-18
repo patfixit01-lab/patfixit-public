@@ -28,6 +28,17 @@ jobs:
         run: |
           pip install --quiet yamllint==1.37.1
           yamllint -d '{extends: relaxed, rules: {line-length: disable}}' .github/
+      - name: Workflow lint (actionlint, checksum verified)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+        run: |
+          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "$base/$tarball"
+          curl -fsSLO "$base/actionlint_${ACTIONLINT_VERSION}_checksums.txt"
+          grep " $tarball\$" "actionlint_${ACTIONLINT_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$tarball" actionlint
+          ./actionlint -color
       - name: Version is consistent
         run: |
           v=$(./patfixit.sh version | awk '{print $2}')
@@ -92,7 +103,8 @@ jobs:
         run: |
           $PF ./patfixit.sh deploy postgres
           $PF ./patfixit.sh backup
-          sudo zcat /opt/patfixit-ci/data/postgres/dumps/postgres.sql.gz | grep -q "PostgreSQL database cluster dump"
+          dump=$(sudo zcat /opt/patfixit-ci/data/postgres/dumps/postgres.sql.gz)
+          grep -q "PostgreSQL database cluster dump" <<< "$dump"
           $PF ./patfixit.sh verify-backup
       - name: Release preflight
         # FAILs are expected in CI (e.g. no release tag yet); a crash or missing summary is not
