@@ -56,6 +56,8 @@ t "running redis is left alone"            'deploy_many redis; [[ "$(with_needed
 t "no duplicates when both are picked"     '[[ "$(with_needed_apps paperless redis ntfy | xargs)" == "redis paperless ntfy" ]]'
 t "homarr deploy tells you the server address" 'out=$(deploy_many homarr 2>&1); grep -q "Usual server address.*http://192.0.2.10" <<< "$out"'
 t "other apps get no setup hint"           'out=$(deploy_many ntfy 2>&1); ! grep -q "Usual server address" <<< "$out"'
+t "immich waits for a healthy database and Redis" 'deploy_many immich; f=$DATA/immich/docker-compose.yml
+    [[ $(grep -c "condition: service_healthy" "$f") == 2 ]] && grep -q "pg_isready --username=postgres --dbname=immich" "$f"'
 t "typo deploys nothing"                  '! deploy_many ntfy jellyfim && [[ ! -s $APPS_FILE ]]'
 t "crash loop is reported as a failure"    'export FAKE_CRASH=ntfy; ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"keeps crashing"*"example crash"* ]]'
 t "hand edits survive a redeploy"          'deploy_many scrutiny; echo "# c" >> $DATA/scrutiny/docker-compose.yml; sed -i "s/SYS_RAWIO/SYS_ADMIN/" $DATA/scrutiny/docker-compose.yml

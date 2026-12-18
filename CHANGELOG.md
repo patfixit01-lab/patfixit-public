@@ -2,6 +2,9 @@
 
 ## 19.4.1
 
+### Fixed
+- **Immich could crash on its first start.** It was only told to start after its database, not to wait for it, so on a cold start it hit `ECONNREFUSED`, crashed, and `deploy` reported "keeps crashing" even though Docker restarted it. Immich now waits until its Postgres and Redis report healthy, and their health checks run every 5 seconds. Redeploy Immich (`deploy immich`) to pick this up; its data and settings are untouched.
+
 ### Added
 - Deploying Homarr now prints the one setting it needs: set **Usual server address** to `http://<this server's IP>` before importing apps from Docker. Without it, Homarr fills in `http://localhost:<port>` for every app. The README troubleshooting entry no longer blames only Homarr 0.x.
 - **CI deploys Immich and Homarr on real Docker** (new `deploy-media` job): it checks that Immich answers `/api/server/ping` (so it found its database and Redis) and uses the database container's name, and that Homarr answers. The release job waits for it.
