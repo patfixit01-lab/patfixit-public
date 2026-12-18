@@ -51,8 +51,11 @@ jobs:
           ./patfixit.sh help
           ./patfixit.sh version
           ./patfixit.sh list
+          ./patfixit.sh frobnicate && exit 1 || echo "unknown command rejected"
       - name: Unit tests
         run: bash tests/run.sh
+      - name: Documentation matches the script
+        run: bash tests/docs_check.sh
 
   compose-validate:
     runs-on: ubuntu-latest
@@ -105,7 +108,22 @@ jobs:
           $PF ./patfixit.sh backup
           dump=$(sudo zcat /opt/patfixit-ci/data/postgres/dumps/postgres.sql.gz)
           grep -q "PostgreSQL database cluster dump" <<< "$dump"
-          $PF ./patfixit.sh verify-backup
+          $PF ./patfixit.sh verify-backup --full
+          newest=$(sudo sh -c 'ls -t /opt/patfixit-ci/backups/patfixit_*.tar.gz | head -n 1')
+          sudo sh -c "cd /opt/patfixit-ci/backups && sha256sum -c $(basename "$newest").sha256"
+          sudo grep -q '^app=postgres ' "$newest.manifest"
+      - name: Inventory, clean-up dry run and update (read-only / no-op on fresh images)
+        run: |
+          $PF ./patfixit.sh inventory
+          $PF ./patfixit.sh inventory --tsv | awk -F'\t' '$1 == "patfixit_postgres" && $7 == "yes" {found = 1} END {exit !found}'
+          before=$(sudo docker ps -aq | sort)
+          $PF ./patfixit.sh cleanup --dry-run
+          [[ "$before" == "$(sudo docker ps -aq | sort)" ]]
+          $PF ./patfixit.sh update
+          # health also fails on < 10GB free disk, which a CI runner may have; only the app check matters here
+          out=$($PF ./patfixit.sh health) || true
+          printf '%s\n' "$out"
+          grep -q "✅ Apps:" <<< "$out"
       - name: Release preflight
         # FAILs are expected in CI (e.g. no release tag yet); a crash or missing summary is not
         run: |
@@ -118,3 +136,36 @@ jobs:
       - name: Logs on failure
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done
+
+  release:
+    # Publishes a GitHub release for a v* tag, only after every other job has passed
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # this job only: create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 == "## " v {on = 1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
+          [[ -s notes.md ]] || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+          {
+            echo
+            echo "## Install or update"
+            echo '```bash'
+            echo "git clone https://github.com/${GITHUB_REPOSITORY}.git patfixit && cd patfixit && git checkout ${GITHUB_REF_NAME}"
+            echo "# existing clone: git fetch --tags && git checkout ${GITHUB_REF_NAME}"
+            echo "sudo tools/release.sh preflight   # read-only checklist before a production roll-out"
+            echo '```'
+          } >> notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; leaving it as it is"; exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "PatFixIt ${GITHUB_REF_NAME#v}" --notes-file notes.md

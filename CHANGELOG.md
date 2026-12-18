@@ -1,5 +1,34 @@
 # Changelog
 
+## 19.4.0
+
+### Upgrading
+- No action needed. The next time PatFixIt runs, an installed nightly backup script is updated automatically, so nightly backups get checksums and manifests too.
+- Backups made before 19.4.0 have no `.sha256` file. `verify-backup` and `restore` still accept them and say so.
+- **Maintenance → Clean up Docker no longer removes stopped containers.** It used to run `docker system prune -af`, which also deleted stopped containers that PatFixIt didn't create and the images kept for rollbacks. To remove a stopped container, use `docker rm <name>`.
+- `update` exits with code 1 when an app was rolled back, couldn't be pulled, or is still down. Before, it only failed when a pull or start failed.
+
+### Added
+- **Safe updates:** `update` now updates one app at a time. It tags the image each container runs as `patfixit-previous/<container>:latest`, pulls, recreates only apps whose image changed, watches each one like a new deploy, and **rolls back to the previous image** if it crashes or turns unhealthy.
+- **Backup checksums and manifests:** every backup, manual or nightly, gets `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, host, size, checksum, apps, database dumps, container images), root-only.
+- `verify-backup` checks the checksum and confirms every database dump in the archive decompresses. `verify-backup --full` also test-restores the backup into a scratch folder and removes it afterwards.
+- `inventory [--tsv]` and **System → Docker inventory**: every container on the host with its state, health, compose project, restarts, image, and whether PatFixIt manages it. Read-only.
+- `cleanup [--dry-run]`: removes images no container uses and clears the build cache.
+- CI: actionlint for the workflows, a documentation check (`tests/docs_check.sh`), Dependabot for GitHub Actions, smoke tests for `update`, `inventory`, `cleanup --dry-run` and `verify-backup --full` against real containers, and a release job that publishes a GitHub release for a `v*` tag only after every other job passes.
+
+### Fixed
+- `update` pruned dangling images straight after recreating containers, which deleted each app's previous image and made a bad update impossible to roll back.
+- `restore` reported success even when apps failed to start afterwards.
+- Commands that need Docker reported every app as `missing` when the Docker daemon was stopped; they now say the daemon isn't running.
+- `tools/release.sh`: `APPS=` is matched exactly, the pre-deploy backup gets the full check, and preflight fails if the newest backup doesn't match its checksum.
+- CI: a `zcat | grep -q` check in the smoke test could fail at random under `pipefail`.
+- README: the CI badge pointed at the archived private repository, and `PATFIXIT_STARTUP_WAIT` was documented as 6 seconds (it's 15).
+
+### Changed
+- Pruning old backups also removes their checksum and manifest, and refuses a keep count below 1.
+- **Maintenance → Clean up Docker** and `cleanup` never touch containers, volumes or networks, keep `patfixit-previous/*` and `patfixit-rollback/*` images, show what they'd remove first, and refuse to run if Docker can't say which images are in use.
+
+
 ## 19.3.2
 
 ### Fixed

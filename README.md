@@ -11,7 +11,9 @@
 - 📦 **34 apps** in one catalog, each with its own folder, persistent data and stable port
 - 🔑 **Generated passwords** — no shared default passwords; secrets are stored root-only
 - 🔒 **Safe defaults** — databases only listen on `127.0.0.1`; compose files are `chmod 600`
-- 💾 **Backups** — one-click or nightly (cron), checked after creation, with rotation and a safe restore that never deletes your current data
+- 💾 **Backups** — one-click or nightly (cron), with a SHA-256 checksum and manifest for each archive, database dump checks, optional test restores, rotation, and a safe restore that never deletes your current data
+- 🔄 **Safe updates** — apps update one at a time and are watched; a failing update goes back to the previous image automatically
+- 🐳 **Docker inventory** — every container on the host with its compose project, health and restarts (read-only)
 - 🚨 **Crash detection** — watches each new app for a few seconds and shows its log if it keeps crashing
 - 🔧 **App manager** — logs, restart, update, remove, per-app stats
 - 🩺 **Dashboard & health check** — disk, memory, containers, network
@@ -48,12 +50,16 @@ sudo ./patfixit.sh                      # interactive menu
 sudo ./patfixit.sh install              # install Docker + dependencies only
 sudo ./patfixit.sh deploy jellyfin ntfy # deploy specific apps
 sudo ./patfixit.sh deploy-all           # deploy every core app
-sudo ./patfixit.sh status               # what's running + URLs
-sudo ./patfixit.sh backup               # back up now
-sudo ./patfixit.sh verify-backup        # check the newest backup
+sudo ./patfixit.sh status               # what's running + URLs (same as: urls)
+sudo ./patfixit.sh urls
+sudo ./patfixit.sh backup               # back up now (+ .sha256 and .manifest)
+sudo ./patfixit.sh verify-backup        # check the newest backup: checksum, contents, DB dumps
+sudo ./patfixit.sh verify-backup --full # ...and test-restore it into a scratch folder
 sudo ./patfixit.sh health               # exit code 1 = app down or disk low
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
-sudo ./patfixit.sh update               # pull new images, recreate containers
+sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
+sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
+sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove
 sudo ./patfixit.sh remove jellyfin      # remove container, keep data (accepts several apps)
 sudo ./patfixit.sh purge jellyfin       # remove container AND data (asks first)
 ./patfixit.sh list                      # show the app catalog
@@ -70,7 +76,7 @@ sudo ./patfixit.sh purge jellyfin       # remove container AND data (asks first)
 | `NO_COLOR` | unset | Any value turns colors off |
 | `NON_INTERACTIVE` | `false` | `true` = never prompt (for automation) |
 
-In a terminal, `purge` and `restore` ask for confirmation. Scripts and cron jobs are not asked, so check the app name first.
+In a terminal, `purge`, `restore` and `cleanup` ask for confirmation. Scripts and cron jobs are not asked, so check the app name first.
 
 ## Apps
 
@@ -165,13 +171,26 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 
 - **Create now:** menu → Backup & Recovery, or `sudo ./patfixit.sh backup`
 - **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site.
-- **Check:** every new backup is checked before older ones are deleted. Check one yourself with `sudo ./patfixit.sh verify-backup [file]`.
-- **Restore:** checks the archive, then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
+- **Check:** every new backup is checked before older ones are deleted, and gets two files next to it: `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, apps, database dumps, images). `sudo ./patfixit.sh verify-backup [file]` checks the checksum, reads the whole archive and confirms each database dump decompresses. Add `--full` to also unpack it into a scratch folder next to the backups (needs about 3× the archive size free; removed afterwards). Copied a backup elsewhere? `sha256sum -c <backup>.sha256` checks it there.
+- **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
 - **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
 
 Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
 
 Backups include `secrets/`, so treat the archives as sensitive.
+
+## Updates and clean-up
+
+`sudo ./patfixit.sh update` updates one app at a time:
+
+1. The image each of the app's containers runs is tagged `patfixit-previous/<container>:latest`.
+2. New images are pulled. If nothing changed, the app isn't touched.
+3. The app is recreated and watched like a new deploy (crash loops, restarts, failing healthchecks).
+4. If it fails, the previous image is put back and the app recreated from it.
+
+The exit code is 1 if any app was rolled back, couldn't be pulled, or is still down, so it's safe to run from cron. This updates app images only. `update` doesn't regenerate compose files; to apply new PatFixIt settings, redeploy (`sudo ./patfixit.sh deploy <app>`) or use `tools/release.sh deploy`.
+
+`sudo ./patfixit.sh cleanup` removes images that no container uses, running or stopped, and clears Docker's build cache. It keeps `patfixit-previous/*` and `patfixit-rollback/*` images, and never removes containers, volumes or networks. Run `cleanup --dry-run` to see the list first.
 
 ## Production roll-outs
 
@@ -203,7 +222,9 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | Problem | What to do |
 |---|---|
 | An app "keeps crashing" | Read the log lines shown, or `sudo docker logs patfixit_<app>`. Full log: `~/patfixit/logs/patfixit.log` |
-| "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker |
+| "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup` |
+| `verify-backup`: "Checksum MISMATCH" | The archive changed after it was made (disk error, partial copy, tampering). Use another backup; don't restore this one |
+| `update` says an app was rolled back | The new upstream image failed to start. The app runs its previous image. See `sudo docker logs patfixit_<app>` and try again later |
 | Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
 | An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
 | Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>`. Move them to `docker-compose.override.yml` |
@@ -221,7 +242,7 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 
 1. Fork the repository and create a branch.
 2. To add an app, add **one line** to the catalog (`app name image port container-port category "description"`) and, if it needs volumes or environment variables, a case in `app_opts` / `app_env`.
-3. Run `shellcheck patfixit.sh tests/run.sh` and `bash tests/run.sh` (uses a fake Docker, needs Python 3 with PyYAML) — CI runs both on every push and pull request.
+3. Run `shellcheck -x patfixit.sh tests/*.sh tools/release.sh`, `bash tests/run.sh` (uses a fake Docker, needs Python 3 with PyYAML), `bash tests/docs_check.sh`, and, if Docker Compose is installed, `bash tests/compose_validate.sh`. CI runs all of them, plus actionlint, a secret scan, and a smoke test that deploys real apps.
 4. Open a pull request.
 
 ## License
