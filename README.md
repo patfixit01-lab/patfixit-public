@@ -57,6 +57,9 @@ sudo ./patfixit.sh verify-backup        # check the newest backup: checksum, con
 sudo ./patfixit.sh verify-backup --full # ...and test-restore it into a scratch folder
 sudo ./patfixit.sh health               # exit code 1 = app down or disk low
 sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, uptime, load, memory, disk, network, ports, failed services
+sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
+sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
@@ -172,7 +175,7 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 ## Backups
 
 - **Create now:** menu → Backup & Recovery, or `sudo ./patfixit.sh backup`
-- **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site.
+- **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site. Or set `BACKUP_COPY_DIR` for a verified second copy ([details](docs/BACKUP-RESTORE.md)).
 - **Check:** every new backup is checked before older ones are deleted, and gets two files next to it: `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, apps, database dumps, images). `sudo ./patfixit.sh verify-backup [file]` checks the checksum, reads the whole archive and confirms each database dump decompresses. Add `--full` to also unpack it into a scratch folder next to the backups (needs about 3× the archive size free; removed afterwards). Copied a backup elsewhere? `sha256sum -c <backup>.sha256` checks it there.
 - **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
 - **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.

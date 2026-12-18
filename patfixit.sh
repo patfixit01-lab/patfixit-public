@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.5.0"
+readonly VERSION="19.6.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -53,7 +53,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""
+AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -429,7 +429,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -463,6 +463,9 @@ AUTO_UPDATE=false
 MEM_LIMIT=2g
 # How many backups to keep
 KEEP_BACKUPS=7
+# Optional second location for every backup (absolute path, e.g. a mounted NAS share).
+# Each backup is copied, checksum-verified, and never overwrites an existing file.
+BACKUP_COPY_DIR=
 # Set to show a different IP in URLs (empty = auto-detect)
 SERVER_IP_OVERRIDE=
 EOF
@@ -479,6 +482,10 @@ EOF
     done
     [[ "$AUTO_UPDATE" == true || "$AUTO_UPDATE" == false ]] || { warn "⚠️ AUTO_UPDATE='$AUTO_UPDATE' must be true or false — using false"; AUTO_UPDATE=false; }
     [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { warn "⚠️ KEEP_BACKUPS='$KEEP_BACKUPS' isn't a number above 0 — using 7"; KEEP_BACKUPS=7; }
+    if [[ -n "$BACKUP_COPY_DIR" ]] && ! [[ "$BACKUP_COPY_DIR" == /* && "$BACKUP_COPY_DIR" != *..* && "$BACKUP_COPY_DIR" =~ ^[A-Za-z0-9_./@+:-]+$ ]]; then
+        warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
+        BACKUP_COPY_DIR=""
+    fi
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
         read -r -a ids < <(default_ids)
@@ -1086,7 +1093,7 @@ write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT
         echo "entries=$(wc -l < "$listing")"
         awk 'NF {print "app=" $1 " port=" $2}' "$base/config/apps.map" 2>/dev/null
         awk -F/ '$1 == "data" && $3 == "dumps" && $4 != "" {print "dump=" $0}' "$listing"
-        docker ps -a --filter name=patfixit_ --format 'container={{.Names}} image={{.Image}} state={{.State}}' 2>/dev/null
+        docker ps -a --filter name=patfixit_ --format 'container={{.Names}} image={{.Image}} state={{.State}}' 2>/dev/null || true  # informational: Docker being down must not drop the manifest
     } > "$archive.manifest.partial" && mv "$archive.manifest.partial" "$archive.manifest"
 }
 
@@ -1195,8 +1202,49 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
     return $rc
 }
 
+backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of data+config+secrets?
+    local need avail
+    need=$(du -sk "$BASE/data" "$BASE/config" "$BASE/secrets" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    avail=$(df -Pk "$BACKUP" 2>/dev/null | awk 'NR == 2 {print $4}')
+    [[ "$avail" =~ ^[0-9]+$ ]] || return 0   # can't tell: don't block the backup
+    if (( avail < need + 102400 )); then
+        error "❌ Not enough free space in $BACKUP: need about $((need / 1024)) MiB (+100 MiB spare), have $((avail / 1024)) MiB. Nothing was written."
+        return 1
+    fi
+}
+
+copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BACKUP_COPY_DIR, verified, never overwrites
+    local src=$1 dest=${BACKUP_COPY_DIR:-} base ext srcsum dstsum need avail
+    [[ -n "$dest" ]] || return 0
+    base=$(basename "$src")
+    [[ -d "$dest" && -w "$dest" ]] || { error "❌ Backup copy destination $dest is missing or not writable — is the share mounted?"; return 1; }
+    [[ "$(cd "$dest" && pwd -P)" != "$(cd "$BACKUP" && pwd -P)" ]] || { error "❌ BACKUP_COPY_DIR is the same folder as the backups"; return 1; }
+    if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$dest"; then
+        warn "⚠️ $dest isn't a mount point. If it should be a NAS/USB share and it's unmounted, the copy lands on this disk."
+    fi
+    [[ ! -e "$dest/$base" ]] || { error "❌ $dest/$base already exists — refusing to overwrite it"; return 1; }
+    need=$(( $(stat -c %s "$src") / 1024 + 1024 ))
+    avail=$(df -Pk "$dest" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need )); then
+        error "❌ Not enough free space in $dest for the copy"; return 1
+    fi
+    (umask 077; cp -- "$src" "$dest/$base.partial") || { rm -f "$dest/$base.partial"; error "❌ Copy to $dest failed"; return 1; }
+    srcsum=$(sha256sum "$src" | cut -d' ' -f1)
+    dstsum=$(sha256sum "$dest/$base.partial" | cut -d' ' -f1)
+    if [[ "$srcsum" != "$dstsum" ]]; then
+        rm -f "$dest/$base.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
+    fi
+    mv -- "$dest/$base.partial" "$dest/$base" || { rm -f "$dest/$base.partial"; return 1; }
+    for ext in sha256 manifest; do
+        [[ -f "$src.$ext" ]] && (umask 077; cp -- "$src.$ext" "$dest/$base.$ext")
+    done
+    [[ -f "$dest/$base.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
+    log "📤 Copied and verified: $dest/$base"
+}
+
 backup_now() {
-    local archive rc listing
+    local archive rc listing copy_rc=0
+    backup_space_ok || return 1
     log "🗄️ Dumping databases..."
     dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup still has its raw files. See $LOG_FILE"
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
@@ -1219,6 +1267,8 @@ backup_now() {
     prune_backups "$KEEP_BACKUPS"
     log "✅ Backup created and checked: $archive ($(du -h "$archive" | cut -f1))"
     log "   Checksum: $archive.sha256   Manifest: $archive.manifest"
+    copy_backup_offsite "$archive" || copy_rc=1
+    (( copy_rc == 0 )) || { error "❌ The local backup is fine, but copying it to $BACKUP_COPY_DIR failed"; return 1; }
 }
 
 remove_backup_files() {  # remove_backup_files -> reads archive paths on stdin; deletes each with its checksum and manifest
@@ -1258,6 +1308,9 @@ $(declare -f dump_databases)
 $(declare -f backup_listing_ok)
 $(declare -f write_backup_sidecars)
 $(declare -f remove_backup_files)
+BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
+log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
+$(declare -f copy_backup_offsite)
 dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
 tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
 rc=\$?
@@ -1268,6 +1321,7 @@ write_backup_sidecars "\$ARCHIVE" "\$LISTING" "\$BASE" "$VERSION" || echo "\$(da
 find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn \\
     | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | remove_backup_files
 echo "\$(date '+%F %T') backup OK: \$ARCHIVE"
+copy_backup_offsite "\$ARCHIVE" || { echo "\$(date '+%F %T') backup copy to \$BACKUP_COPY_DIR FAILED (local backup kept)"; exit 1; }
 EOF
 }
 
@@ -1941,6 +1995,140 @@ EOF
 }
 
 # ========================= CLI =========================
+# ========================= HOST & NETWORK DIAGNOSTICS (read-only) =========================
+have() { command -v "$1" >/dev/null 2>&1; }
+
+sysinfo_line() { printf '  %-12s %s\n' "$1" "$2"; }
+
+sysinfo_report() {  # read-only host overview; every optional tool is checked first
+    local pretty="" upsecs="" secs d h m load1 load5 load15 key val rest total=0 avail=0 out
+    echo "${BOLD}Host${NC}"
+    local osr=${OS_RELEASE_FILE:-/etc/os-release}   # parsed, never sourced: it assigns VERSION, which is readonly here
+    if [[ -r "$osr" ]]; then
+        while IFS='=' read -r key val; do
+            if [[ "$key" == PRETTY_NAME ]]; then val=${val#[\"\']}; pretty=${val%[\"\']}; break; fi
+        done < "$osr"
+    fi
+    sysinfo_line "OS:" "${pretty:-not available}"
+    if have uname; then sysinfo_line "Kernel:" "$(uname -sr) ($(uname -m))"; else sysinfo_line "Kernel:" "not available (uname)"; fi
+    if [[ -r /proc/uptime ]]; then
+        read -r upsecs _ < /proc/uptime; secs=${upsecs%.*}
+        d=$((secs / 86400)); h=$((secs % 86400 / 3600)); m=$((secs % 3600 / 60))
+        sysinfo_line "Uptime:" "${d}d ${h}h ${m}m"
+    else sysinfo_line "Uptime:" "not available"; fi
+    if [[ -r /proc/loadavg ]]; then
+        read -r load1 load5 load15 _ < /proc/loadavg
+        sysinfo_line "Load:" "$load1 $load5 $load15 (1/5/15 min)"
+    else sysinfo_line "Load:" "not available"; fi
+    if have nproc; then sysinfo_line "CPU cores:" "$(nproc)"; else sysinfo_line "CPU cores:" "not available (nproc)"; fi
+    if [[ -r /proc/meminfo ]]; then
+        while read -r key val rest; do
+            case $key in MemTotal:) total=$val ;; MemAvailable:) avail=$val ;; esac
+        done < /proc/meminfo
+        sysinfo_line "Memory:" "$(((total - avail) / 1024)) MiB used of $((total / 1024)) MiB ($((avail / 1024)) MiB available)"
+    else sysinfo_line "Memory:" "not available"; fi
+    echo "${BOLD}Disk${NC}"
+    if have df; then
+        df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | sed 's/^/  /'
+    else sysinfo_line "Disk usage:" "not available (df)"; fi
+    echo "${BOLD}Network${NC}"
+    if have ip; then
+        ip -br addr 2>/dev/null | sed 's/^/  /'
+        out=$(ip route show default 2>/dev/null | head -n1); sysinfo_line "Gateway:" "${out:-none}"
+    else sysinfo_line "Interfaces:" "not available (ip)"; fi
+    if [[ -r /etc/resolv.conf ]]; then
+        out=$(awk '$1 == "nameserver" {printf "%s ", $2}' /etc/resolv.conf 2>/dev/null); sysinfo_line "DNS servers:" "${out:-none}"
+    else sysinfo_line "DNS servers:" "not available"; fi
+    if have ss && have awk; then
+        echo "  Listening ports (TCP/UDP):"
+        ss -H -tuln 2>/dev/null | awk '{print "    " $1, $5}' | sort -u | head -n 40
+    else sysinfo_line "Listening:" "not available (ss)"; fi
+    echo "${BOLD}Services${NC}"
+    if have systemctl && [[ -d /run/systemd/system ]]; then
+        out=$(systemctl --failed --no-legend --plain 2>/dev/null)
+        if [[ -n "$out" ]]; then echo "  Failed units:"; printf '    %s\n' "${out//$'\n'/$'\n'    }"; else sysinfo_line "Failed units:" "none"; fi
+    else sysinfo_line "systemd:" "not available"; fi
+    return 0
+}
+
+valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
+
+nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+    local check=${1:-} host=${2:-} port=${3:-} url code secs cert issuer enddate san end_ts days
+    case "$check" in
+        dns)
+            valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
+            if out=$(timeout 5 getent hosts "$host" 2>/dev/null) && [[ -n "$out" ]]; then
+                log "✅ $host resolves:"; printf '   %s\n' "${out//$'\n'/$'\n'   }"
+            else error "❌ $host does not resolve"; return 1; fi ;;
+        tcp)
+            valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
+            valid_port "$port" || { error "❌ '$port' isn't a port (1-65535)"; return 1; }
+            if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
+                log "✅ $host:$port accepts connections"
+            else error "❌ Cannot connect to $host:$port (closed, filtered, or no route)"; return 1; fi ;;
+        http)
+            url=$host
+            [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || { error "❌ Give a full http:// or https:// URL"; return 1; }
+            [[ "$url" != *://*@* ]] || { error "❌ Put no user name or password in the URL"; return 1; }
+            have curl || { error "❌ curl isn't installed"; return 1; }
+            read -r code secs < <(curl -sS -o /dev/null -m 10 -w '%{http_code} %{time_total}\n' -- "$url" 2>/dev/null || echo "000 0")
+            if [[ "$code" == 000 ]]; then error "❌ No HTTP answer from $url"; return 1; fi
+            if (( code >= 500 )); then error "❌ $url answered HTTP $code in ${secs}s"; return 1; fi
+            log "✅ $url answered HTTP $code in ${secs}s" ;;
+        tls)
+            valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
+            port=${port:-443}; valid_port "$port" || { error "❌ '$port' isn't a port (1-65535)"; return 1; }
+            have openssl || { error "❌ openssl isn't installed"; return 1; }
+            cert=$(timeout 10 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null | openssl x509 2>/dev/null)
+            [[ -n "$cert" ]] || { error "❌ No TLS certificate from $host:$port"; return 1; }
+            issuer=$(openssl x509 -noout -issuer <<< "$cert" | sed 's/^issuer= *//')
+            enddate=$(openssl x509 -noout -enddate <<< "$cert" | cut -d= -f2)
+            san=$(openssl x509 -noout -ext subjectAltName <<< "$cert" 2>/dev/null | tail -n +2 | sed 's/^ *//' | paste -sd' ' -)
+            echo "  Subject:   $(openssl x509 -noout -subject <<< "$cert" | sed 's/^subject= *//')"
+            echo "  Issuer:    $issuer"
+            echo "  Expires:   $enddate"
+            echo "  SAN:       ${san:-none}"
+            end_ts=$(date -d "$enddate" +%s 2>/dev/null) || end_ts=0
+            days=$(( (end_ts - $(date +%s)) / 86400 ))
+            if (( end_ts == 0 )); then warn "⚠️ Couldn't read the expiry date"
+            elif (( days < 0 )); then error "❌ Certificate EXPIRED $((-days)) day(s) ago"; return 1
+            elif (( days < 14 )); then warn "⚠️ Certificate expires in $days day(s)"
+            else log "✅ Certificate valid for $days more day(s)"; fi
+            info "   (This shows the certificate the server presents; it does not judge whether it is trusted.)" ;;
+        *) error "❌ Unknown check '$check'. Use: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]"; return 1 ;;
+    esac
+}
+
+unused_report() {  # read-only: dangling images, unused volumes and networks, disk usage. Deletes nothing.
+    local line id name n any
+    echo "${BOLD}Dangling images${NC} (untagged; 'cleanup' handles unused images)"
+    any=false
+    while IFS= read -r line; do [[ -n "$line" ]] && { echo "  $line"; any=true; }; done \
+        < <(docker images -f dangling=true --format '{{.ID}}  {{.Size}}' 2>/dev/null)
+    [[ $any == true ]] || echo "  none"
+    echo "${BOLD}Unused volumes${NC} (no container uses them; may hold data — never removed automatically)"
+    any=false
+    while IFS= read -r line; do [[ -n "$line" ]] && { echo "  $line"; any=true; }; done \
+        < <(docker volume ls -q -f dangling=true 2>/dev/null)
+    [[ $any == true ]] || echo "  none"
+    echo "${BOLD}Unused networks${NC}"
+    any=false
+    while read -r id name; do
+        [[ -n "$id" ]] || continue
+        case "$name" in bridge|host|none|"$NETWORK") continue ;; esac
+        n=$(docker network inspect -f '{{len .Containers}}' "$id" 2>/dev/null) || continue
+        [[ "$n" == 0 ]] && { echo "  $name"; any=true; }
+    done < <(docker network ls --format '{{.ID}} {{.Name}}' 2>/dev/null)
+    [[ $any == true ]] || echo "  none"
+    echo "${BOLD}Docker disk usage${NC}"
+    docker system df 2>/dev/null | sed 's/^/  /'
+    info "Nothing was deleted. Review the lists, then remove items yourself (docker volume rm / docker network rm)."
+    return 0
+}
+
+
 usage() {
     cat <<EOF
 PatFixIt $VERSION — self-hosted homelab manager
@@ -1966,6 +2154,9 @@ Commands:
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
   diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+  sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
+  nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+  unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
   logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
   version              Print version
   help                 Show this help
@@ -1991,8 +2182,8 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose) ;;
-        deploy|remove|purge|restore|logs) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|unused) ;;
+        deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
     if [[ "$cmd" == "deploy" ]]; then check_app_names "$@" || exit 1; fi
@@ -2027,6 +2218,9 @@ main() {
         inventory)  need_docker; inventory_report "$@" ;;
         diagnose)   diagnose_report ;;
         logs)       need_docker; app_logs "$@" ;;
+        sysinfo)    sysinfo_report ;;
+        nettest)    nettest_run "$@" ;;
+        unused)     need_docker; unused_report ;;
         cleanup)    need_docker
                     if [[ "${1:-}" == --dry-run ]]; then cleanup_docker --dry-run
                     else

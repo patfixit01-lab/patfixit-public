@@ -256,6 +256,34 @@ t "diagnose reports a missing Docker"      'dns_ok() { return 0; }; printf "#!/b
                                             mkdir -p $TMP/off2; cp $TMP/bin/docker.off $TMP/off2/docker; chmod +x $TMP/off2/docker
                                             out=$(PATH="$TMP/off2:$PATH" diagnose_report); [[ $? -eq 1 && "$out" == *"daemon isn"* ]]'
 t "diagnose changes nothing"               'deploy_many ntfy >/dev/null 2>&1; dns_ok() { return 0; }; : > "$FAKE_LOG"; diagnose_report >/dev/null; ! grep -qE "docker (rm|stop|kill|restart|prune|volume|pull|run|compose (up|down|stop|pull))" "$FAKE_LOG"'
+# --- 19.6.0: sysinfo, nettest, unused, backup copy
+t "sysinfo prints host sections and exits 0" 'out=$(sysinfo_report); rc=$?; [[ $rc -eq 0 && "$out" == *"OS:"* && "$out" == *"Kernel:"* && "$out" == *"Uptime:"* && "$out" == *"Load:"* && "$out" == *"Memory:"* && "$out" == *"Disk"* ]]'
+t "sysinfo survives missing optional tools" 'mkdir -p "$TMP/empty"; out=$(PATH="$TMP/empty" sysinfo_report 2>&1); [[ $? -eq 0 && "$out" == *"not available"* ]]'
+t "sysinfo reads os-release even with its VERSION= line" 'printf "NAME=\"Test\"\nVERSION=\"12 (bookworm)\"\nPRETTY_NAME=\"Test Linux 12\"\n" > "$TMP/osr"; out=$(OS_RELEASE_FILE="$TMP/osr" sysinfo_report 2>&1); [[ "$out" == *"OS:"*"Test Linux 12"* && "$out" != *"readonly"* ]]'
+t "backup manifest is still written when Docker is down" 'mkdir -p "$TMP/dkoff"; printf "#!/bin/sh\nexit 1\n" > "$TMP/dkoff/docker"; chmod +x "$TMP/dkoff/docker"
+                                            a="$TMP/m.tar.gz"; echo x > "$a"; l="$TMP/m.list"; echo data/a > "$l"
+                                            PATH="$TMP/dkoff:$PATH" write_backup_sidecars "$a" "$l" "$BASE" 19.6.0 && grep -q "^archive=m.tar.gz" "$a.manifest" && [[ -f "$a.sha256" ]]'
+t "nettest rejects a bad host"             '! nettest_run dns "bad host;rm -rf /" >/dev/null 2>&1'
+t "nettest rejects a bad port"             '! nettest_run tcp 127.0.0.1 99999 >/dev/null 2>&1 && ! nettest_run tcp 127.0.0.1 abc >/dev/null 2>&1'
+t "nettest rejects an unknown check"       '! nettest_run frob example.com >/dev/null 2>&1'
+t "nettest tcp succeeds on an open port"   'python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 & p=$!; sleep 1; nettest_run tcp 127.0.0.1 18765 >/dev/null 2>&1; rc=$?; kill $p; [[ $rc -eq 0 ]]'
+t "nettest tcp fails on a closed port"     '! nettest_run tcp 127.0.0.1 1 >/dev/null 2>&1'
+t "nettest dns resolves localhost"         'nettest_run dns localhost >/dev/null 2>&1'
+t "nettest tls reports expiry and issuer"  'openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/k.pem" -out "$TMP/c.pem" -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1 || exit 0
+                                            openssl s_server -accept 18766 -cert "$TMP/c.pem" -key "$TMP/k.pem" -quiet >/dev/null 2>&1 & p=$!; sleep 1
+                                            out=$(nettest_run tls localhost 18766 2>&1); rc=$?; kill $p
+                                            [[ $rc -eq 0 && "$out" == *"Issuer:"* && "$out" == *"Expires:"* && "$out" == *"SAN:"* ]]'
+t "unused report lists dangling resources" 'out=$(unused_report); [[ $? -eq 0 && "$out" == *"Dangling images"* && "$out" == *"Unused volumes"* && "$out" == *"Unused networks"* ]]'
+t "unused report deletes nothing"          ': > "$FAKE_LOG"; unused_report >/dev/null; ! grep -qE "docker (rm|rmi|stop|kill|prune|volume rm|network rm|image rm)" "$FAKE_LOG"'
+t "backup copy rejects a missing destination" 'BACKUP_COPY_DIR="$TMP/nomount"; ! copy_backup_offsite "$TMP/x.tar.gz" >/dev/null 2>&1'
+t "backup copy writes and verifies"        'deploy_many ntfy >/dev/null 2>&1; BACKUP_COPY_DIR="$TMP/dest$$"; mkdir -p "$BACKUP_COPY_DIR"; backup_now >/dev/null 2>&1
+                                            a=$(ls "$BACKUP"/patfixit_*.tar.gz | head -1); b=$(basename "$a")
+                                            [[ -f "$BACKUP_COPY_DIR/$b" && -f "$BACKUP_COPY_DIR/$b.sha256" ]] && (cd "$BACKUP_COPY_DIR" && sha256sum -c "$b.sha256" >/dev/null)'
+t "backup copy never overwrites"           'mkdir -p "$TMP/d2"; echo keep > "$TMP/d2/f.tar.gz"; echo data > "$TMP/f.tar.gz"; BACKUP_COPY_DIR="$TMP/d2"; ! copy_backup_offsite "$TMP/f.tar.gz" >/dev/null 2>&1 && [[ $(cat "$TMP/d2/f.tar.gz") == keep ]]'
+t "backup refuses when disk space is short" 'backup_space_ok() { return 1; }; ! backup_now >/dev/null 2>&1'
+t "invalid BACKUP_COPY_DIR is rejected"    'printf "BACKUP_COPY_DIR=relative/path\n" >> "$ENV_FILE"; out=$(load_config 2>&1); [[ "$out" == *"BACKUP_COPY_DIR"* && -z "$BACKUP_COPY_DIR" ]]'
+t "sysinfo, nettest, unused are valid commands" 'out=$(bash "$SCRIPT" help); [[ "$out" == *sysinfo* && "$out" == *nettest* && "$out" == *unused* ]]'
+
 t "unknown command exits non-zero"        '! bash "$SCRIPT" frobnicate'
 t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
 

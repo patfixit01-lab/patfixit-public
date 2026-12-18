@@ -132,6 +132,29 @@ jobs:
           out=$($PF ./patfixit.sh health) || true
           printf '%s\n' "$out"
           grep -q "✅ Apps:" <<< "$out"
+      - name: sysinfo, nettest, unused and the verified backup copy
+        run: |
+          out=$($PF ./patfixit.sh sysinfo); printf '%s\n' "$out"
+          grep -q "Kernel:" <<< "$out"; grep -q "Memory:" <<< "$out"
+          $PF ./patfixit.sh nettest dns localhost
+          port=$(sudo awk '$1 == "it-tools" {print $2}' /opt/patfixit-ci/config/apps.map)
+          [[ "$port" =~ ^[0-9]+$ ]]
+          $PF ./patfixit.sh nettest tcp 127.0.0.1 "$port"
+          $PF ./patfixit.sh nettest http "http://127.0.0.1:$port/"
+          if $PF ./patfixit.sh nettest tcp 127.0.0.1 1; then echo "closed port reported open"; exit 1; fi
+          before=$(sudo docker ps -aq | sort); volumes=$(sudo docker volume ls -q | sort)
+          out=$($PF ./patfixit.sh unused); printf '%s\n' "$out"
+          grep -q "Unused volumes" <<< "$out"; grep -q "Docker disk usage" <<< "$out"
+          [[ "$before" == "$(sudo docker ps -aq | sort)" && "$volumes" == "$(sudo docker volume ls -q | sort)" ]]
+          # Second copy of every backup, verified and never overwriting
+          sudo mkdir -p /opt/patfixit-ci-copy
+          sudo sh -c 'echo "BACKUP_COPY_DIR=/opt/patfixit-ci-copy" >> /opt/patfixit-ci/config/patfixit.env'
+          $PF ./patfixit.sh backup
+          newest=$(sudo sh -c 'ls -t /opt/patfixit-ci/backups/patfixit_*.tar.gz | head -n 1')
+          copy=/opt/patfixit-ci-copy/$(basename "$newest")
+          sudo test -f "$copy" && sudo test -f "$copy.sha256"
+          sudo sh -c "cd /opt/patfixit-ci-copy && sha256sum -c $(basename "$copy").sha256"
+          $PF ./patfixit.sh verify-backup "$copy"
       - name: Release preflight
         # FAILs are expected in CI (e.g. no release tag yet); a crash or missing summary is not
         run: |

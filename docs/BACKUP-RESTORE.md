@@ -15,6 +15,26 @@ A new backup is checked before older ones are deleted. Retention keeps the last 
 
 Menu → Backup & Recovery → *Set up nightly backups* installs `/usr/local/bin/patfixit-backup` and a cron entry (`/etc/cron.d/patfixit`) for 02:00. The nightly script makes the same dumps, checksum and manifest. `diagnose` reports whether it is scheduled and how old the newest backup is.
 
+## Copy backups to a second location
+
+Set `BACKUP_COPY_DIR` in `~/patfixit/config/patfixit.env` to an absolute path, for example a mounted NAS share:
+
+```bash
+BACKUP_COPY_DIR=/mnt/nas/patfixit
+```
+
+After every backup (manual and nightly) PatFixIt copies the archive, its `.sha256` and its `.manifest` there and compares the copy's checksum with the original. Rules:
+
+- An existing file is never overwritten; the copy fails instead.
+- A missing, unwritable or full destination fails the run with a non-zero exit code. The local backup is kept.
+- If the destination is not a mount point you get a warning: an unmounted share would otherwise fill the local disk.
+- PatFixIt never deletes anything in `BACKUP_COPY_DIR`; prune it yourself.
+- The nightly script is generated: after changing `BACKUP_COPY_DIR`, re-run *Set up nightly backups* so `/usr/local/bin/patfixit-backup` picks it up.
+
+Check the copy the same way as a local backup: `sudo ./patfixit.sh verify-backup /mnt/nas/patfixit/patfixit_<date>.tar.gz --full`.
+
+Before writing, `backup` also checks that `~/patfixit/backups` has room for the data and stops with a message if not.
+
 ## Check a backup
 
 ```bash

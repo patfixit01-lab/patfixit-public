@@ -1,5 +1,21 @@
 # Changelog
 
+## 19.6.0
+
+### Added
+- **`sysinfo`**: read-only host overview: OS, kernel, uptime, load, CPU cores, memory, filesystems, interfaces, default gateway, DNS servers, listening ports and failed systemd units. Anything whose tool is missing is reported as "not available" instead of failing.
+- **`nettest`**: read-only network checks: `dns HOST`, `tcp HOST PORT`, `http URL` (status and timing; no credentials in URLs) and `tls HOST [PORT]` (subject, issuer, SAN, expiry with a warning under 14 days). Inputs are validated; nothing is sent beyond the connection itself.
+- **`unused`**: lists dangling images, volumes no container uses, empty networks and `docker system df`. It deletes nothing; volumes may hold data.
+- **`BACKUP_COPY_DIR`** (in `config/patfixit.env`): optional second location (for example a mounted NAS share). After each backup, the archive and its checksum and manifest are copied there and the copy is checksum-verified. An existing file is never overwritten, a missing or read-only destination fails the backup run (the local backup is kept), and a destination that isn't a mount point triggers a warning. The nightly job does the same; run `backup` once or re-run the nightly backup setup to refresh `/usr/local/bin/patfixit-backup`.
+- **Backups check free space first** and stop with a clear message before writing anything if the disk is too small.
+
+### Fixed
+- A backup taken while Docker wasn't answering lost its `.manifest` file (the container list at the end of it failed the whole step). The checksum was never affected; the manifest is now always written.
+
+### Not included
+- Retention is not applied to `BACKUP_COPY_DIR`; PatFixIt never deletes files there.
+- No Proxmox integration, disk-health (SMART) reporting, scheduled alerts or notification channels yet.
+
 ## 19.5.0
 
 ### Added
