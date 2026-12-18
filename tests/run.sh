@@ -54,7 +54,9 @@ t "every app gets a valid compose file"    'for a in "${APP_ORDER[@]}"; do mkdir
 t "paperless brings redis, redis first"    'deploy_many paperless; [[ "$(deployed_apps | xargs)" == "redis paperless" ]]'
 t "running redis is left alone"            'deploy_many redis; [[ "$(with_needed_apps paperless | xargs)" == paperless ]]'
 t "no duplicates when both are picked"     '[[ "$(with_needed_apps paperless redis ntfy | xargs)" == "redis paperless ntfy" ]]'
-t "typo deploys nothing"                   '! deploy_many ntfy jellyfim && [[ ! -s $APPS_FILE ]]'
+t "homarr deploy tells you the server address" 'out=$(deploy_many homarr 2>&1); grep -q "Usual server address.*http://192.0.2.10" <<< "$out"'
+t "other apps get no setup hint"           'out=$(deploy_many ntfy 2>&1); ! grep -q "Usual server address" <<< "$out"'
+t "typo deploys nothing"                  '! deploy_many ntfy jellyfim && [[ ! -s $APPS_FILE ]]'
 t "crash loop is reported as a failure"    'export FAKE_CRASH=ntfy; ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"keeps crashing"*"example crash"* ]]'
 t "hand edits survive a redeploy"          'deploy_many scrutiny; echo "# c" >> $DATA/scrutiny/docker-compose.yml; sed -i "s/SYS_RAWIO/SYS_ADMIN/" $DATA/scrutiny/docker-compose.yml
                                             deploy_many scrutiny; grep -q SYS_ADMIN $DATA/scrutiny/docker-compose.yml.bak-*'

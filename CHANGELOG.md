@@ -1,5 +1,11 @@
 # Changelog
 
+## 19.4.1
+
+### Added
+- Deploying Homarr now prints the one setting it needs: set **Usual server address** to `http://<this server's IP>` before importing apps from Docker. Without it, Homarr fills in `http://localhost:<port>` for every app. The README troubleshooting entry no longer blames only Homarr 0.x.
+- **CI deploys Immich and Homarr on real Docker** (new `deploy-media` job): it checks that Immich answers `/api/server/ping` (so it found its database and Redis) and uses the database container's name, and that Homarr answers. The release job waits for it.
+
 ## 19.4.0
 
 ### Upgrading

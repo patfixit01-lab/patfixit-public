@@ -232,7 +232,7 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | FileRise: "Apache has not been designed to serve pages while running as root" | `PUID`/`PGID` were 0. PatFixIt 19.2.0 fixes the setting on start; then redeploy: `sudo ./patfixit.sh deploy filerise` |
 | Filebrowser: "cp: can't create '/config/settings.json': Permission denied" | Redeploy with 19.2.0: `sudo ./patfixit.sh deploy filebrowser` |
 | MongoDB: "Illegal instruction" / "requires a CPU with AVX" | Redeploy with 19.2.0 (falls back to 4.4), or give the VM a CPU type with AVX (Proxmox: `host`) |
-| Homarr adds apps as `http://localhost:<port>` | Homarr 0.x always does this. Move to 1.x (see *Apps that need extra setup*) and set *Usual server address* |
+| Homarr adds apps as `http://localhost:<port>` | Homarr can't know this server's address, so Docker imports get a `localhost` placeholder (0.x and 1.x). Set *Usual server address* to `http://<server IP>` in Homarr's setup *before* importing, or edit each app's address afterwards. `./patfixit.sh urls` lists the right addresses, and `deploy homarr` now prints this reminder |
 
 ## Uninstall
 

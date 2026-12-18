@@ -137,10 +137,39 @@ jobs:
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done
 
+  deploy-media:
+    # Immich (4 containers) and Homarr: big images that deploy-smoke skips, and both have gone wrong on real hosts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [lint-and-test, compose-validate]
+    env:
+      PF: sudo env PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=60 NON_INTERACTIVE=true VERIFY_TIMEOUT=240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Deploy Immich and Homarr
+        run: $PF ./patfixit.sh deploy immich homarr
+      - name: Immich answers (so it found its database and Redis)
+        run: |
+          for _ in $(seq 1 60); do
+            out=$(curl -fsS http://127.0.0.1:2283/api/server/ping || true)
+            if grep -q pong <<< "$out"; then echo "Immich is up"; exit 0; fi
+            sleep 5
+          done
+          echo "Immich did not answer within 5 minutes"; exit 1
+      - name: Immich uses the database container's name
+        run: |
+          host=$(sudo docker exec patfixit_immich printenv DB_HOSTNAME)
+          [[ "$host" == immich-db ]]
+      - name: Homarr answers
+        run: curl -fsSL -o /dev/null -w 'Homarr HTTP %{http_code}\n' --retry 12 --retry-delay 5 --retry-connrefused http://127.0.0.1:8004/
+      - name: Logs on failure
+        if: failure()
+        run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 40 "$c" 2>&1; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

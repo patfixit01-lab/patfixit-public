@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.4.0"
+readonly VERSION="19.4.1"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -852,6 +852,15 @@ keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeployi
     warn "   Put your own changes in $(dirname "$new")/docker-compose.override.yml — redeploys never touch it."
 }
 
+app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, shown right after the deploy
+    case "$1" in
+        homarr)
+            info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
+            info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
+            info "      The full list of your app addresses: $0 urls" ;;
+    esac
+}
+
 deploy_app() {
     local name=$1
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
@@ -880,6 +889,7 @@ deploy_app() {
             return 1
         fi
         log "✅ $name → $(app_url "$name" "$port")"
+        app_hint "$name"
         return 0
     fi
     error "❌ $name failed to start — details in $LOG_FILE"
