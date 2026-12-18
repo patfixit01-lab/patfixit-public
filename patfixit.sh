@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.4.1"
+readonly VERSION="19.5.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -1332,29 +1332,31 @@ status_report() {
 }
 
 inventory_report() {  # inventory_report [--tsv] -> every container on this host, read-only
-    local tsv=false ids name state health project restarts image wdir managed n=0 ours=0
+    local tsv=false ids name state health project restarts image wdir version imgid managed n=0 ours=0
     [[ "${1:-}" == --tsv ]] && tsv=true
     mapfile -t ids < <(docker ps -aq 2>/dev/null)
     if [[ "$tsv" == true ]]; then
-        printf 'container\tstate\thealth\tcompose_project\trestarts\timage\tmanaged\tworking_dir\n'
+        printf 'container\tstate\thealth\tcompose_project\trestarts\timage\tmanaged\tworking_dir\tversion\timage_id\n'
     else
         echo "Docker inventory — $(hostname) — $(date '+%F %T')   (read-only)"
         echo
-        printf '%-26s %-10s %-9s %-18s %-4s %-3s %s\n' CONTAINER STATE HEALTH PROJECT RST PF IMAGE
+        printf '%-26s %-10s %-9s %-18s %-4s %-3s %-12s %s\n' CONTAINER STATE HEALTH PROJECT RST PF VERSION IMAGE
     fi
     [[ ${#ids[@]} -gt 0 ]] || { [[ "$tsv" == true ]] || echo "(no containers)"; return 0; }
-    while IFS='|' read -r name state health project restarts image wdir; do
+    while IFS='|' read -r name state health project restarts image wdir version imgid; do
         name=${name#/}; [[ "$project" == "<no value>" || -z "$project" ]] && project=-
         [[ "$wdir" == "<no value>" ]] && wdir=""
+        [[ "$version" == "<no value>" || -z "$version" ]] && version=-   # only set if the image publisher added the OCI label
+        imgid=${imgid#sha256:}; imgid=${imgid:0:12}
         managed=no
         [[ "$name" == patfixit_* && "$wdir" == "$DATA"/* ]] && { managed=yes; ours=$((ours + 1)); }
         n=$((n + 1))
         if [[ "$tsv" == true ]]; then
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$state" "$health" "$project" "$restarts" "$image" "$managed" "${wdir:--}"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$state" "$health" "$project" "$restarts" "$image" "$managed" "${wdir:--}" "$version" "${imgid:--}"
         else
-            printf '%-26s %-10s %-9s %-18s %-4s %-3s %s\n' "${name:0:26}" "$state" "$health" "${project:0:18}" "$restarts" "${managed:0:1}" "$image"
+            printf '%-26s %-10s %-9s %-18s %-4s %-3s %-12s %s\n' "${name:0:26}" "$state" "$health" "${project:0:18}" "$restarts" "${managed:0:1}" "${version:0:12}" "$image"
         fi
-    done < <(docker inspect -f '{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}|{{index .Config.Labels "com.docker.compose.project"}}|{{.RestartCount}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "${ids[@]}" 2>/dev/null | sort)
+    done < <(docker inspect -f '{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}|{{index .Config.Labels "com.docker.compose.project"}}|{{.RestartCount}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{.Image}}' "${ids[@]}" 2>/dev/null | sort)
     [[ "$tsv" == true ]] && return 0
     echo
     echo "$n containers: $ours managed by PatFixIt (PF=y), $((n - ours)) not."
@@ -1454,6 +1456,98 @@ health_report() {  # returns 1 if an app is down or the disk is nearly full (use
     if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then echo "✅ Internet reachable"; else echo "⚠️ Internet not reachable"; fi
     if [[ -f /etc/cron.d/patfixit ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
     return "$rc"
+}
+
+app_logs() {  # app_logs APP [N] [--all] -> recent log lines; --all adds the app's helper containers (Immich: db, redis, ml)
+    local name=${1:-} tail_n=100 all=false arg c rc=0 cs=()
+    shift || true
+    for arg in "$@"; do
+        if [[ "$arg" == --all ]]; then all=true
+        elif [[ "$arg" =~ ^[0-9]{1,4}$ ]]; then tail_n=$((10#$arg))
+        else error "❌ Unknown option '$arg' — use a number of lines (1-5000) and/or --all"; return 1; fi
+    done
+    (( tail_n >= 1 && tail_n <= 5000 )) || { error "❌ Lines must be between 1 and 5000"; return 1; }
+    is_managed_app "$name" || { error "❌ '$name' isn't deployed here (see: $0 status)"; return 1; }
+    cs=("patfixit_$name")
+    if [[ "$all" == true ]]; then   # the name is validated above, so it is safe inside the pattern
+        while read -r c; do [[ -n "$c" ]] && cs+=("$c"); done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^patfixit_${name}_" | sort)
+    fi
+    for c in "${cs[@]}"; do
+        [[ ${#cs[@]} -gt 1 ]] && echo "==> $c <=="
+        docker logs --tail "$tail_n" "$c" 2>&1 || { error "❌ No logs for $c (is it deployed?)"; rc=1; }
+    done
+    return "$rc"
+}
+
+DIAG_PASS=0; DIAG_WARN=0; DIAG_FAIL=0
+diag_ok()   { printf '  ✅ %s\n' "$1"; DIAG_PASS=$((DIAG_PASS + 1)); }
+diag_warn() { printf '  ⚠️ %s\n' "$1"; DIAG_WARN=$((DIAG_WARN + 1)); }
+diag_fail() { printf '  ❌ %s\n' "$1"; DIAG_FAIL=$((DIAG_FAIL + 1)); }
+dns_ok() { timeout 5 getent hosts registry-1.docker.io >/dev/null 2>&1; }
+
+diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS, backups, permissions. Exit 1 if anything FAILs
+    local name state restarts disk mem newest sum mode
+    DIAG_PASS=0; DIAG_WARN=0; DIAG_FAIL=0
+    echo "=== PatFixIt $VERSION diagnostics — $(hostname) — $(date '+%F %T') (read-only) ==="
+    echo
+    echo "Docker"
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        diag_ok "Docker daemon is reachable"
+        if detect_compose; then diag_ok "Compose: ${COMPOSE[*]}"; else diag_fail "Docker Compose not found (run: sudo $0 install)"; fi
+        if docker network inspect "$NETWORK" >/dev/null 2>&1; then diag_ok "Network $NETWORK exists"
+        else diag_warn "Network $NETWORK missing (created by the next deploy)"; fi
+        echo
+        echo "Apps"
+        if [[ -z "$(deployed_apps)" ]]; then echo "  ℹ️ none deployed yet"; fi
+        for name in $(deployed_apps); do
+            state=$(app_state "$name")
+            restarts=$(docker inspect -f '{{.RestartCount}}' "patfixit_$name" 2>/dev/null || echo 0)
+            [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=0
+            [[ -f "$DATA/$name/docker-compose.yml" ]] || diag_warn "$name: its docker-compose.yml is missing in $DATA/$name"
+            case "$state" in
+                running)
+                    if (( restarts > 3 )); then diag_warn "$name: running, but restarted $restarts times — possible restart loop (see: $0 logs $name)"
+                    else diag_ok "$name: running"; fi ;;
+                starting)  diag_warn "$name: still starting" ;;
+                unhealthy) diag_fail "$name: unhealthy (see: $0 logs $name)" ;;
+                *)         diag_fail "$name: $state (see: $0 logs $name)" ;;
+            esac
+        done
+    else
+        diag_fail "Docker isn't installed or its daemon isn't reachable (try: sudo systemctl start docker)"
+    fi
+    echo
+    echo "Host"
+    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'); disk=${disk:-0}
+    if (( disk < 2 )); then diag_fail "Disk: only ${disk}GB free in $BASE"
+    elif (( disk <= 10 )); then diag_warn "Disk: only ${disk}GB free in $BASE"
+    else diag_ok "Disk: ${disk}GB free"; fi
+    mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null); mem=${mem:-0}
+    if (( mem > 1024 )); then diag_ok "Memory: ${mem}MB available"; else diag_warn "Memory: only ${mem}MB available"; fi
+    if dns_ok; then diag_ok "DNS resolves registry-1.docker.io"; else diag_warn "DNS lookup of registry-1.docker.io failed (image pulls will fail)"; fi
+    echo
+    echo "Backups and secrets"
+    newest=$(list_backups | head -n 1)
+    if [[ -z "$newest" ]]; then diag_warn "No backups yet (run: sudo $0 backup)"
+    else
+        sum=0; backup_checksum "$BACKUP/$newest" || sum=$?
+        case "$sum" in
+            0) diag_ok "Newest backup $newest: checksum matches" ;;
+            1) diag_fail "Newest backup $newest does NOT match its checksum — don't rely on it" ;;
+            *) diag_warn "Newest backup $newest has no checksum file (made before 19.4.0)" ;;
+        esac
+        if [[ -n "$(find "$BACKUP/$newest" -mmin +2880 2>/dev/null)" ]]; then diag_warn "Newest backup is more than 2 days old"; fi
+    fi
+    if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
+    for name in "$SECRETS:700" "$CREDS_FILE:600"; do
+        [[ -e "${name%%:*}" ]] || continue
+        mode=$(stat -c %a "${name%%:*}" 2>/dev/null)
+        if [[ "$mode" == "${name##*:}" ]]; then diag_ok "${name%%:*} has mode $mode"
+        else diag_warn "${name%%:*} has mode $mode, expected ${name##*:}"; fi
+    done
+    echo
+    echo "Summary: $DIAG_PASS ok, $DIAG_WARN warnings, $DIAG_FAIL failed"
+    (( DIAG_FAIL == 0 ))
 }
 
 # ========================= UI HELPERS (whiptail) =========================
@@ -1871,6 +1965,8 @@ Commands:
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
+  diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+  logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
   version              Print version
   help                 Show this help
 
@@ -1895,8 +1991,8 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup) ;;
-        deploy|remove|purge|restore) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose) ;;
+        deploy|remove|purge|restore|logs) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
     if [[ "$cmd" == "deploy" ]]; then check_app_names "$@" || exit 1; fi
@@ -1929,6 +2025,8 @@ main() {
         update)     need_docker; update_containers ;;
         health)     need_docker; health_report ;;
         inventory)  need_docker; inventory_report "$@" ;;
+        diagnose)   diagnose_report ;;
+        logs)       need_docker; app_logs "$@" ;;
         cleanup)    need_docker
                     if [[ "${1:-}" == --dry-run ]]; then cleanup_docker --dry-run
                     else

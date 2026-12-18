@@ -1,5 +1,17 @@
 # Changelog
 
+## 19.5.0
+
+### Added
+- **`diagnose`**: a read-only check of Docker and Compose, every deployed app (including restart loops and unhealthy containers), disk, memory, DNS, the newest backup's checksum, nightly-backup scheduling and the modes of `secrets/`. Exit code 1 if anything fails, so it works from cron.
+- **`logs <app> [N] [--all]`**: the last N log lines (default 100, up to 5000) of an app; `--all` adds its helper containers (for Immich: database, Redis, ML).
+- **`inventory`** now shows each container's image version (when the image publisher sets one) and short image ID; `--tsv` gets two new columns at the end.
+- New documents: `SECURITY.md`, `docs/BACKUP-RESTORE.md`, `docs/DEPLOYMENT.md`, `docs/TROUBLESHOOTING.md`. `tests/docs_check.sh` makes sure they exist, are linked from the README and have no broken links.
+
+### Changed
+- `tests/run.sh` and `tests/docs_check.sh` are now executable.
+- No change to deploy, update, backup or restore behaviour.
+
 ## 19.4.1
 
 ### Fixed

@@ -56,6 +56,8 @@ sudo ./patfixit.sh backup               # back up now (+ .sha256 and .manifest)
 sudo ./patfixit.sh verify-backup        # check the newest backup: checksum, contents, DB dumps
 sudo ./patfixit.sh verify-backup --full # ...and test-restore it into a scratch folder
 sudo ./patfixit.sh health               # exit code 1 = app down or disk low
+sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
@@ -183,7 +185,7 @@ Backups include `secrets/`, so treat the archives as sensitive.
 
 `sudo ./patfixit.sh update` updates one app at a time:
 
-1. The image each of the app's containers runs is tagged `patfixit-previous/<container>:latest`.
+1. The image each of the app's containers runs is tagged `patfixit-previous/<name>:latest` (for example `patfixit-previous/ntfy:latest`).
 2. New images are pulled. If nothing changed, the app isn't touched.
 3. The app is recreated and watched like a new deploy (crash loops, restarts, failing healthchecks).
 4. If it fails, the previous image is put back and the app recreated from it.
@@ -221,7 +223,7 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 
 | Problem | What to do |
 |---|---|
-| An app "keeps crashing" | Read the log lines shown, or `sudo docker logs patfixit_<app>`. Full log: `~/patfixit/logs/patfixit.log` |
+| An app "keeps crashing" | Read the log lines shown, or `sudo ./patfixit.sh logs <app>`. `sudo ./patfixit.sh diagnose` flags restart loops. Full log: `~/patfixit/logs/patfixit.log` |
 | "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup` |
 | `verify-backup`: "Checksum MISMATCH" | The archive changed after it was made (disk error, partial copy, tampering). Use another backup; don't restore this one |
 | `update` says an app was rolled back | The new upstream image failed to start. The app runs its previous image. See `sudo docker logs patfixit_<app>` and try again later |
@@ -237,6 +239,13 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 ## Uninstall
 
 Menu → Advanced Settings → **Uninstall**. You choose whether to keep or delete `~/patfixit` (deleting requires typing `DELETE`).
+
+## More documentation
+
+- [SECURITY.md](SECURITY.md): reporting a problem, what PatFixIt protects and what it doesn't
+- [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md): backups, checksums, verifying and restoring, limits
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): updating, gated roll-outs and rollback
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
 
 ## Contributing
 

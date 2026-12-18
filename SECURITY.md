@@ -1,0 +1,29 @@
+# Security
+
+## Reporting a problem
+
+Use GitHub's **Report a vulnerability** button on this repository's *Security* tab if it is enabled. If it isn't, open an issue that says only that you have a security report, with no details, and the maintainer will arrange a private way to receive them. Please don't post secrets, tokens or exploit details in a public issue.
+
+## What PatFixIt does for you
+
+- **Secrets stay private.** Generated passwords and keys live in `secrets/credentials.env` (mode `600`, folder `700`) and in compose files created with `umask 077`. `diagnose` warns if these modes change.
+- **Settings are data, not code.** `config/patfixit.env` is parsed as plain `KEY=VALUE` lines and is never run as shell code.
+- **Small exposure by default.** Databases and admin apps (Portainer, Yacht, Dockhand, Dozzle, Glances, cAdvisor, Termix) listen on `127.0.0.1` only (`DB_BIND`, `ADMIN_BIND`). Other apps listen on `BIND_ADDR` (default `0.0.0.0`).
+- **Safe by default on destruction.** `remove` keeps data. `purge`, `restore`, `cleanup` and `uninstall` ask first, and `restore` moves your current data aside instead of deleting it. `cleanup` never touches containers, volumes or networks.
+- **Verified downloads.** The Docker Compose binary is checked against its published SHA-256 before it is installed.
+- **CI checks.** Every pull request runs ShellCheck, actionlint, a gitleaks secret scan, Docker Compose validation and a smoke test that deploys real apps. GitHub Actions are pinned to commit SHAs, the workflow token is read-only, and the release job is the only one with write access.
+
+## Things to know
+
+- **Apps are served over plain HTTP.** Put them behind a VPN or a reverse proxy with HTTPS (for example Nginx Proxy Manager) before exposing anything to the internet. Vaultwarden's web vault only works over HTTPS.
+- **A mounted Docker socket is root-equivalent.** Mounting it read-only (`:ro`) does not make the Docker API read-only. Homarr, Portainer, Yacht, Dockhand, Glances and a few others can control Docker. Deploy only the ones you use.
+- **Docker is installed with the official `get.docker.com` script** (Arch uses its package manager), which Docker does not publish a checksum for. If that matters to you, install Docker yourself from your distribution's or Docker's package repository first; PatFixIt then skips the installer.
+- **Backups contain `secrets/`.** Treat backup archives as sensitive, and store off-site copies somewhere you trust. PatFixIt does not encrypt backups.
+- **PatFixIt does not change firewalls, routers or DNS.**
+
+## Checking your server
+
+```bash
+sudo ./patfixit.sh diagnose     # read-only: Docker, apps, restart loops, disk, DNS, backups, file modes
+sudo ./patfixit.sh inventory    # every container on the host, read-only
+```

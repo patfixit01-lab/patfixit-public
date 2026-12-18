@@ -232,6 +232,30 @@ t "cleanup never touches containers/volumes" "$D"'; cleanup_docker 2>/dev/null; 
 
 t "cleanup removes nothing if Docker errors" "$D"'; docker() { echo "docker $*" >> $BASE/calls; case "$1" in ps) return 1 ;; images) echo "sha256:x redis:7" ;; esac; }
                                             ! cleanup_docker 2>/dev/null && ! grep -q rmi $BASE/calls'
+# --- inventory versions, logs, diagnose
+t "inventory shows the image version"      "$D"'; docker() { echo "/patfixit_ntfy|running|healthy|ntfy|0|binwiederhier/ntfy:latest|$DATA/ntfy|2.11.0|sha256:0123456789abcdef0123"; }
+                                            [[ "$(inventory_report)" == *" 2.11.0 "* ]] && inventory_report --tsv | awk -F"\t" "\$1==\"patfixit_ntfy\" && \$9==\"2.11.0\" && \$10==\"0123456789ab\" {f=1} END {exit !f}"'
+t "inventory shows - when no version label" "$D"'; inventory_report --tsv | awk -F"\t" "\$1==\"patfixit_ntfy\" && \$9==\"-\" {f=1} END {exit !f}"'
+t "logs prints an app's log lines"         'deploy_many ntfy >/dev/null 2>&1; out=$(app_logs ntfy 5); [[ "$out" == *"fatal: example crash"* ]] && grep -q "docker logs --tail 5 patfixit_ntfy" "$FAKE_LOG"'
+t "logs defaults to 100 lines"             'deploy_many ntfy >/dev/null 2>&1; app_logs ntfy >/dev/null; grep -q "docker logs --tail 100 patfixit_ntfy" "$FAKE_LOG"'
+t "logs rejects an app that isn't deployed" '! app_logs nope 2>&1 && ! app_logs "../etc" 2>&1'
+t "logs rejects a bad line count"          'deploy_many ntfy >/dev/null 2>&1; ! app_logs ntfy 0 2>/dev/null && ! app_logs ntfy 99999 2>/dev/null && ! app_logs ntfy abc 2>/dev/null'
+t "logs --all includes helper containers"  'deploy_many ntfy >/dev/null 2>&1; docker() { echo "docker $*" >> "$FAKE_LOG"; case "$*" in "ps -a --format"*) printf "patfixit_ntfy\npatfixit_ntfy_db\npatfixit_other\n" ;; logs*) echo "line" ;; esac; }
+                                            out=$(app_logs ntfy --all); [[ "$out" == *"==> patfixit_ntfy_db <=="* && "$out" != *patfixit_other* ]]'
+t "logs without an app is refused"         'out=$(bash "$SCRIPT" logs 2>&1); [[ $? -ne 0 && "$out" == *"needs a name"* ]]'
+t "diagnose passes on a healthy app"       'deploy_many ntfy >/dev/null 2>&1; dns_ok() { return 0; }; out=$(diagnose_report); rc=$?; [[ $rc -eq 0 && "$out" == *"ntfy: running"* && "$out" == *"Summary:"* && "$out" != *"❌"* ]]'
+t "diagnose fails when an app is down"     'deploy_many ntfy >/dev/null 2>&1; dns_ok() { return 0; }; export FAKE_STATE_ntfy=exited; out=$(diagnose_report); [[ $? -eq 1 && "$out" == *"❌ ntfy: exited"* ]]'
+t "diagnose flags a restart loop"          'deploy_many ntfy >/dev/null 2>&1; dns_ok() { return 0; }
+                                            docker() { echo "docker $*" >> "$FAKE_LOG"; case "$*" in *RestartCount*) echo 9 ;; inspect*) echo running ;; esac; }
+                                            out=$(diagnose_report); [[ "$out" == *"possible restart loop"* ]]'
+t "diagnose fails on a corrupt backup"     'dns_ok() { return 0; }; mkdir -p "$BACKUP"; echo data > "$BACKUP/patfixit_2026-01-01_000000.tar.gz"
+                                            echo "0000000000000000000000000000000000000000000000000000000000000000  patfixit_2026-01-01_000000.tar.gz" > "$BACKUP/patfixit_2026-01-01_000000.tar.gz.sha256"
+                                            out=$(diagnose_report); [[ $? -eq 1 && "$out" == *"does NOT match its checksum"* ]]'
+t "diagnose warns when there is no backup" 'dns_ok() { return 0; }; out=$(diagnose_report); [[ "$out" == *"No backups yet"* ]]'
+t "diagnose reports a missing Docker"      'dns_ok() { return 0; }; printf "#!/bin/sh\n[ \"\$1\" = info ] && exit 1\nexit 0\n" > $TMP/bin/docker.off
+                                            mkdir -p $TMP/off2; cp $TMP/bin/docker.off $TMP/off2/docker; chmod +x $TMP/off2/docker
+                                            out=$(PATH="$TMP/off2:$PATH" diagnose_report); [[ $? -eq 1 && "$out" == *"daemon isn"* ]]'
+t "diagnose changes nothing"               'deploy_many ntfy >/dev/null 2>&1; dns_ok() { return 0; }; : > "$FAKE_LOG"; diagnose_report >/dev/null; ! grep -qE "docker (rm|stop|kill|restart|prune|volume|pull|run|compose (up|down|stop|pull))" "$FAKE_LOG"'
 t "unknown command exits non-zero"        '! bash "$SCRIPT" frobnicate'
 t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
 
