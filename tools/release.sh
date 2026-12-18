@@ -52,7 +52,7 @@ print_summary() {
 selected_apps() {
     if [[ -n "${APPS:-}" ]]; then
         local a
-        for a in $APPS; do grep -q "^$a " "$APPS_FILE" || { error "Not deployed: $a"; exit 2; }; echo "$a"; done
+        for a in $APPS; do [[ -n "$(app_port_of "$a")" ]] || { error "Not deployed: $a"; exit 2; }; echo "$a"; done
     else
         deployed_apps
     fi
@@ -269,7 +269,10 @@ preflight() {
         age=$(( ( $(date +%s) - $(stat -c %Y "$newest") ) / 3600 ))
         (( age <= 24 )) && chk normal PASS "Recent backup" "$(basename "$newest"), ${age}h old" \
                         || chk normal WARN "Recent backup" "$(basename "$newest") is ${age}h old (deploy makes a fresh one)"
-        if backup_is_valid "$newest" 2>/dev/null; then chk critical PASS "Backup integrity" "$(basename "$newest") readable and complete"
+        local sum; backup_checksum "$newest"; sum=$?
+        if (( sum == 1 )); then chk critical FAIL "Backup integrity" "$(basename "$newest") doesn't match its .sha256"
+        elif backup_is_valid "$newest" 2>/dev/null; then
+            chk critical PASS "Backup integrity" "$(basename "$newest") readable and complete$( (( sum == 0 )) && echo ", checksum OK")"
         else chk critical FAIL "Backup integrity" "$(basename "$newest") is damaged"; fi
     fi
     [[ -x /usr/local/bin/patfixit-backup ]] && chk normal PASS "Nightly backups" "installed" || chk normal WARN "Nightly backups" "not set up"
@@ -382,7 +385,7 @@ deploy_release() {
     snapshot "$ts" "${apps[@]}"
     backup_now || { error "❌ Backup failed. Nothing was deployed."; exit 1; }
     newest=$(newest_backup)
-    [[ -n "$newest" ]] && backup_is_valid "$newest" || { error "❌ The new backup didn't verify. Nothing was deployed."; exit 1; }
+    [[ -n "$newest" ]] && verify_backup "$newest" || { error "❌ The new backup didn't verify. Nothing was deployed."; exit 1; }
     echo "BACKUP=$newest" >> "$snap/meta"
     log "💾 Pre-deploy backup verified: $newest"
 

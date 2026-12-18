@@ -150,7 +150,25 @@ t "failed backup keeps old ones"           'KEEP_BACKUPS=1; backup_now; old=$(li
 t "restoring a damaged file changes nothing" 'deploy_many ntfy; echo junk > "$BACKUP/bad.tar.gz"; ! restore_backup bad.tar.gz && [[ -d $DATA/ntfy ]] && ! ls -d "$BASE"/pre-restore_*'
 t "restore brings data back"               'deploy_many ntfy; echo one > $DATA/ntfy/f; backup_now; echo two > $DATA/ntfy/f
                                             restore_backup "$(list_backups)"; [[ $(cat $DATA/ntfy/f) == one && $(cat "$BASE"/pre-restore_*/data/ntfy/f) == two ]]'
-t "nightly script backs up and rotates"    'KEEP_BACKUPS=2; nightly_backup_script > "$TMP/nightly"; for _ in 1 2 3; do bash "$TMP/nightly" || exit 1; sleep 1; done; [[ $(list_backups | wc -l) -eq 2 ]]'
+t "backup writes checksum and manifest"   'deploy_many ntfy; backup_now; f="$BACKUP/$(list_backups)"; (cd "$BACKUP" && sha256sum -c --quiet "${f##*/}.sha256") \
+                                              && grep -q "^app=ntfy " "$f.manifest" && grep -q "^patfixit_version=$VERSION$" "$f.manifest" \
+                                              && [[ $(stat -c %a "$f.sha256") == 600 && $(stat -c %a "$f.manifest") == 600 ]]'
+t "changed archive fails its checksum"     'backup_now; f="$BACKUP/$(list_backups)"; printf x >> "$f"; out=$(verify_backup 2>&1); [[ $? -ne 0 && "$out" == *MISMATCH* ]]'
+t "old backup without checksum verifies"   'backup_now; f="$BACKUP/$(list_backups)"; rm "$f.sha256"; out=$(verify_backup 2>&1); [[ $? -eq 0 && "$out" == *"No checksum file"* ]]'
+t "damaged database dump is detected"      'mkdir -p $DATA/postgres/dumps; echo "not gzip" > $DATA/postgres/dumps/postgres.sql.gz; backup_now
+                                            out=$(verify_backup 2>&1); [[ $? -ne 0 && "$out" == *"Dump damaged"*postgres.sql.gz* ]]'
+t "good database dump passes"              'mkdir -p $DATA/postgres/dumps; echo "-- dump" | gzip > $DATA/postgres/dumps/postgres.sql.gz; backup_now
+                                            out=$(verify_backup 2>&1) && [[ "$out" == *"Dump readable: data/postgres/dumps/postgres.sql.gz"* ]] \
+                                              && grep -q "^dump=data/postgres/dumps/postgres.sql.gz$" "$BACKUP/$(list_backups).manifest"'
+t "full test restore unpacks and cleans up" 'deploy_many ntfy; backup_now; verify_backup --full && [[ -z "$(find "$BACKUP" -name ".verify.*")" ]]'
+t "verify rejects unknown options"         '! verify_backup --fast 2>/dev/null'
+t "prune removes checksum and manifest"    'for i in 1 2 3; do backup_now; sleep 1; done; prune_backups 1
+                                            [[ $(list_backups | wc -l) -eq 1 && $(find "$BACKUP" -name "*.sha256" | wc -l) -eq 1 && $(find "$BACKUP" -name "*.manifest" | wc -l) -eq 1 ]]'
+t "prune refuses a keep count of 0"        'backup_now; ! prune_backups 0 2>/dev/null && [[ $(list_backups | wc -l) -eq 1 ]]'
+t "restore refuses a changed archive"      'deploy_many ntfy; backup_now; f=$(list_backups); printf x >> "$BACKUP/$f"; ! restore_backup "$f" 2>/dev/null && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "nightly script writes checksum+manifest" 'nightly_backup_script > "$TMP/nightly"; bash "$TMP/nightly" >/dev/null && f="$BACKUP/$(list_backups)" && [[ -f "$f.sha256" && -f "$f.manifest" ]] \
+                                              && verify_backup >/dev/null 2>&1'
+t "nightly script backs up and rotates"    'KEEP_BACKUPS=2; nightly_backup_script > "$TMP/nightly"; for _ in 1 2 3; do bash "$TMP/nightly" || exit 1; sleep 1; done; [[ $(list_backups | wc -l) -eq 2 && $(find "$BACKUP" -name "*.sha256" | wc -l) -eq 2 ]]'
 t "nightly script fails without data loss" 'nightly_backup_script > "$TMP/nightly"; bash "$TMP/nightly"; rm -rf "$SECRETS"; ! bash "$TMP/nightly" && [[ $(list_backups | wc -l) -eq 1 ]]'
 
 # --- status, config, updates

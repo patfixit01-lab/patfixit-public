@@ -1033,9 +1033,38 @@ update_os() {
 }
 
 # ========================= BACKUPS =========================
+backup_listing_ok() {  # backup_listing_ok [LISTING_FILE] -> a backup's file list has data/, config/ and secrets/
+    awk -F/ '{seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' "$@"
+}
+
 backup_is_valid() {  # backup_is_valid FILE -> reads the whole archive, checks all three folders are in it
-    tar -tzf "$1" 2>> "$LOG_FILE" \
-        | awk -F/ '{seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}'
+    tar -tzf "$1" 2>> "$LOG_FILE" | backup_listing_ok
+}
+
+backup_checksum() {  # backup_checksum FILE -> 0 matches FILE.sha256, 1 doesn't, 2 no checksum file (made before 19.4.0)
+    [[ -f "$1.sha256" ]] || return 2
+    (cd "$(dirname "$1")" && sha256sum --status -c "$(basename "$1").sha256" 2>/dev/null)
+}
+
+# Checksum and manifest written next to each archive. Copied into the nightly script, so it
+# uses nothing but its arguments.
+write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT_HOME VERSION
+    local archive=$1 listing=$2 base=$3 version=$4 name dir
+    name=$(basename "$archive"); dir=$(dirname "$archive")
+    (cd "$dir" && sha256sum "$name" > "$name.sha256.partial" && mv "$name.sha256.partial" "$name.sha256") || return 1
+    {
+        echo "# PatFixIt backup manifest. Check the archive with: sha256sum -c $name.sha256"
+        echo "archive=$name"
+        echo "created=$(date '+%FT%T%z')"
+        echo "host=$(hostname)"
+        echo "patfixit_version=$version"
+        echo "size_bytes=$(stat -c %s "$archive")"
+        echo "sha256=$(cut -d' ' -f1 "$archive.sha256")"
+        echo "entries=$(wc -l < "$listing")"
+        awk 'NF {print "app=" $1 " port=" $2}' "$base/config/apps.map" 2>/dev/null
+        awk -F/ '$1 == "data" && $3 == "dumps" && $4 != "" {print "dump=" $0}' "$listing"
+        docker ps -a --filter name=patfixit_ --format 'container={{.Names}} image={{.Image}} state={{.State}}' 2>/dev/null
+    } > "$archive.manifest.partial" && mv "$archive.manifest.partial" "$archive.manifest"
 }
 
 find_backup() {  # find_backup FILE_OR_NAME -> full path
@@ -1044,16 +1073,72 @@ find_backup() {  # find_backup FILE_OR_NAME -> full path
     else error "Backup not found: $1"; return 1; fi
 }
 
-verify_backup() {  # verify_backup [FILE] -> newest backup by default
-    local file=${1:-}
+verify_backup() {  # verify_backup [FILE] [--full] -> newest backup by default; --full also unpacks it to a scratch folder
+    local file="" full=false arg listing tmp dump rc=0 n
+    for arg in "$@"; do
+        case "$arg" in
+            --full) full=true ;;
+            -*) error "Unknown option: $arg"; return 1 ;;
+            *)  file=$arg ;;
+        esac
+    done
     if [[ -z "$file" ]]; then
         file=$(list_backups | head -n 1)
         [[ -n "$file" ]] || { error "No backups yet."; return 1; }
     fi
     file=$(find_backup "$file") || return 1
     info "🔍 Checking $file ..."
-    if backup_is_valid "$file"; then log "✅ Backup is readable and complete: $(basename "$file")"
-    else error "❌ Backup is damaged or incomplete: $file"; return 1; fi
+
+    backup_checksum "$file"; rc=$?
+    case $rc in
+        0) log "✅ Checksum matches $(basename "$file").sha256" ;;
+        2) warn "⚠️ No checksum file (backups made before 19.4.0 have none) — checking the contents only" ;;
+        *) error "❌ Checksum MISMATCH: the archive changed or is damaged since it was made: $file"; return 1 ;;
+    esac
+
+    listing=$(mktemp) || return 1
+    if ! tar -tzf "$file" > "$listing" 2>> "$LOG_FILE" || ! backup_listing_ok "$listing"; then
+        rm -f "$listing"; error "❌ Backup is damaged or incomplete: $file"; return 1
+    fi
+    n=$(wc -l < "$listing")
+
+    # Database dumps must decompress: a dump is what you restore from if the raw files are inconsistent
+    # Scratch space next to the backups (same disk, root-only); leftovers of an interrupted check are removed
+    find "$BACKUP" -maxdepth 1 -type d -name '.verify.*' -mmin +60 -exec rm -rf {} + 2>/dev/null
+    tmp=$(mktemp -d "$BACKUP/.verify.XXXXXX") || { rm -f "$listing"; return 1; }
+    rc=0
+    if grep -qE '^data/[^/]+/dumps/[^/]+$' "$listing"; then
+        if tar -xzf "$file" -C "$tmp" --wildcards 'data/*/dumps/*' 2>> "$LOG_FILE"; then
+            while IFS= read -r dump; do
+                if [[ -s "$tmp/$dump" ]] && gzip -t "$tmp/$dump" 2>/dev/null; then log "✅ Dump readable: $dump"
+                else error "❌ Dump damaged or empty: $dump"; rc=1; fi
+            done < <(grep -E '^data/[^/]+/dumps/[^/]+\.gz$' "$listing")
+        else
+            error "❌ Could not unpack the database dumps"; rc=1
+        fi
+    fi
+
+    if [[ "$full" == true && $rc -eq 0 ]]; then
+        local need free
+        need=$(( $(stat -c %s "$file") * 3 / 1024 )); free=$(df -Pk "$BACKUP" | awk 'NR==2 {print $4}')
+        if (( free < need )); then
+            error "❌ Not enough space for a test restore in $BACKUP: ~$((need / 1048576 + 1))GB needed, $((free / 1048576))GB free"
+            rm -rf "${tmp:?}"; rm -f "$listing"; return 1
+        fi
+        info "📦 Test restore: unpacking all $n entries into a scratch folder (nothing live is touched)..."
+        rm -rf "${tmp:?}"/data
+        if tar --numeric-owner -xzf "$file" -C "$tmp" 2>> "$LOG_FILE" \
+           && [[ -f "$tmp/config/apps.map" && -f "$tmp/secrets/credentials.env" ]]; then
+            log "✅ Test restore unpacked cleanly ($(du -sh "$tmp" 2>/dev/null | cut -f1))"
+        else
+            error "❌ Test restore failed — see $LOG_FILE"; rc=1
+        fi
+    fi
+    rm -rf "${tmp:?}"; rm -f "$listing"
+
+    if (( rc == 0 )); then log "✅ Backup is readable and complete: $(basename "$file") ($n entries)"
+    else error "❌ Backup has problems: $file"; fi
+    return "$rc"
 }
 
 # Database dumps, written next to each database's files before every backup, so a backup
@@ -1088,7 +1173,7 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
 }
 
 backup_now() {
-    local archive rc
+    local archive rc listing
     log "🗄️ Dumping databases..."
     dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup still has its raw files. See $LOG_FILE"
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
@@ -1096,21 +1181,36 @@ backup_now() {
     # Written as .partial and renamed once checked, so a bad backup never replaces a good one
     (umask 077; tar -czf "$archive.partial" -C "$BASE" data config secrets 2>> "$LOG_FILE")
     rc=$?
+    listing=$(mktemp) || return 1
     # tar exit code 1 = some files changed while being read (normal for running apps)
-    if (( rc > 1 )) || ! backup_is_valid "$archive.partial" || ! mv "$archive.partial" "$archive"; then
-        rm -f "$archive.partial"
+    if (( rc > 1 )) || ! tar -tzf "$archive.partial" > "$listing" 2>> "$LOG_FILE" \
+       || ! backup_listing_ok "$listing" || ! mv "$archive.partial" "$archive"; then
+        rm -f "$archive.partial" "$listing"
         error "❌ Backup failed, older backups were kept — see $LOG_FILE"
         return 1
     fi
+    (umask 077; write_backup_sidecars "$archive" "$listing" "$BASE" "$VERSION") 2>> "$LOG_FILE" \
+        || warn "⚠️ Backup is fine, but its checksum/manifest couldn't be written — see $LOG_FILE"
+    rm -f "$listing"
     (( rc == 1 )) && info "ℹ️ Some files changed while being read (normal for running apps); databases are covered by their dumps in data/<app>/dumps/."
     prune_backups "$KEEP_BACKUPS"
     log "✅ Backup created and checked: $archive ($(du -h "$archive" | cut -f1))"
+    log "   Checksum: $archive.sha256   Manifest: $archive.manifest"
+}
+
+remove_backup_files() {  # remove_backup_files -> reads archive paths on stdin; deletes each with its checksum and manifest
+    local f
+    while IFS= read -r f; do
+        [[ "$(basename "$f")" == patfixit_*.tar.gz ]] || continue
+        rm -f -- "$f" "$f.sha256" "$f.manifest"
+    done
 }
 
 prune_backups() {
     local keep=${1:-$KEEP_BACKUPS}
+    [[ "$keep" =~ ^[1-9][0-9]*$ ]] || { error "Refusing to prune: keep count '$keep' must be 1 or more"; return 1; }
     find "$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' 2>/dev/null \
-        | sort -rn | tail -n +$((keep + 1)) | cut -d' ' -f2- | xargs -r rm -f
+        | sort -rn | tail -n +$((keep + 1)) | cut -d' ' -f2- | remove_backup_files
 }
 
 list_backups() {
@@ -1128,17 +1228,22 @@ BASE="$BASE"
 BACKUP="$BACKUP"
 KEEP=$KEEP_BACKUPS
 ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
+LISTING=\$(mktemp) || exit 1
+trap 'rm -f "\$LISTING"' EXIT
 fail() { rm -f "\$ARCHIVE.partial"; echo "\$(date '+%F %T') backup FAILED: \$1 (older backups kept)"; exit 1; }
 $(declare -f dump_databases)
+$(declare -f backup_listing_ok)
+$(declare -f write_backup_sidecars)
+$(declare -f remove_backup_files)
 dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
 tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
 rc=\$?
 (( rc > 1 )) && fail "tar exit \$rc"
-tar -tzf "\$ARCHIVE.partial" | awk -F/ '{seen[\$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' \\
-    || fail "archive check"
+tar -tzf "\$ARCHIVE.partial" > "\$LISTING" && backup_listing_ok "\$LISTING" || fail "archive check"
 mv "\$ARCHIVE.partial" "\$ARCHIVE" || fail "rename"
+write_backup_sidecars "\$ARCHIVE" "\$LISTING" "\$BASE" "$VERSION" || echo "\$(date '+%F %T') WARNING: checksum/manifest not written"
 find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn \\
-    | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | xargs -r rm -f
+    | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | remove_backup_files
 echo "\$(date '+%F %T') backup OK: \$ARCHIVE"
 EOF
 }
@@ -1180,7 +1285,11 @@ restore_backup() {  # restore_backup FILE
         return 1
     fi
     log "🚀 Starting apps..."
-    compose_each up -d
+    if ! compose_each up -d; then
+        warn "⚠️ Data was restored, but some apps didn't start — check: sudo $0 status"
+        warn "   Previous data is in $BASE/pre-restore_$stamp"
+        return 1
+    fi
     log "✅ Restored $(basename "$file"). Previous data kept in $BASE/pre-restore_$stamp"
 }
 
@@ -1652,7 +1761,9 @@ Commands:
   list                 Show all available apps
   status | urls        Show deployed apps, state and URLs
   backup               Create a backup now
-  verify-backup [file] Check a backup is readable and complete (default: newest)
+  verify-backup [file] [--full]
+                       Check a backup: checksum, contents, database dumps (default: newest);
+                       --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
   update               Update apps one at a time; a failing update is rolled back
   health               Run a health check (exit code 1 = app down or disk low)
@@ -1707,7 +1818,7 @@ main() {
                     remove_many purge "$@" ;;
         status|urls) need_docker; status_report ;;
         backup)     backup_now ;;
-        verify-backup) verify_backup "${1:-}" ;;
+        verify-backup) verify_backup "$@" ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;
