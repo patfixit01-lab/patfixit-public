@@ -158,7 +158,35 @@ t "health fails when an app is down"       'deploy_many ntfy; export FAKE_STATE_
 t "unhealthy and missing are recognised"   'export FAKE_STATE_a="running unhealthy" FAKE_STATE_b=missing; [[ $(app_state a) == unhealthy && $(app_state b) == missing ]]'
 t "bad settings fall back safely"          'printf "KEEP_BACKUPS=0\nMEM_LIMIT=lots\n" >> "$ENV_FILE"; load_config; [[ $KEEP_BACKUPS == 7 && $MEM_LIMIT == 2g ]]'
 t "broken settings file stops the script"  'echo "TZ=\"oops" >> "$ENV_FILE"; ! (load_config)'
-t "unknown command exits non-zero"         '! bash "$SCRIPT" frobnicate'
+# --- updates: fake Docker where the image id after a pull comes from $BASE/new_id
+U='deploy_many ntfy >/dev/null 2>&1; echo sha256:old > $BASE/new_id; : > $BASE/calls
+   docker() { echo "docker $*" >> $BASE/calls
+     case "$*" in
+       "compose ps -aq") echo c1 ;;
+       "inspect -f {{.Name}} c1") echo /patfixit_ntfy ;;
+       "inspect -f {{.Config.Image}} c1") echo binwiederhier/ntfy:latest ;;
+       "inspect -f {{.Image}} c1") echo sha256:old ;;
+       "image inspect -f {{.Id}} binwiederhier/ntfy:latest") cat $BASE/new_id ;;
+       "compose pull -q") [[ -z "${PULL_FAILS:-}" ]] ;;
+     esac; }'
+t "update: current image isn't recreated"  "$U"'; update_app ntfy && ! grep -q "compose up" $BASE/calls'
+t "update: previous image is kept tagged"  "$U"'; update_app ntfy; grep -q "tag sha256:old patfixit-previous/ntfy:latest" $BASE/calls'
+t "update: working new image is kept"      "$U"'; echo sha256:new > $BASE/new_id; stays_up() { return 0; }
+                                            update_app ntfy && grep -q "compose up -d" $BASE/calls && ! grep -q force-recreate $BASE/calls'
+t "update: failing new image rolls back"   "$U"'; echo sha256:new > $BASE/new_id; echo 0 > $BASE/n
+                                            stays_up() { n=$(( $(cat $BASE/n) + 1 )); echo $n > $BASE/n; (( n > 1 )); }
+                                            update_app ntfy 2>/dev/null; [[ $? -eq 1 ]] && grep -q "tag sha256:old binwiederhier/ntfy:latest" $BASE/calls \
+                                              && grep -q "compose up -d --force-recreate --pull never" $BASE/calls'
+t "update: rollback that fails is reported" "$U"'; echo sha256:new > $BASE/new_id; stays_up() { return 1; }; update_app ntfy 2>/dev/null; [[ $? -eq 2 ]]'
+t "update: failed pull changes nothing"    "$U"'; export PULL_FAILS=1; update_app ntfy 2>/dev/null; [[ $? -eq 3 ]] && ! grep -q "compose up" $BASE/calls'
+t "update: summary fails if one rolled back" "$U"'; echo sha256:new > $BASE/new_id; echo 0 > $BASE/n
+                                            stays_up() { n=$(( $(cat $BASE/n) + 1 )); echo $n > $BASE/n; (( n > 1 )); }
+                                            ! update_containers 2>/dev/null'
+t "update: image prune only removes dangling" "$U"'; update_containers 2>/dev/null; grep -q "image prune -f$" $BASE/calls && ! grep -q "prune -a" $BASE/calls'
+t "commands refuse a stopped Docker daemon" 'printf "#!/bin/sh\n[ \"\$1\" = info ] && exit 1\nexit 0\n" > $TMP/bin/docker.off; chmod +x $TMP/bin/docker.off
+                                            mkdir -p $TMP/off; cp $TMP/bin/docker.off $TMP/off/docker; out=$(PATH="$TMP/off:$PATH" need_docker 2>&1); [[ $? -ne 0 && "$out" == *"daemon isn"* ]]'
+
+t "unknown command exits non-zero"        '! bash "$SCRIPT" frobnicate'
 t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
 
 echo; echo "$pass passed, $fail failed"

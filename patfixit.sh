@@ -641,6 +641,7 @@ setup_host() {  # setup_host [menu]
 
 need_docker() {
     command -v docker >/dev/null 2>&1 || die "Docker isn't installed yet. Run: sudo $0 install"
+    docker info >/dev/null 2>&1 || die "❌ Docker is installed but its daemon isn't reachable (try: sudo systemctl start docker)"
     detect_compose || die "Docker Compose not found. Run: sudo $0 install"
 }
 
@@ -938,15 +939,83 @@ compose_each() {  # compose_each ARGS... -> run compose in every deployed app's 
     [[ ${#failed[@]} -eq 0 ]]
 }
 
-update_containers() {
-    local rc=0
-    log "🔄 Pulling new images and recreating containers..."
-    compose_each pull -q || rc=1
-    compose_each up -d || rc=1
+# Images an app ran before its last update are tagged here, so clean-ups keep them and a
+# failed update can go back to them. One tag per container: each update replaces the last.
+PREVIOUS_REPO="patfixit-previous"
+
+app_containers() {  # app_containers NAME -> "container|image ref|image id" for each of the app's containers
+    local id cname ref img
+    while read -r id; do
+        [[ -n "$id" ]] || continue
+        cname=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null) || continue
+        ref=$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
+        img=$(docker inspect -f '{{.Image}}' "$id" 2>/dev/null) || continue
+        printf '%s|%s|%s\n' "${cname#/}" "$ref" "$img"
+    done < <(cd "$DATA/$1" && "${COMPOSE[@]}" ps -aq 2>/dev/null)
+}
+
+rollback_app_images() {  # rollback_app_images NAME SAVED... -> 1 back on the previous images, 2 still broken
+    local name=$1 s cname ref img; shift
+    for s in "$@"; do
+        IFS='|' read -r cname ref img <<< "$s"
+        docker tag "$img" "$ref" >/dev/null 2>&1 || { error "   $cname: previous image $img is gone — can't roll back"; return 2; }
+    done
+    local up=(up -d --force-recreate)
+    [[ "${COMPOSE[0]}" == docker ]] && up+=(--pull never)
+    if (cd "$DATA/$name" && "${COMPOSE[@]}" "${up[@]}" >> "$LOG_FILE" 2>&1) && stays_up "$name"; then
+        warn "⏪ $name is back on its previous image"; return 1
+    fi
+    error "❌ $name didn't come back after the rollback — check: docker logs patfixit_$name"
+    return 2
+}
+
+update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed)
+    local name=$1 dir="$DATA/$1" s cname ref img changed=0 saved=()
+    [[ -f "$dir/docker-compose.yml" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
+    mapfile -t saved < <(app_containers "$name")
+    for s in "${saved[@]}"; do
+        IFS='|' read -r cname ref img <<< "$s"
+        docker tag "$img" "$PREVIOUS_REPO/${cname#patfixit_}:latest" >/dev/null 2>&1 || true
+    done
+    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+        warn "⚠️ $name: could not pull new images — left as it was"; return 3
+    fi
+    for s in "${saved[@]}"; do
+        IFS='|' read -r cname ref img <<< "$s"
+        [[ "$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)" == "$img" ]] || changed=1
+    done
+    if (( ${#saved[@]} > 0 && changed == 0 )); then info "   $name: already up to date"; return 0; fi
+
+    info "🔄 Updating $name..."
+    if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1) && stays_up "$name"; then
+        log "✅ $name updated"; return 0
+    fi
+    error "❌ $name failed after the update. Its last log lines:"
+    docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' >&2
+    (( ${#saved[@]} > 0 )) || { error "   $name had no containers before the update, so there's nothing to roll back to"; return 2; }
+    rollback_app_images "$name" "${saved[@]}"
+}
+
+update_containers() {  # one app at a time: pull, recreate, watch, roll back on failure
+    local name rc ok=0 rolled=() still_down=() skipped=()
+    log "🔄 Updating apps one at a time. A failed update is rolled back to the previous image."
+    for name in $(deployed_apps); do
+        update_app "$name"; rc=$?
+        case $rc in
+            0) ok=$((ok + 1)) ;;
+            1) rolled+=("$name") ;;
+            3) skipped+=("$name") ;;
+            *) still_down+=("$name") ;;
+        esac
+    done
+    # Only dangling images: the previous ones are tagged $PREVIOUS_REPO/* and kept
     docker image prune -f >/dev/null 2>&1 || true
-    if (( rc == 0 )); then log "✅ Containers updated"
-    else error "❌ Some apps didn't update — see the warnings above and $LOG_FILE"; fi
-    return "$rc"
+    echo >&2
+    log "Done: $ok app(s) up to date"
+    [[ ${#rolled[@]} -eq 0 ]]  || warn "⏪ Rolled back (new image failed): ${rolled[*]}"
+    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed): ${skipped[*]}"
+    [[ ${#still_down[@]} -eq 0 ]]  || error "❌ Not running after update and rollback: ${still_down[*]} — see $LOG_FILE"
+    [[ ${#rolled[@]} -eq 0 && ${#skipped[@]} -eq 0 && ${#still_down[@]} -eq 0 ]]
 }
 
 update_os() {
@@ -1458,7 +1527,7 @@ system_menu() {
 maintenance_menu() {
     local choice
     choice=$(menu "Maintenance & Updates" "" \
-        1 "🔄 Update all apps (pull new images)" \
+        1 "🔄 Update all apps (rolls back any that fail)" \
         2 "💻 Update system packages" \
         3 "🔁 Restart all apps" \
         4 "🛑 Stop all apps" \
@@ -1585,7 +1654,7 @@ Commands:
   backup               Create a backup now
   verify-backup [file] Check a backup is readable and complete (default: newest)
   restore <file>       Restore a backup from $BACKUP (asks first)
-  update               Pull new images and recreate containers
+  update               Update apps one at a time; a failing update is rolled back
   health               Run a health check (exit code 1 = app down or disk low)
   version              Print version
   help                 Show this help
