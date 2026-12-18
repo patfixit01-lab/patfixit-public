@@ -1308,6 +1308,80 @@ status_report() {
     [[ -s "$APPS_FILE" ]] || echo "(no apps deployed yet)"
 }
 
+inventory_report() {  # inventory_report [--tsv] -> every container on this host, read-only
+    local tsv=false ids name state health project restarts image wdir managed n=0 ours=0
+    [[ "${1:-}" == --tsv ]] && tsv=true
+    mapfile -t ids < <(docker ps -aq 2>/dev/null)
+    if [[ "$tsv" == true ]]; then
+        printf 'container\tstate\thealth\tcompose_project\trestarts\timage\tmanaged\tworking_dir\n'
+    else
+        echo "Docker inventory — $(hostname) — $(date '+%F %T')   (read-only)"
+        echo
+        printf '%-26s %-10s %-9s %-18s %-4s %-3s %s\n' CONTAINER STATE HEALTH PROJECT RST PF IMAGE
+    fi
+    [[ ${#ids[@]} -gt 0 ]] || { [[ "$tsv" == true ]] || echo "(no containers)"; return 0; }
+    while IFS='|' read -r name state health project restarts image wdir; do
+        name=${name#/}; [[ "$project" == "<no value>" || -z "$project" ]] && project=-
+        [[ "$wdir" == "<no value>" ]] && wdir=""
+        managed=no
+        [[ "$name" == patfixit_* && "$wdir" == "$DATA"/* ]] && { managed=yes; ours=$((ours + 1)); }
+        n=$((n + 1))
+        if [[ "$tsv" == true ]]; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$state" "$health" "$project" "$restarts" "$image" "$managed" "${wdir:--}"
+        else
+            printf '%-26s %-10s %-9s %-18s %-4s %-3s %s\n' "${name:0:26}" "$state" "$health" "${project:0:18}" "$restarts" "${managed:0:1}" "$image"
+        fi
+    done < <(docker inspect -f '{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}|{{index .Config.Labels "com.docker.compose.project"}}|{{.RestartCount}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "${ids[@]}" 2>/dev/null | sort)
+    [[ "$tsv" == true ]] && return 0
+    echo
+    echo "$n containers: $ours managed by PatFixIt (PF=y), $((n - ours)) not."
+    echo "Images: $(docker images -q 2>/dev/null | sort -u | wc -l)   Volumes: $(docker volume ls -q 2>/dev/null | wc -l) ($(docker volume ls -qf dangling=true 2>/dev/null | wc -l) not used by any container — not removed by PatFixIt)"
+}
+
+# Images no container (running or stopped) uses, except the ones kept for rollbacks
+cleanup_candidates() {  # -> "IMAGE_ID REF" lines; REF is <none> for untagged images
+    local -A used=() keep=()
+    local id ref out cids=()
+    # Fail closed: if the in-use list can't be read, every image would look unused
+    out=$(docker ps -aq 2>/dev/null) || { error "❌ Can't list containers — nothing will be removed"; return 1; }
+    [[ -n "$out" ]] && mapfile -t cids <<< "$out"
+    if [[ ${#cids[@]} -gt 0 ]]; then
+        out=$(docker inspect -f '{{.Image}}' "${cids[@]}" 2>/dev/null) || { error "❌ Can't read which images containers use — nothing will be removed"; return 1; }
+        while read -r id; do [[ -n "$id" ]] && used[$id]=1; done <<< "$out"
+    fi
+    while read -r id ref; do
+        case "$ref" in "$PREVIOUS_REPO"/*|patfixit-rollback/*) keep[$id]=1 ;; esac
+    done < <(docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null)
+    while read -r id ref; do
+        [[ -n "$id" && -z "${used[$id]:-}" && -z "${keep[$id]:-}" ]] || continue
+        [[ "$ref" == "<none>:<none>" ]] && ref="<none>"
+        echo "$id $ref"
+    done < <(docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null)
+}
+
+cleanup_docker() {  # cleanup_docker [--dry-run] -> removes unused images and build cache; never containers, volumes or networks
+    local dry=false lines id ref removed=0 not_removed=0
+    [[ "${1:-}" == --dry-run ]] && dry=true
+    local out; out=$(cleanup_candidates) || return 1
+    lines=(); [[ -n "$out" ]] && mapfile -t lines <<< "$out"
+    if [[ ${#lines[@]} -eq 0 ]]; then log "✅ No unused images to remove"
+    else
+        info "Unused images (not used by any container; rollback images are kept):"
+        printf '   %s\n' "${lines[@]#* }" >&2
+    fi
+    if [[ "$dry" == true ]]; then info "ℹ️ Dry run: nothing was removed"; return 0; fi
+    for ref in "${lines[@]}"; do
+        id=${ref%% *}; ref=${ref#* }
+        # Untagged images go by ID; tagged ones by name, so an ID with several names loses only these
+        if [[ "$ref" == "<none>" ]]; then docker rmi "$id" >/dev/null 2>&1 || { not_removed=$((not_removed + 1)); continue; }
+        else docker rmi "$ref" >/dev/null 2>&1 || { not_removed=$((not_removed + 1)); continue; }; fi
+        removed=$((removed + 1))
+    done
+    docker builder prune -f >/dev/null 2>&1 || true
+    log "✅ Removed $removed unused image(s) and the build cache. Containers, volumes and networks were not touched."
+    (( not_removed == 0 )) || warn "⚠️ $not_removed image(s) couldn't be removed (still referenced); see: docker images"
+}
+
 list_catalog() {
     local name
     printf '%-15s %-14s %-6s %s\n' "APP" "CATEGORY" "PORT" "DESCRIPTION"
@@ -1618,7 +1692,8 @@ system_menu() {
         3 "🐳 Container resource usage" \
         4 "📡 Network & listening ports" \
         5 "💾 Disk usage" \
-        6 "💓 Health check") || return 0
+        6 "💓 Health check" \
+        7 "🐳 Docker inventory (all containers on this host)") || return 0
     case "$choice" in
         1) system_overview | show_text "System Overview" ;;
         2) status_report | show_text "Apps" ;;
@@ -1630,6 +1705,7 @@ system_menu() {
         5) { df -h -x tmpfs -x devtmpfs -x overlay 2>/dev/null; echo; echo "=== PatFixIt ==="
              du -sh "$DATA"/* "$BACKUP" 2>/dev/null | sort -h; } | show_text "Disk Usage" ;;
         6) health_report | show_text "Health Check" ;;
+        7) inventory_report | show_text "Docker Inventory" ;;
     esac
 }
 
@@ -1641,7 +1717,7 @@ maintenance_menu() {
         3 "🔁 Restart all apps" \
         4 "🛑 Stop all apps" \
         5 "🚀 Start all apps" \
-        6 "✨ Clean up Docker (unused images, stopped containers)" \
+        6 "✨ Clean up Docker (unused images only; keeps containers and volumes)" \
         7 "📋 View PatFixIt log") || return 0
     case "$choice" in
         1) run_and_pause update_containers ;;
@@ -1649,8 +1725,10 @@ maintenance_menu() {
         3) run_and_pause compose_each restart ;;
         4) run_and_pause compose_each stop ;;
         5) run_and_pause compose_each up -d ;;
-        6) confirm_danger "Remove ALL stopped containers, unused networks and unused images on this server?\n\nThis includes ones PatFixIt didn't create, and PatFixIt apps you stopped.\n(Volumes and app data are NOT touched.)" \
-               && run_and_pause docker system prune -af ;;
+        6) cleanup_docker --dry-run 2>&1 | show_text "Clean up: what would be removed"
+           [[ -n "$(cleanup_candidates)" ]] || return 0
+           confirm_danger "Remove the unused images listed?\n\nStopped containers, volumes, networks and the images kept for rollbacks are NOT touched. Removed images are downloaded again if needed." \
+               && run_and_pause cleanup_docker ;;
         7) tail -n 300 "$LOG_FILE" | show_text "PatFixIt Log" ;;
     esac
 }
@@ -1725,6 +1803,7 @@ WHERE THINGS ARE
 COMMAND LINE (no menu)
   sudo $0 deploy jellyfin navidrome
   sudo $0 status | list | backup | verify-backup | update | health
+  sudo $0 inventory | cleanup --dry-run
   sudo $0 help
 
 SECURITY NOTES
@@ -1766,6 +1845,8 @@ Commands:
                        --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
   update               Update apps one at a time; a failing update is rolled back
+  inventory [--tsv]    List every container on this host with its compose project (read-only)
+  cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
   version              Print version
   help                 Show this help
@@ -1791,7 +1872,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup) ;;
         deploy|remove|purge|restore) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -1824,6 +1905,15 @@ main() {
                     restore_backup "$1" ;;
         update)     need_docker; update_containers ;;
         health)     need_docker; health_report ;;
+        inventory)  need_docker; inventory_report "$@" ;;
+        cleanup)    need_docker
+                    if [[ "${1:-}" == --dry-run ]]; then cleanup_docker --dry-run
+                    else
+                        cleanup_docker --dry-run
+                        [[ -n "$(cleanup_candidates)" ]] || exit 0
+                        ask_tty "Remove these unused images?" || die "Cancelled."
+                        cleanup_docker
+                    fi ;;
     esac
 }
 

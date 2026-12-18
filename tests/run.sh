@@ -204,6 +204,30 @@ t "update: image prune only removes dangling" "$U"'; update_containers 2>/dev/nu
 t "commands refuse a stopped Docker daemon" 'printf "#!/bin/sh\n[ \"\$1\" = info ] && exit 1\nexit 0\n" > $TMP/bin/docker.off; chmod +x $TMP/bin/docker.off
                                             mkdir -p $TMP/off; cp $TMP/bin/docker.off $TMP/off/docker; out=$(PATH="$TMP/off:$PATH" need_docker 2>&1); [[ $? -ne 0 && "$out" == *"daemon isn"* ]]'
 
+# --- inventory and clean-up: fake Docker with one PatFixIt app, one other container and some images
+D='docker() { echo "docker $*" >> $BASE/calls
+     case "$*" in
+       "ps -aq") printf "c1\nc2\n" ;;
+       inspect\ -f\ \{\{.Image\}\}*) printf "sha256:inuse\nsha256:stopped\n" ;;
+       inspect\ -f\ \{\{.Name\}\}\|*) echo "/patfixit_ntfy|running|healthy|ntfy|0|binwiederhier/ntfy:latest|$DATA/ntfy"
+                                      echo "/mystack-web-1|exited|-|mystack|3|nginx:1.27|/srv/mystack" ;;
+       "images --no-trunc --format"*) printf "%s\n" "sha256:inuse binwiederhier/ntfy:latest" "sha256:stopped nginx:1.27" \
+                                        "sha256:old <none>:<none>" "sha256:prev patfixit-previous/ntfy:latest" \
+                                        "sha256:snap patfixit-rollback/ntfy:20260101-000000" "sha256:unused redis:7" ;;
+       "images -q") printf "a\nb\n" ;;
+       "volume ls -q") echo v1 ;;
+     esac; }; : > $BASE/calls'
+t "inventory lists every container"        "$D"'; out=$(inventory_report); [[ "$out" == *patfixit_ntfy*healthy*ntfy*" y "* && "$out" == *mystack-web-1*exited*mystack*" n "* && "$out" == *"1 managed by PatFixIt"* ]]'
+t "inventory --tsv is machine-readable"    "$D"'; inventory_report --tsv | awk -F"\t" "NR==1 && \$7==\"managed\" {h=1} \$1==\"patfixit_ntfy\" && \$7==\"yes\" {p=1} \$1==\"mystack-web-1\" && \$7==\"no\" {o=1} END {exit !(h&&p&&o)}"'
+t "inventory changes nothing"              "$D"'; inventory_report >/dev/null; ! grep -qE "docker (rm|rmi|stop|kill|prune|volume rm|compose)" $BASE/calls'
+t "cleanup keeps used and rollback images" "$D"'; c=$(cleanup_candidates); [[ "$c" == *"sha256:old <none>"* && "$c" == *"sha256:unused redis:7"* ]] \
+                                              && [[ "$c" != *inuse* && "$c" != *stopped* && "$c" != *prev* && "$c" != *snap* ]]'
+t "cleanup --dry-run removes nothing"      "$D"'; cleanup_docker --dry-run 2>/dev/null; ! grep -qE "rmi|prune" $BASE/calls'
+t "cleanup never touches containers/volumes" "$D"'; cleanup_docker 2>/dev/null; grep -q "rmi sha256:old" $BASE/calls && grep -q "rmi redis:7" $BASE/calls \
+                                              && ! grep -qE "docker (rm |container|volume (rm|prune)|network (rm|prune)|system prune)" $BASE/calls'
+
+t "cleanup removes nothing if Docker errors" "$D"'; docker() { echo "docker $*" >> $BASE/calls; case "$1" in ps) return 1 ;; images) echo "sha256:x redis:7" ;; esac; }
+                                            ! cleanup_docker 2>/dev/null && ! grep -q rmi $BASE/calls'
 t "unknown command exits non-zero"        '! bash "$SCRIPT" frobnicate'
 t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
 
