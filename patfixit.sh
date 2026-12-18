@@ -2065,6 +2065,8 @@ nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [P
         tcp)
             valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
             valid_port "$port" || { error "❌ '$port' isn't a port (1-65535)"; return 1; }
+            # Single quotes on purpose: the child shell expands $1/$2, so host and port are never parsed as code
+            # shellcheck disable=SC2016
             if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
                 log "✅ $host:$port accepts connections"
             else error "❌ Cannot connect to $host:$port (closed, filtered, or no route)"; return 1; fi ;;
