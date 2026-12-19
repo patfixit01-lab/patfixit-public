@@ -1,5 +1,14 @@
 # Changelog
 
+## 19.7.4
+
+### Added
+- **`migrate-store`**: moves a host that already has apps from Docker 29's containerd image store (which keeps an extra compressed copy of every image) to the classic one. It checks first (only PatFixIt containers, a `daemon.json` it can edit safely, room to download every app's images again), asks you to type `MIGRATE`, takes a verified backup, switches the store, restarts Docker and redeploys every app. If any app doesn't come back, it switches back automatically and your apps run on their old containers again. Other settings in `daemon.json` are kept (with `jq`); the original is saved as `daemon.json.before-migrate-store`.
+- **`migrate-store --cleanup`**: after a finished migration, deletes the old copies from Docker's containerd namespace (`moby`) only, after you type `DELETE`. From then on, switching back means downloading every image again.
+- Scripts confirm these two with `PATFIXIT_CONFIRM=MIGRATE` / `PATFIXIT_CONFIRM=DELETE`; `NON_INTERACTIVE=true` alone does not.
+- `diagnose` now points to `migrate-store` when a host is on the containerd store.
+- CI runs the whole migration and cleanup on a real Docker 29 runner.
+
 ## 19.7.3
 
 ### Changed

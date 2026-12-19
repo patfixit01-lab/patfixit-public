@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.3"
+readonly VERSION="19.7.4"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -58,6 +58,8 @@ DOCKER_STORE="classic"; JOURNAL_MAX="500M"
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
 DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 JOURNALD_DROPIN="${PATFIXIT_JOURNALD_DROPIN:-/etc/systemd/journald.conf.d/patfixit.conf}"
+DOCKER_ROOT="${PATFIXIT_DOCKER_ROOT:-/var/lib/docker}"
+CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -709,6 +711,191 @@ apply_docker_store() {  # new hosts only: Docker 29's containerd store keeps a c
     restart_docker || true
     warn "⚠️ Docker didn't switch to the classic image store — left Docker as it was."
     warn "   To stop trying, set DOCKER_STORE=default in $ENV_FILE"
+}
+
+# ========================= IMAGE STORE MIGRATION =========================
+# Moves a host that already has apps from Docker 29's containerd image store to the classic one.
+# Switching only HIDES the old images and containers, so until `migrate-store --cleanup` runs,
+# switching back brings everything back as it was.
+have_jq() { command -v jq >/dev/null 2>&1; }
+
+free_gb_at() {  # free_gb_at PATH -> whole GB free on the filesystem holding PATH (or its nearest existing parent)
+    local p=$1
+    while [[ ! -e "$p" && "$p" != / ]]; do p=$(dirname "$p"); done
+    df -Pk "$p" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'
+}
+
+store_sizes_kb() {  # -> "UNPACKED_KB COMPRESSED_KB" of Docker's containerd image store
+    local u c
+    u=$(du -sk "$CONTAINERD_ROOT/io.containerd.snapshotter.v1.overlayfs" 2>/dev/null | cut -f1)
+    c=$(du -sk "$CONTAINERD_ROOT/io.containerd.content.v1.content" 2>/dev/null | cut -f1)
+    echo "${u:-0} ${c:-0}"
+}
+
+foreign_containers() {  # containers PatFixIt didn't create: they would disappear during the move
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -v '^patfixit_' || true
+}
+
+migrate_need_gb() {  # GB free needed: the images PatFixIt's containers use, downloaded again, plus the deploy minimum
+    local ids bytes
+    ids=$(docker ps -a --filter name=^patfixit_ --format '{{.Image}}' 2>/dev/null | sort -u)
+    bytes=0
+    if [[ -n "$ids" ]]; then
+        # shellcheck disable=SC2086  # one image reference per word
+        bytes=$(docker image inspect --format '{{.Size}}' $ids 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    fi
+    echo $(( bytes / 1073741824 + MIN_FREE_GB + 1 ))
+}
+
+daemon_json_empty() {  # missing, empty or just {}
+    [[ ! -s "$DOCKER_DAEMON_JSON" ]] || grep -qzE '^[[:space:]]*\{[[:space:]]*\}[[:space:]]*$' "$DOCKER_DAEMON_JSON"
+}
+
+ask_word() {  # ask_word WORD QUESTION -> the user must type WORD; scripts must set PATFIXIT_CONFIRM=WORD
+    local reply
+    if [[ "$NON_INTERACTIVE" == "true" || ! -t 0 ]]; then
+        [[ "${PATFIXIT_CONFIRM:-}" == "$1" ]] && return 0
+        error "❌ Not confirmed. To run this without a terminal, set PATFIXIT_CONFIRM=$1"
+        return 1
+    fi
+    read -rp "$2 Type $1 to continue: " reply || return 1
+    [[ "$reply" == "$1" ]]
+}
+
+set_store_classic() {  # writes "containerd-snapshotter": false into daemon.json, keeping any other settings
+    mkdir -p "$(dirname "$DOCKER_DAEMON_JSON")" || return 1
+    rm -f "$DOCKER_DAEMON_JSON.patfixit-bak"
+    [[ -e "$DOCKER_DAEMON_JSON" ]] && { cp -p "$DOCKER_DAEMON_JSON" "$DOCKER_DAEMON_JSON.patfixit-bak" || return 1; }
+    if daemon_json_empty; then
+        printf '{\n  "features": { "containerd-snapshotter": false }\n}\n' > "$DOCKER_DAEMON_JSON"
+    else
+        local tmp; tmp=$(mktemp) || return 1
+        jq '.features["containerd-snapshotter"] = false' "$DOCKER_DAEMON_JSON" > "$tmp" \
+            && cat "$tmp" > "$DOCKER_DAEMON_JSON"   # cat keeps the file's owner and mode
+        local rc=$?; rm -f "$tmp"; return "$rc"
+    fi
+}
+
+restore_daemon_json() {  # puts daemon.json back as it was before set_store_classic
+    if [[ -e "$DOCKER_DAEMON_JSON.patfixit-bak" ]]; then mv -f "$DOCKER_DAEMON_JSON.patfixit-bak" "$DOCKER_DAEMON_JSON"
+    else rm -f "$DOCKER_DAEMON_JSON"; fi
+}
+
+drop_classic_content() {  # classic store only: removes what the migration created there (the old store stays hidden)
+    local ids
+    ids=$(docker ps -aq 2>/dev/null)
+    # shellcheck disable=SC2086  # one container ID per word
+    [[ -n "$ids" ]] && docker rm -f $ids >/dev/null 2>&1
+    docker image prune -af >/dev/null 2>&1 || true
+}
+
+store_switch_back() {  # back to the containerd store: the old images and containers reappear
+    drop_classic_content
+    restore_daemon_json
+    if restart_docker && [[ "$(docker_store_type)" == containerd ]]; then
+        error "   Docker was switched back to the containerd image store; your apps run on their old containers again."
+        return 0
+    fi
+    error "   ❌ Docker did not come back on the containerd store. Check: sudo systemctl status docker; then: sudo $0 diagnose"
+    return 1
+}
+
+migrate_store() {  # migrate_store -> containerd image store to classic, for a host that already has apps
+    local store foreign need avail apps=() unpacked compressed others
+    store=$(docker_store_type)
+    case "$store" in
+        classic)    log "✅ Docker already uses the classic image store — nothing to do"; return 0 ;;
+        containerd) ;;
+        *)          error "❌ Can't tell which image store Docker uses (is Docker running? try: sudo $0 diagnose)"; return 1 ;;
+    esac
+    foreign=$(foreign_containers)
+    if [[ -n "$foreign" ]]; then
+        error "❌ These containers weren't created by PatFixIt and would disappear during the move:"
+        printf '%s\n' "$foreign" | sed 's/^/     /' >&2
+        error "   Remove them first, or move them to the classic store yourself. Nothing was changed."
+        return 1
+    fi
+    if ! daemon_json_empty && ! have_jq; then
+        error "❌ $DOCKER_DAEMON_JSON has settings of its own, and jq (needed to edit it safely) isn't installed."
+        error "   Install jq (apt install jq), or add \"features\": {\"containerd-snapshotter\": false} yourself. Nothing was changed."
+        return 1
+    fi
+    mapfile -t apps < <(deployed_apps)
+    read -r unpacked compressed < <(store_sizes_kb)
+    need=$(migrate_need_gb); avail=$(free_gb_at "$DOCKER_ROOT"); avail=${avail:-0}
+    others=$(docker images -q 2>/dev/null | sort -u | wc -l)
+    info "=== Move Docker to the classic image store ==="
+    info "   Apps to redeploy : ${#apps[@]} (${apps[*]:-none})"
+    info "   Old image store  : $((unpacked / 1048576))GB unpacked + $((compressed / 1048576))GB compressed copies ($others images)"
+    info "   Free space       : ${avail}GB; needed during the move: about ${need}GB"
+    if (( avail < need )); then
+        error "❌ Not enough free space: about ${need}GB is needed while the images are downloaded again next to the old ones."
+        error "   Grow the disk or remove apps first. Nothing was changed."
+        return 1
+    fi
+    info "   This will: back up, switch Docker's image store, restart Docker (all apps stop),"
+    info "   download every app's images again and redeploy them. If any app doesn't come back,"
+    info "   Docker is switched back and your apps run on their old containers again."
+    info "   Images no PatFixIt app uses are hidden now and deleted later by: $0 migrate-store --cleanup"
+    ask_word MIGRATE "Move Docker to the classic image store?" || { error "Cancelled. Nothing was changed."; return 1; }
+
+    backup_now || { error "❌ The backup failed, so nothing was changed."; return 1; }
+    log "🔁 Switching Docker to the classic image store..."
+    if ! set_store_classic; then
+        restore_daemon_json; error "❌ Could not write $DOCKER_DAEMON_JSON. Nothing was changed."; return 1
+    fi
+    if ! restart_docker || [[ "$(docker_store_type)" != classic ]]; then
+        restore_daemon_json; restart_docker || true
+        error "❌ Docker didn't switch to the classic image store; $DOCKER_DAEMON_JSON was put back."
+        return 1
+    fi
+    if docker_has_content; then   # images from before Docker 29 would get mixed in, and the rollback would delete them
+        restore_daemon_json; restart_docker || true
+        error "❌ The classic store already holds images from an earlier Docker. Not mixing them; switched back."
+        return 1
+    fi
+    ensure_network || { store_switch_back; return 1; }
+    log "🚀 Redeploying ${#apps[@]} app(s) on the classic image store..."
+    if (( ${#apps[@]} > 0 )) && ! deploy_many "${apps[@]}"; then
+        error "❌ Not every app came back on the classic image store."
+        store_switch_back
+        return 1
+    fi
+    # Keep the user's own settings file as it was, for a manual switch back later
+    [[ -e "$DOCKER_DAEMON_JSON.patfixit-bak" ]] && mv -f "$DOCKER_DAEMON_JSON.patfixit-bak" "$DOCKER_DAEMON_JSON.before-migrate-store"
+    date '+%F %T' > "$CFG/store-migrated"
+    log "✅ Docker uses the classic image store and all ${#apps[@]} app(s) are running."
+    info "   The old copies (about $(( (unpacked + compressed) / 1048576 ))GB) are still on disk, hidden. Once you're happy:"
+    info "   sudo $0 migrate-store --cleanup"
+}
+
+migrate_cleanup() {  # deletes the old containerd copies after migrate_store. From here, switching back means downloading again.
+    local imgs=() snaps=() left before unpacked compressed pass n
+    [[ -f "$CFG/store-migrated" ]] || { error "❌ No finished migrate-store on record here ($CFG/store-migrated). Nothing was changed."; return 1; }
+    [[ "$(docker_store_type)" == classic ]] || { error "❌ Docker isn't on the classic image store, so the old copies are in use. Nothing was changed."; return 1; }
+    command -v ctr >/dev/null 2>&1 || { error "❌ ctr (part of containerd) isn't installed. Nothing was changed."; return 1; }
+    mapfile -t imgs < <(ctr -n moby images ls -q 2>/dev/null)
+    read -r unpacked compressed < <(store_sizes_kb)
+    info "Old containerd image store: ${#imgs[@]} image(s), about $(( (unpacked + compressed) / 1048576 ))GB"
+    info "Only Docker's namespace (moby) is touched; your apps run on the classic store and are not affected."
+    ask_word DELETE "Delete the old copies? Switching back to the containerd store would then need every image downloaded again." \
+        || { error "Cancelled. Nothing was deleted."; return 1; }
+    before=$(free_gb_at "$CONTAINERD_ROOT")
+    (( ${#imgs[@]} > 0 )) && ctr -n moby images rm "${imgs[@]}" >/dev/null 2>&1
+    # Snapshots are layered: a parent can only go after its children, so repeat until none are left
+    for pass in $(seq 1 30); do
+        mapfile -t snaps < <(ctr -n moby snapshots --snapshotter overlayfs ls 2>/dev/null | awk 'NR > 1 {print $1}')
+        (( ${#snaps[@]} == 0 )) && break
+        n=0
+        for left in "${snaps[@]}"; do ctr -n moby snapshots --snapshotter overlayfs rm "$left" >/dev/null 2>&1 && n=$((n + 1)); done
+        (( n == 0 )) && break
+    done
+    mapfile -t left < <(ctr -n moby content ls -q 2>/dev/null)
+    (( ${#left[@]} > 0 )) && ctr -n moby content rm "${left[@]}" >/dev/null 2>&1
+    rm -f "$CFG/store-migrated"
+    log "✅ Old image copies deleted: ${before:-?}GB free before, $(free_gb_at "$CONTAINERD_ROOT")GB now (after $pass pass(es))."
+    mapfile -t snaps < <(ctr -n moby snapshots --snapshotter overlayfs ls 2>/dev/null | awk 'NR > 1 {print $1}')
+    (( ${#snaps[@]} == 0 )) || warn "⚠️ ${#snaps[@]} snapshot(s) are still referenced and were kept. See: sudo ctr -n moby snapshots ls"
 }
 
 apply_journal_cap() {  # cap the systemd journal; a crash-looping app can grow it by GBs
@@ -1683,7 +1870,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
     else diag_ok "Disk: ${disk}GB free"; fi
     if [[ "$DOCKER_STORE" == classic && "$(docker_store_type)" == containerd ]]; then
         local content; content=$(du -sh /var/lib/containerd/io.containerd.content.v1.content 2>/dev/null | cut -f1)
-        diag_warn "Docker's containerd image store keeps an extra compressed copy of every image (${content:-size unknown}). See docs/TROUBLESHOOTING.md (Disk space)"
+        diag_warn "Docker's containerd image store keeps an extra compressed copy of every image (${content:-size unknown}). To move: sudo $0 migrate-store"
     fi
     mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null); mem=${mem:-0}
     if (( mem > 1024 )); then diag_ok "Memory: ${mem}MB available"; else diag_warn "Memory: only ${mem}MB available"; fi
@@ -2314,6 +2501,10 @@ Commands:
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
   proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
   unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
+  migrate-store [--cleanup]
+                       Move Docker to the classic image store (less disk): back up, switch, redeploy every
+                       app, switch back automatically if one fails. --cleanup then deletes the old copies.
+                       Both ask you to type a word; scripts set PATFIXIT_CONFIRM=MIGRATE or DELETE
   logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
   version              Print version
   help                 Show this help
@@ -2339,7 +2530,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|migrate-store) ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -2379,6 +2570,12 @@ main() {
         proxmox)    proxmox_report "$@" ;;
         nettest)    nettest_run "$@" ;;
         unused)     need_docker; unused_report ;;
+        migrate-store) need_docker
+                    case "${1:-}" in
+                        "")        migrate_store ;;
+                        --cleanup) migrate_cleanup ;;
+                        *)         die "Unknown option '$1' — use: migrate-store [--cleanup]" ;;
+                    esac ;;
         cleanup)    need_docker
                     if [[ "${1:-}" == --dry-run ]]; then cleanup_docker --dry-run
                     else

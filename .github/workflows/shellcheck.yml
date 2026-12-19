@@ -168,6 +168,59 @@ jobs:
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done
 
+  migrate-store:
+    # Moves a real Docker 29 host from the containerd image store to the classic one, then deletes the old copies
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [lint-and-test, compose-validate]
+    env:
+      PF: sudo env PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=30 NON_INTERACTIVE=true VERIFY_TIMEOUT=120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Deploy apps on Docker's default store
+        run: |
+          sudo docker info --format 'store: {{.Driver}} {{json .DriverStatus}}'
+          sudo cat /etc/docker/daemon.json 2>/dev/null || echo "(no daemon.json)"
+          df -h /var/lib
+          $PF ./patfixit.sh deploy it-tools uptime-kuma
+          if ! sudo docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; then
+            echo "::notice::This runner isn't on the containerd image store; migrate-store has nothing to do"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+      - name: Refuses without the typed confirmation
+        if: env.SKIP != '1'
+        run: |
+          if $PF ./patfixit.sh migrate-store; then echo "should have refused"; exit 1; fi
+          sudo docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter
+      - name: Migrate to the classic store
+        if: env.SKIP != '1'
+        run: |
+          $PF PATFIXIT_CONFIRM=MIGRATE ./patfixit.sh migrate-store
+          store=$(sudo docker info --format '{{.Driver}} {{json .DriverStatus}}'); echo "store: $store"
+          if grep -q io.containerd.snapshotter <<< "$store"; then echo "still on the containerd store"; exit 1; fi
+          sudo jq -e '.features."containerd-snapshotter" == false' /etc/docker/daemon.json
+          sudo test -f /opt/patfixit-ci/config/store-migrated
+          $PF tools/release.sh verify
+      - name: Delete the old copies
+        if: env.SKIP != '1'
+        run: |
+          before=$(sudo du -sk /var/lib/containerd | cut -f1)
+          $PF PATFIXIT_CONFIRM=DELETE ./patfixit.sh migrate-store --cleanup
+          after=$(sudo du -sk /var/lib/containerd | cut -f1)
+          echo "/var/lib/containerd: $((before / 1024))MB -> $((after / 1024))MB"
+          [[ $after -lt $before ]]
+          [[ -z "$(sudo ctr -n moby images ls -q)" ]]
+          $PF tools/release.sh verify
+          rc=0; out=$($PF ./patfixit.sh diagnose) || rc=$?; printf '%s\n' "$out"; [[ $rc -eq 0 ]]
+          ! grep -q "containerd image store keeps" <<< "$out"
+      - name: Show state on failure
+        if: failure()
+        run: |
+          sudo docker info --format '{{.Driver}} {{json .DriverStatus}}' || true
+          sudo cat /etc/docker/daemon.json || true
+          sudo docker ps -a || true
+          sudo tail -n 80 /opt/patfixit-ci/logs/patfixit.log || true
+
   deploy-media:
     # Immich (4 containers) and Homarr: big images that deploy-smoke skips, and both have gone wrong on real hosts
     runs-on: ubuntu-latest
