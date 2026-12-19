@@ -1485,6 +1485,7 @@ status_report() {
 
 inventory_report() {  # inventory_report [--tsv] -> every container on this host, read-only
     local tsv=false ids name state health project restarts image wdir version imgid managed n=0 ours=0
+    [[ "${1:-}" == --json ]] && { inventory_json; return; }
     [[ "${1:-}" == --tsv ]] && tsv=true
     mapfile -t ids < <(docker ps -aq 2>/dev/null)
     if [[ "$tsv" == true ]]; then
@@ -2297,6 +2298,85 @@ watch_cmd() {  # watch [--test | --install-timer [--yes] | --remove-timer]
     esac
 }
 
+# ========================= JSON OUTPUT (read-only, no jq needed) =========================
+json_esc() {  # json_esc STRING -> a JSON string literal
+    local v=$1
+    v=${v//\\/\\\\}; v=${v//\"/\\\"}; v=${v//$'\n'/\\n}; v=${v//$'\r'/\\r}; v=${v//$'\t'/\\t}
+    v=$(printf '%s' "$v" | tr -d '\000-\010\013\014\016-\037')   # any other control characters are not valid in JSON text
+    printf '"%s"' "$v"
+}
+
+json_head() { printf '"patfixit_version":%s,"host":%s,"generated":%s' "$(json_esc "$VERSION")" "$(json_esc "$(hostname)")" "$(json_esc "$(date '+%F %T')")"; }
+
+inventory_json() {  # inventory --json: the --tsv data as {"containers":[...]}
+    local first=true name state health project restarts image managed wdir version imgid hdr=true
+    printf '{%s,"containers":[' "$(json_head)"
+    while IFS=$'\t' read -r name state health project restarts image managed wdir version imgid; do
+        if [[ "$hdr" == true ]]; then hdr=false; continue; fi
+        [[ "$first" == true ]] || printf ','
+        first=false
+        [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=0
+        printf '{"container":%s,"state":%s,"health":%s,"compose_project":%s,"restarts":%s,"image":%s,"managed":%s,"working_dir":%s,"version":%s,"image_id":%s}' \
+            "$(json_esc "$name")" "$(json_esc "$state")" "$(json_esc "$health")" "$(json_esc "$project")" "$restarts" "$(json_esc "$image")" \
+            "$([[ "$managed" == yes ]] && echo true || echo false)" "$(json_esc "$wdir")" "$(json_esc "$version")" "$(json_esc "$imgid")"
+    done < <(inventory_report --tsv)
+    printf ']}\n'
+}
+
+diagnose_json() {  # diagnose --json: same checks and exit code as diagnose
+    local out rc=0 line section="" status msg first=true ok=0 warn_n=0 fail_n=0 checks=""
+    out=$(diagnose_report 2>&1) || rc=$?
+    while IFS= read -r line; do
+        case "$line" in
+            "  ✅ "*) status=ok;   msg=${line#  ✅ }; ok=$((ok + 1)) ;;
+            "  ⚠️ "*) status=warn; msg=${line#  ⚠️ }; warn_n=$((warn_n + 1)) ;;
+            "  ❌ "*) status=fail; msg=${line#  ❌ }; fail_n=$((fail_n + 1)) ;;
+            "==="*|"Summary:"*|"  "*|"") continue ;;
+            *) section=$line; continue ;;
+        esac
+        [[ "$first" == true ]] || checks+=','
+        first=false
+        checks+="{\"section\":$(json_esc "$section"),\"status\":\"$status\",\"message\":$(json_esc "$msg")}"
+    done <<< "$out"
+    printf '{%s,"summary":{"ok":%s,"warnings":%s,"failed":%s},"checks":[%s]}\n' "$(json_head)" "$ok" "$warn_n" "$fail_n" "$checks"
+    return "$rc"
+}
+
+sysinfo_json() {  # sysinfo --json: {"sections":[{"name":..,"fields":[{key,value}],"lists":[{name,items}]}]}
+    local out line key val sec_open=false first_sec=true f_first=true i_first=true list_open=false
+    out=$(sysinfo_report 2>&1 | sed $'s/\033\\[[0-9;]*[A-Za-z]//g')
+    printf '{%s,"sections":[' "$(json_head)"
+    close_list() { if [[ "$list_open" == true ]]; then printf ']}'; list_open=false; fi; }
+    while IFS= read -r line; do
+        if [[ "$line" != " "* && -n "$line" ]]; then
+            close_list
+            [[ "$sec_open" == true ]] && printf ']}'
+            [[ "$first_sec" == true ]] || printf ','
+            first_sec=false; sec_open=true; f_first=true
+            printf '{"name":%s,"entries":[' "$(json_esc "$line")"
+        elif [[ "$line" == "    "* ]]; then
+            [[ "$list_open" == true ]] || continue
+            [[ "$i_first" == true ]] || printf ','
+            i_first=false
+            val=${line#"${line%%[![:space:]]*}"}
+            printf '%s' "$(json_esc "$val")"
+        elif [[ "$line" =~ ^\ \ ([^:]+):[[:space:]]*(.*)$ ]]; then
+            close_list
+            key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+            [[ "$f_first" == true ]] || printf ','
+            f_first=false
+            if [[ -z "$val" ]]; then
+                printf '{"key":%s,"items":[' "$(json_esc "$key")"; list_open=true; i_first=true
+            else
+                printf '{"key":%s,"value":%s}' "$(json_esc "$key")" "$(json_esc "$val")"
+            fi
+        fi
+    done <<< "$out"
+    close_list
+    [[ "$sec_open" == true ]] && printf ']}'
+    printf ']}\n'
+}
+
 valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
@@ -2398,11 +2478,11 @@ Commands:
                        --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
   update [--check]     Update apps one at a time (a failing update is rolled back); --check only reports newer images (exit 10 = updates available; --notify sends ntfy)
-  inventory [--tsv]    List every container on this host with its compose project (read-only)
+  inventory [--tsv|--json]  List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
-  diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
-  sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
+  diagnose [--json]    Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+  sysinfo [--json]     Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
   watch [--test|--install-timer|--remove-timer]  Alert (ntfy) when a problem appears or clears; read-only
   proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
@@ -2467,9 +2547,9 @@ main() {
                     if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else update_containers; fi ;;
         health)     need_docker; health_report ;;
         inventory)  need_docker; inventory_report "$@" ;;
-        diagnose)   diagnose_report ;;
+        diagnose)   if [[ "${1:-}" == --json ]]; then diagnose_json; else diagnose_report; fi ;;
         logs)       need_docker; app_logs "$@" ;;
-        sysinfo)    sysinfo_report ;;
+        sysinfo)    if [[ "${1:-}" == --json ]]; then sysinfo_json; else sysinfo_report; fi ;;
         proxmox)    proxmox_report "$@" ;;
         watch)      watch_cmd "$@" ;;
         nettest)    nettest_run "$@" ;;

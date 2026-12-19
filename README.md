@@ -66,6 +66,7 @@ sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (defaul
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 sudo ./patfixit.sh update --check      # report newer images only (exit 10 = updates available); --notify sends the ntfy alert
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
+sudo ./patfixit.sh diagnose --json | python3 -m json.tool   # machine-readable; also: inventory --json, sysinfo --json
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
 sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove
 sudo ./patfixit.sh remove jellyfin      # remove container, keep data (accepts several apps)

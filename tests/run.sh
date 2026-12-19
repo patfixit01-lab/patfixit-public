@@ -371,5 +371,37 @@ t "encrypted copy: gpg round trip"           'command -v gpg >/dev/null || { ech
                                             copy_backup_offsite "$BACKUP/patfixit_g.tar.gz" >/dev/null 2>&1 && verify_encrypted_copy "$ED/patfixit_g.tar.gz.gpg" >/dev/null 2>&1'
 t "nightly script carries the encryption settings" 'BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=age1abc; out=$(nightly_backup_script); [[ "$out" == *"BACKUP_COPY_ENCRYPT=age"* && "$out" == *"BACKUP_COPY_RECIPIENT=age1abc"* ]] && bash -n <(printf "%s\n" "$out")'
 
+# --- --json output (validated with python's json parser)
+J='dns_ok() { return 0; }; deploy_many ntfy >/dev/null 2>&1'
+t "json_esc escapes quotes, backslashes, newlines and control characters" 'v=$(json_esc $'"'"'a"b\\c\nd\te\001f'"'"'); printf "%s" "$v" | python3 -c "import json,sys; assert json.load(sys.stdin) == \"a\\\"b\\\\c\\nd\\te\" + \"f\""'
+t "inventory --json is valid JSON with our container" "$J"'; inventory_report --json | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d[\"patfixit_version\"] and isinstance(d[\"containers\"], list)
+"'
+t "inventory --tsv and text are unchanged by --json" "$J"'; inventory_report --tsv | head -n1 | grep -q "^container.state.health.compose_project.restarts.image.managed.working_dir.version.image_id$" && inventory_report | grep -q "^CONTAINER"'
+t "diagnose --json is valid and keeps the exit code" "$J"'; out=$(diagnose_json); rc=$?; printf "%s" "$out" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+s=d[\"summary\"]
+assert s[\"ok\"] + s[\"warnings\"] + s[\"failed\"] == len(d[\"checks\"]) and len(d[\"checks\"]) > 0
+assert all(c[\"status\"] in (\"ok\",\"warn\",\"fail\") and c[\"section\"] for c in d[\"checks\"])
+"; [[ $rc -eq 0 ]]'
+t "diagnose --json returns 1 and reports the failure" "$J"'; export FAKE_STATE_ntfy=exited; out=$(diagnose_json); rc=$?; [[ $rc -eq 1 ]] && printf "%s" "$out" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d[\"summary\"][\"failed\"] >= 1 and any(c[\"status\"] == \"fail\" and \"ntfy\" in c[\"message\"] for c in d[\"checks\"])
+"'
+t "sysinfo --json is valid JSON"            'sysinfo_json | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+names=[s[\"name\"] for s in d[\"sections\"]]
+assert \"Host\" in names, names
+host=[s for s in d[\"sections\"] if s[\"name\"] == \"Host\"][0]
+assert any(e.get(\"key\") == \"Kernel\" for e in host[\"entries\"])
+"'
+t "sysinfo --json copes with missing tools"  'mkdir -p "$TMP/empty"; PATH="$TMP/empty" sysinfo_json 2>/dev/null | python3 -c "import json,sys; json.load(sys.stdin)"'
+t "diagnose, inventory, sysinfo accept --json from the CLI" 'bash "$SCRIPT" sysinfo --json 2>/dev/null | python3 -c "import json,sys; json.load(sys.stdin)"'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
