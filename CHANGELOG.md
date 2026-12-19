@@ -7,7 +7,7 @@
 - **`migrate-store --cleanup`**: after a finished migration, deletes the old copies from Docker's containerd namespace (`moby`) only, after you type `DELETE`. From then on, switching back means downloading every image again.
 - Scripts confirm these two with `PATFIXIT_CONFIRM=MIGRATE` / `PATFIXIT_CONFIRM=DELETE`; `NON_INTERACTIVE=true` alone does not.
 - `diagnose` now points to `migrate-store` when a host is on the containerd store.
-- CI runs the whole migration and cleanup on a real Docker 29 runner.
+- CI runs the whole migration and cleanup on a real Docker 29 runner. There, `/var/lib/containerd` went from about 4.4 GB to under 0.2 GB; containerd frees the space in the background for a few seconds, so `--cleanup` waits for it before reporting.
 
 ## 19.7.3
 

@@ -869,6 +869,15 @@ migrate_store() {  # migrate_store -> containerd image store to classic, for a h
     info "   sudo $0 migrate-store --cleanup"
 }
 
+settle_containerd() {  # containerd frees deleted layers in the background: wait until its folder stops shrinking (max ~60s)
+    local prev=-1 now _
+    for _ in $(seq 1 20); do
+        now=$(du -sk "$CONTAINERD_ROOT" 2>/dev/null | cut -f1)
+        [[ "$now" == "$prev" ]] && return 0
+        prev=$now; sleep 3
+    done
+}
+
 migrate_cleanup() {  # deletes the old containerd copies after migrate_store. From here, switching back means downloading again.
     local imgs=() snaps=() left before unpacked compressed pass n
     [[ -f "$CFG/store-migrated" ]] || { error "❌ No finished migrate-store on record here ($CFG/store-migrated). Nothing was changed."; return 1; }
@@ -893,6 +902,7 @@ migrate_cleanup() {  # deletes the old containerd copies after migrate_store. Fr
     mapfile -t left < <(ctr -n moby content ls -q 2>/dev/null)
     (( ${#left[@]} > 0 )) && ctr -n moby content rm "${left[@]}" >/dev/null 2>&1
     rm -f "$CFG/store-migrated"
+    settle_containerd
     log "✅ Old image copies deleted: ${before:-?}GB free before, $(free_gb_at "$CONTAINERD_ROOT")GB now (after $pass pass(es))."
     mapfile -t snaps < <(ctr -n moby snapshots --snapshotter overlayfs ls 2>/dev/null | awk 'NR > 1 {print $1}')
     (( ${#snaps[@]} == 0 )) || warn "⚠️ ${#snaps[@]} snapshot(s) are still referenced and were kept. See: sudo ctr -n moby snapshots ls"
