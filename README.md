@@ -253,6 +253,7 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 - [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md): backups, checksums, verifying and restoring, limits
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): updating, gated roll-outs and rollback
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
+- [docs/DOCKER-SOCKET.md](docs/DOCKER-SOCKET.md): which apps hold the Docker socket, the risk, and a (not yet implemented) read-only proxy proposal
 
 ## Contributing
 
