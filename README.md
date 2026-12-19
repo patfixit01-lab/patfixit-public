@@ -59,11 +59,14 @@ sudo ./patfixit.sh health               # exit code 1 = app down or disk low
 sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
 sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, uptime, load, memory, disk, network, ports, failed services
 sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
+sudo ./patfixit.sh watch                # alert (ntfy) only when a problem appears or clears; read-only. Also: --test | --install-timer | --remove-timer
 sudo ./patfixit.sh proxmox guests          # Proxmox VE host only, read-only: info | guests | storage | snapshots | backups
 sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
+sudo ./patfixit.sh update --check      # report newer images only (exit 10 = updates available); --notify sends the ntfy alert
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
+sudo ./patfixit.sh diagnose --json | python3 -m json.tool   # machine-readable; also: inventory --json, sysinfo --json
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
 sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove
 sudo ./patfixit.sh remove jellyfin      # remove container, keep data (accepts several apps)
@@ -250,6 +253,7 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 - [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md): backups, checksums, verifying and restoring, limits
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): updating, gated roll-outs and rollback
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
+- [docs/DOCKER-SOCKET.md](docs/DOCKER-SOCKET.md): which apps hold the Docker socket, the risk, and a (not yet implemented) read-only proxy proposal
 
 ## Contributing
 

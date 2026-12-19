@@ -16,6 +16,9 @@ case "$*" in
     "compose version"*) exit 0 ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
+    "buildx version"*) [[ "${FAKE_NOBUILDX:-}" == 1 ]] && exit 1; exit 0 ;;
+    "buildx imagetools inspect"*) [[ -n "${FAKE_REMOTE_DIGEST:-}" ]] && echo "$FAKE_REMOTE_DIGEST"; exit 0 ;;
+    "image inspect -f {{range .RepoDigests}}"*) [[ -n "${FAKE_LOCAL_DIGEST:-}" ]] && echo "docker.io/x/y@$FAKE_LOCAL_DIGEST"; exit 0 ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
 esac
@@ -295,6 +298,110 @@ t "proxmox views only call read-only verbs" 'mkdir -p "$TMP/p1"; for c in pvesh 
                                             grep -q "qm listsnapshot 100" "$TMP/pve.log" && grep -q "pvesh get /cluster/backup" "$TMP/pve.log" && ! grep -qE "^(qm|pct) (start|stop|shutdown|destroy|snapshot|rollback|delete|create|set)|^pvesh (create|set|delete)" "$TMP/pve.log"'
 t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/bin/sh\necho \"sda disk\"\n" > "$TMP/s1/lsblk"; printf "#!/bin/sh\necho \"SMART overall-health self-assessment test result: PASSED\"\n" > "$TMP/s1/smartctl"; chmod +x "$TMP/s1/"*
                                             out=$(PATH="$TMP/s1:$PATH" sysinfo_report 2>&1); [[ "$out" == *"SMART sda:"*"PASSED"* ]]'
+
+# --- 19.8.0: watch (alerts on change). A fake curl stands in for ntfy; no network is used.
+mkdir -p "$TMP/cbin"
+cat > "$TMP/cbin/curl" <<'STUB'
+#!/usr/bin/env bash
+# logs argv, the config read from stdin (-K -) and the body file; FAKE_CURL_FAIL=1 makes it fail
+echo "ARGV: $*" >> "$CURL_LOG"
+cfg=$(cat); echo "CFG: $cfg" >> "$CURL_LOG"
+for a in "$@"; do [[ "$a" == @* ]] && echo "BODY: $(cat "${a#@}")" >> "$CURL_LOG"; done
+[[ "${FAKE_CURL_FAIL:-}" == 1 ]] && exit 22
+exit 0
+STUB
+chmod +x "$TMP/cbin/curl"
+W='export CURL_LOG="$TMP/curl.log" PATH="$TMP/cbin:$PATH"; dns_ok() { return 0; }; NTFY_URL=http://192.0.2.5:8080/patfixit; deploy_many ntfy >/dev/null 2>&1; : > "$CURL_LOG"'
+t "watch sends one alert for a new problem, then stays quiet" "$W"'
+                                            export FAKE_STATE_ntfy=exited; watch_run >/dev/null 2>&1; n1=$(grep -c "^ARGV" "$CURL_LOG"); watch_run >/dev/null 2>&1; n2=$(grep -c "^ARGV" "$CURL_LOG")
+                                            [[ $n1 -ge 1 && $n2 -eq $n1 ]] && grep -q "ntfy: exited" "$CURL_LOG"'
+t "watch reports a problem as resolved"     "$W"'
+                                            export FAKE_STATE_ntfy=exited; watch_run >/dev/null 2>&1; unset FAKE_STATE_ntfy; : > "$CURL_LOG"; watch_run >/dev/null 2>&1; grep -q "Resolved" "$CURL_LOG"'
+t "watch retries after a failed send"       "$W"'
+                                            export FAKE_STATE_ntfy=exited; FAKE_CURL_FAIL=1 watch_run >/dev/null 2>&1; [[ $? -ne 0 ]] || exit 1; [[ ! -f "$(dirname "$ENV_FILE")/watch.state" ]] || exit 1
+                                            : > "$CURL_LOG"; watch_run >/dev/null 2>&1; grep -q "^ARGV" "$CURL_LOG"'
+t "watch without NTFY_URL prints and sends nothing" "$W"'
+                                            NTFY_URL=""; export FAKE_STATE_ntfy=exited; out=$(watch_run 2>&1); [[ $? -eq 0 && "$out" == *"New problems"* && ! -s "$CURL_LOG" ]]'
+t "watch never restarts or changes containers" "$W"'
+                                            export FAKE_STATE_ntfy=exited; : > "$FAKE_LOG"; watch_run >/dev/null 2>&1; ! grep -qE "docker (rm|stop|kill|restart|start|prune|volume|pull|run|compose (up|down|stop|start|restart|pull))" "$FAKE_LOG"'
+t "ntfy token goes through stdin, never argv" "$W"'
+                                            printf "NTFY_TOKEN=tk_SECRET123\n" > "$SECRETS/notify.env"; notify_send test 3 hello || exit 1
+                                            grep -q "Bearer tk_SECRET123" "$CURL_LOG" && ! grep "^ARGV" "$CURL_LOG" | grep -q tk_SECRET123'
+t "ntfy rejects an odd token and a bad URL"  "$W"'
+                                            printf "NTFY_TOKEN=a\"b\n" > "$SECRETS/notify.env"; notify_send t 3 m || exit 1; ! grep -q "Authorization" "$CURL_LOG" || exit 1
+                                            NTFY_URL="http://x;rm -rf /"; ! notify_send t 3 m 2>/dev/null'
+t "watch --test needs NTFY_URL"             'NTFY_URL=""; ! watch_cmd --test >/dev/null 2>&1'
+t "watch rejects an unknown option"         '! watch_cmd --frob >/dev/null 2>&1'
+t "watch --install-timer refuses without a tty or --yes" '! watch_timer install </dev/null >/dev/null 2>&1'
+t "diagnose fails when BACKUP_COPY_DIR is missing" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=/nonexistent/share; out=$(diagnose_report); [[ $? -eq 1 && "$out" == *"Backup copy folder"*"missing"* ]]'
+t "NTFY_URL in config is validated"         'printf "NTFY_URL=javascript:alert(1)\n" >> "$ENV_FILE"; load_config >/dev/null 2>&1; [[ -z "$NTFY_URL" ]]'
+t "watch is a valid command"                'out=$(bash "$SCRIPT" watch --frob 2>&1); [[ "$out" != *"Unknown command"* ]]'
+
+# --- update --check (digest compare, report only)
+UC='app_containers() { echo "patfixit_ntfy|binwiederhier/ntfy:latest|sha256:img"; }; deploy_many ntfy >/dev/null 2>&1; : > "$FAKE_LOG"'
+t "update --check exits 0 when current"    "$UC"'; FAKE_REMOTE_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1'
+t "update --check exits 10 when newer"     "$UC"'; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1; [[ $? -eq 10 ]]'
+t "update --check treats no answer as unknown, not an update" "$UC"'; out=$(FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check 2>&1); rc=$?; [[ $rc -eq 0 && "$out" == *"registry didn"* ]]'
+t "update --check needs buildx"            "$UC"'; ! FAKE_NOBUILDX=1 update_check >/dev/null 2>&1'
+t "update --check pulls and restarts nothing" "$UC"'; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1; ! grep -qE "docker (pull|rm|stop|kill|restart|start|run|tag|image prune|compose)" "$FAKE_LOG"'
+t "update --check --notify posts to ntfy"  "$UC"'; export CURL_LOG="$TMP/curl.log" PATH="$TMP/cbin:$PATH"; : > "$CURL_LOG"; NTFY_URL=http://192.0.2.5:8080/p; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check --notify >/dev/null 2>&1; grep -q "patfixit_ntfy" "$CURL_LOG"'
+t "update --check rejects an unknown option" "$UC"'; ! update_check --frob >/dev/null 2>&1'
+
+# --- encrypted backup copy (real age and gpg when installed; skipped if absent)
+EB='have_age=$(command -v age-keygen >/dev/null && command -v age >/dev/null && echo 1); [[ -n "$have_age" ]] || { echo "age not installed: skipped"; exit 0; }
+    age-keygen -o "$TMP/age.key" >/dev/null 2>&1; export REC=$(age-keygen -y "$TMP/age.key"); ED="$PATFIXIT_HOME/ed"; mkdir -p "$BACKUP" "$ED"
+    head -c 4000 /dev/urandom > "$BACKUP/patfixit_t.tar.gz"; (cd "$BACKUP" && sha256sum patfixit_t.tar.gz > patfixit_t.tar.gz.sha256); BACKUP_COPY_DIR="$ED"; BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=$REC'
+t "encrypted copy: age round trip verifies"  "$EB"'; before=$(sha256sum "$BACKUP/patfixit_t.tar.gz"); copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 || exit 1
+                                            [[ -f "$ED/patfixit_t.tar.gz.age" && -f "$ED/patfixit_t.tar.gz.age.sha256" && ! -e "$ED/patfixit_t.tar.gz" ]] || exit 1
+                                            [[ "$before" == "$(sha256sum "$BACKUP/patfixit_t.tar.gz")" ]] || exit 1
+                                            ! grep -q "$(head -c 20 "$BACKUP/patfixit_t.tar.gz" | xxd -p | head -c 12)" "$ED/patfixit_t.tar.gz.age" 2>/dev/null
+                                            verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/age.key" >/dev/null 2>&1'
+t "encrypted copy: wrong key fails verification" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; age-keygen -o "$TMP/other.key" >/dev/null 2>&1; ! verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/other.key" >/dev/null 2>&1'
+t "encrypted copy: damaged file fails its checksum" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; printf x >> "$ED/patfixit_t.tar.gz.age"; ! verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/age.key" >/dev/null 2>&1'
+t "encrypted copy: needs a recipient"        "$EB"'; BACKUP_COPY_RECIPIENT=""; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 && [[ -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: a bad recipient leaves nothing behind" "$EB"'; BACKUP_COPY_RECIPIENT="not-a-key"; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 && [[ -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: never overwrites"         "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1'
+t "encrypted copy: refuses when the tool is missing" "$EB"'; mkdir -p "$TMP/none"; out=$(PATH="$TMP/none" copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" 2>&1); [[ $? -ne 0 && "$out" == *"installed"* && -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: unknown mode is refused"  "$EB"'; BACKUP_COPY_ENCRYPT=rot13; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1'
+t "encrypted copy: age without --identity says so" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; out=$(verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" 2>&1); [[ $? -eq 0 && "$out" == *"not tested"* ]]'
+t "encrypted copy: gpg round trip"           'command -v gpg >/dev/null || { echo "gpg not installed: skipped"; exit 0; }
+                                            export GNUPGHOME="$TMP/gnupg"; mkdir -p -m 700 "$GNUPGHOME"; gpg --batch --pinentry-mode loopback --passphrase "" --quick-gen-key test@example.invalid default default never >/dev/null 2>&1 || { echo "gpg key generation unavailable: skipped"; exit 0; }
+                                            ED="$PATFIXIT_HOME/ed"; mkdir -p "$BACKUP" "$ED"; head -c 3000 /dev/urandom > "$BACKUP/patfixit_g.tar.gz"; (cd "$BACKUP" && sha256sum patfixit_g.tar.gz > patfixit_g.tar.gz.sha256)
+                                            BACKUP_COPY_DIR="$ED"; BACKUP_COPY_ENCRYPT=gpg; BACKUP_COPY_RECIPIENT=test@example.invalid
+                                            copy_backup_offsite "$BACKUP/patfixit_g.tar.gz" >/dev/null 2>&1 && verify_encrypted_copy "$ED/patfixit_g.tar.gz.gpg" >/dev/null 2>&1'
+t "nightly script carries the encryption settings" 'BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=age1abc; out=$(nightly_backup_script); [[ "$out" == *"BACKUP_COPY_ENCRYPT=age"* && "$out" == *"BACKUP_COPY_RECIPIENT=age1abc"* ]] && bash -n <(printf "%s\n" "$out")'
+
+# --- --json output (validated with python's json parser)
+J='dns_ok() { return 0; }; deploy_many ntfy >/dev/null 2>&1'
+t "json_esc escapes quotes, backslashes, newlines and control characters" 'v=$(json_esc $'"'"'a"b\\c\nd\te\001f'"'"'); printf "%s" "$v" | python3 -c "import json,sys; assert json.load(sys.stdin) == \"a\\\"b\\\\c\\nd\\te\" + \"f\""'
+t "inventory --json is valid JSON with our container" "$J"'; inventory_report --json | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d[\"patfixit_version\"] and isinstance(d[\"containers\"], list)
+"'
+t "inventory --tsv and text are unchanged by --json" "$J"'; inventory_report --tsv | head -n1 | grep -q "^container.state.health.compose_project.restarts.image.managed.working_dir.version.image_id$" && inventory_report | grep -q "^CONTAINER"'
+t "diagnose --json is valid and keeps the exit code" "$J"'; out=$(diagnose_json); rc=$?; printf "%s" "$out" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+s=d[\"summary\"]
+assert s[\"ok\"] + s[\"warnings\"] + s[\"failed\"] == len(d[\"checks\"]) and len(d[\"checks\"]) > 0
+assert all(c[\"status\"] in (\"ok\",\"warn\",\"fail\") and c[\"section\"] for c in d[\"checks\"])
+"; [[ $rc -eq 0 ]]'
+t "diagnose --json returns 1 and reports the failure" "$J"'; export FAKE_STATE_ntfy=exited; out=$(diagnose_json); rc=$?; [[ $rc -eq 1 ]] && printf "%s" "$out" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d[\"summary\"][\"failed\"] >= 1 and any(c[\"status\"] == \"fail\" and \"ntfy\" in c[\"message\"] for c in d[\"checks\"])
+"'
+t "sysinfo --json is valid JSON"            'sysinfo_json | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+names=[s[\"name\"] for s in d[\"sections\"]]
+assert \"Host\" in names, names
+host=[s for s in d[\"sections\"] if s[\"name\"] == \"Host\"][0]
+assert any(e.get(\"key\") == \"Kernel\" for e in host[\"entries\"])
+"'
+t "sysinfo --json copes with missing tools"  'mkdir -p "$TMP/empty"; PATH="$TMP/empty" sysinfo_json 2>/dev/null | python3 -c "import json,sys; json.load(sys.stdin)"'
+t "sysinfo accepts --json from the CLI (root only; CI covers it with sudo)" '[[ $EUID -eq 0 ]] || { echo "not root: skipped"; exit 0; }; bash "$SCRIPT" sysinfo --json 2>/dev/null | python3 -c "import json,sys; json.load(sys.stdin)"'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

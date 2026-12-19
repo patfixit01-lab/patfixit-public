@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.0"
+readonly VERSION="19.8.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -53,7 +53,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""; BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; NTFY_URL=""
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -429,7 +429,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|NTFY_URL)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -466,6 +466,13 @@ KEEP_BACKUPS=7
 # Optional second location for every backup (absolute path, e.g. a mounted NAS share).
 # Each backup is copied, checksum-verified, and never overwrites an existing file.
 BACKUP_COPY_DIR=
+# Optional: encrypt that copy (age or gpg) to a PUBLIC key; the private key need not be on this server.
+# BACKUP_COPY_ENCRYPT=age  and  BACKUP_COPY_RECIPIENT=age1...   (or gpg and a key id / email)
+BACKUP_COPY_ENCRYPT=
+BACKUP_COPY_RECIPIENT=
+# Optional ntfy topic URL for the "watch" alerts, e.g. http://192.168.1.10:8080/patfixit
+# (a token, if your ntfy needs one, goes in secrets/notify.env as NTFY_TOKEN=...)
+NTFY_URL=
 # Set to show a different IP in URLs (empty = auto-detect)
 SERVER_IP_OVERRIDE=
 EOF
@@ -485,6 +492,13 @@ EOF
     if [[ -n "$BACKUP_COPY_DIR" ]] && ! [[ "$BACKUP_COPY_DIR" == /* && "$BACKUP_COPY_DIR" != *..* && "$BACKUP_COPY_DIR" =~ ^[A-Za-z0-9_./@+:-]+$ ]]; then
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
         BACKUP_COPY_DIR=""
+    fi
+    if [[ -n "$BACKUP_COPY_ENCRYPT" && "$BACKUP_COPY_ENCRYPT" != age && "$BACKUP_COPY_ENCRYPT" != gpg ]]; then
+        warn "⚠️ BACKUP_COPY_ENCRYPT='$BACKUP_COPY_ENCRYPT' must be age or gpg — the copy will be refused until fixed"
+    fi
+    if [[ -n "$NTFY_URL" ]] && ! valid_ntfy_url "$NTFY_URL"; then
+        warn "⚠️ NTFY_URL='$NTFY_URL' must look like http://host:port/topic — alerts disabled"
+        NTFY_URL=""
     fi
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
@@ -1026,6 +1040,41 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     rollback_app_images "$name" "${saved[@]}"
 }
 
+update_check() {  # update_check [--notify] -> 0 all current, 10 updates available, 1 can't check. Pulls and restarts nothing
+    local notify=false name s cname ref img ld rd line avail=() unknown=() cur=0 saved
+    case "${1:-}" in "") ;; --notify) notify=true ;; *) error "❌ Unknown option '$1' (try: update --check [--notify])"; return 1 ;; esac
+    docker buildx version >/dev/null 2>&1 || { error "❌ 'docker buildx' is needed to read registry digests (apt install docker-buildx-plugin)"; return 1; }
+    echo "Update check — $(hostname) — $(date '+%F %T')   (nothing is pulled or restarted)"
+    for name in $(deployed_apps); do
+        mapfile -t saved < <(app_containers "$name")
+        for s in "${saved[@]}"; do
+            [[ -n "$s" ]] || continue
+            IFS='|' read -r cname ref img <<< "$s"
+            ld=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img" 2>/dev/null)
+            rd=$(timeout 30 docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$ref" 2>/dev/null | head -n1)
+            if [[ ! "$rd" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                printf '  ?  %-26s %s (registry didn'"'"'t answer)\n' "$cname" "$ref"; unknown+=("$cname"); continue
+            fi
+            if [[ -z "$ld" ]]; then
+                printf '  ?  %-26s %s (no registry digest locally: built here?)\n' "$cname" "$ref"; unknown+=("$cname"); continue
+            fi
+            if grep -q "@$rd\$" <<< "$ld"; then
+                printf '  =  %-26s %s\n' "$cname" "$ref"; cur=$((cur + 1))
+            else
+                printf '  ↑  %-26s %s (newer image available)\n' "$cname" "$ref"; avail+=("$cname")
+            fi
+        done
+    done
+    echo
+    echo "$cur up to date, ${#avail[@]} with updates, ${#unknown[@]} unknown. To update: sudo $0 update"
+    if [[ "$notify" == true && ${#avail[@]} -gt 0 ]]; then
+        notify_send "PatFixIt $(hostname -s) updates" 3 "Newer images available for: ${avail[*]}" || line=failed
+        [[ "${line:-}" != failed ]] || warn "⚠️ Could not send the update notice (is NTFY_URL set?)"
+    fi
+    (( ${#avail[@]} == 0 )) || return 10
+    return 0
+}
+
 update_containers() {  # one app at a time: pull, recreate, watch, roll back on failure
     local name rc ok=0 rolled=() still_down=() skipped=()
     log "🔄 Updating apps one at a time. A failed update is rolled back to the previous image."
@@ -1214,32 +1263,79 @@ backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of 
 }
 
 copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BACKUP_COPY_DIR, verified, never overwrites
-    local src=$1 dest=${BACKUP_COPY_DIR:-} base ext srcsum dstsum need avail
+    # With BACKUP_COPY_ENCRYPT=age|gpg the copy is encrypted to BACKUP_COPY_RECIPIENT (a public key; the private key never
+    # needs to be on this server). The local archive is untouched.
+    local src=$1 dest=${BACKUP_COPY_DIR:-} enc=${BACKUP_COPY_ENCRYPT:-} rcp=${BACKUP_COPY_RECIPIENT:-} base out ext srcsum dstsum need avail
     [[ -n "$dest" ]] || return 0
-    base=$(basename "$src")
+    base=$(basename "$src"); out=$base
+    if [[ -n "$enc" ]]; then
+        [[ "$enc" == age || "$enc" == gpg ]] || { error "❌ BACKUP_COPY_ENCRYPT must be age or gpg"; return 1; }
+        command -v "$enc" >/dev/null 2>&1 || { error "❌ BACKUP_COPY_ENCRYPT=$enc but '$enc' isn't installed — the copy was NOT made (local backup kept)"; return 1; }
+        [[ "$rcp" =~ ^[A-Za-z0-9@._+:=-]{3,200}$ ]] || { error "❌ BACKUP_COPY_RECIPIENT is missing or odd (an age public key like age1..., or a gpg key id/email) — the copy was NOT made"; return 1; }
+        out=$base.$enc
+    fi
     [[ -d "$dest" && -w "$dest" ]] || { error "❌ Backup copy destination $dest is missing or not writable — is the share mounted?"; return 1; }
     [[ "$(cd "$dest" && pwd -P)" != "$(cd "$BACKUP" && pwd -P)" ]] || { error "❌ BACKUP_COPY_DIR is the same folder as the backups"; return 1; }
     if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$dest"; then
         warn "⚠️ $dest isn't a mount point. If it should be a NAS/USB share and it's unmounted, the copy lands on this disk."
     fi
-    [[ ! -e "$dest/$base" ]] || { error "❌ $dest/$base already exists — refusing to overwrite it"; return 1; }
+    [[ ! -e "$dest/$out" ]] || { error "❌ $dest/$out already exists — refusing to overwrite it"; return 1; }
     need=$(( $(stat -c %s "$src") / 1024 + 1024 ))
     avail=$(df -Pk "$dest" 2>/dev/null | awk 'NR == 2 {print $4}')
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need )); then
         error "❌ Not enough free space in $dest for the copy"; return 1
     fi
-    (umask 077; cp -- "$src" "$dest/$base.partial") || { rm -f "$dest/$base.partial"; error "❌ Copy to $dest failed"; return 1; }
     srcsum=$(sha256sum "$src" | cut -d' ' -f1)
-    dstsum=$(sha256sum "$dest/$base.partial" | cut -d' ' -f1)
-    if [[ "$srcsum" != "$dstsum" ]]; then
-        rm -f "$dest/$base.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
+    case "$enc" in
+        age) (umask 077; age -r "$rcp" -o "$dest/$out.partial" -- "$src" 2>/dev/null) || { rm -f "$dest/$out.partial"; error "❌ age could not encrypt the copy (is BACKUP_COPY_RECIPIENT a valid age public key?)"; return 1; } ;;
+        gpg) (umask 077; gpg --batch --yes --quiet --trust-model always -r "$rcp" -o "$dest/$out.partial" --encrypt -- "$src" 2>/dev/null) || { rm -f "$dest/$out.partial"; error "❌ gpg could not encrypt the copy (is the public key for $rcp imported?)"; return 1; } ;;
+        *)   (umask 077; cp -- "$src" "$dest/$out.partial") || { rm -f "$dest/$out.partial"; error "❌ Copy to $dest failed"; return 1; } ;;
+    esac
+    dstsum=$(sha256sum "$dest/$out.partial" | cut -d' ' -f1)
+    if [[ -z "$enc" && "$srcsum" != "$dstsum" ]]; then
+        rm -f "$dest/$out.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
     fi
-    mv -- "$dest/$base.partial" "$dest/$base" || { rm -f "$dest/$base.partial"; return 1; }
+    if [[ -n "$enc" && ! -s "$dest/$out.partial" ]]; then
+        rm -f "$dest/$out.partial"; error "❌ The encrypted copy is empty — removed it"; return 1
+    fi
+    mv -- "$dest/$out.partial" "$dest/$out" || { rm -f "$dest/$out.partial"; return 1; }
+    if [[ -n "$enc" ]]; then
+        # <archive>.age.sha256 = checksum of the encrypted file; <archive>.sha256 = checksum of the archive it decrypts to
+        (umask 077; printf '%s  %s\n' "$dstsum" "$out" > "$dest/$out.sha256"
+                    printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
+        [[ -f "$src.manifest" ]] && (umask 077; cp -- "$src.manifest" "$dest/$base.manifest")
+        log "📤 Copied encrypted ($enc): $dest/$out"
+        return 0
+    fi
     for ext in sha256 manifest; do
         [[ -f "$src.$ext" ]] && (umask 077; cp -- "$src.$ext" "$dest/$base.$ext")
     done
     [[ -f "$dest/$base.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
     log "📤 Copied and verified: $dest/$base"
+}
+
+verify_encrypted_copy() {  # verify_encrypted_copy FILE.age|FILE.gpg [--identity AGE_KEY_FILE] -> checks the copy; decrypts to a pipe, never to disk
+    local file=${1:-} flag=${2:-} key=${3:-} enc dir base plain want got=""
+    [[ -f "$file" ]] || { error "❌ $file not found"; return 1; }
+    case "$file" in *.age) enc=age ;; *.gpg) enc=gpg ;; *) error "❌ Expected a .age or .gpg file"; return 1 ;; esac
+    dir=$(dirname "$file"); base=$(basename "$file"); plain=${base%.*}
+    if [[ -f "$file.sha256" ]]; then
+        (cd "$dir" && sha256sum --status -c "$base.sha256" 2>/dev/null) || { error "❌ $base does NOT match its checksum — don't rely on it"; return 1; }
+        log "✅ Encrypted file matches its checksum"
+    else warn "⚠️ No $base.sha256 next to it — skipping the file checksum"; fi
+    [[ -f "$dir/$plain.sha256" ]] && want=$(cut -d' ' -f1 "$dir/$plain.sha256")
+    if [[ "$enc" == age ]]; then
+        if [[ "$flag" != --identity || -z "$key" ]]; then info "ℹ️ Decryption not tested: add --identity /path/to/age-key.txt (the private key stays wherever you keep it)"; return 0; fi
+        [[ -r "$key" ]] || { error "❌ Can't read the key file"; return 1; }
+        command -v age >/dev/null 2>&1 || { error "❌ age isn't installed"; return 1; }
+        got=$(age -d -i "$key" -- "$file" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    else
+        command -v gpg >/dev/null 2>&1 || { error "❌ gpg isn't installed"; return 1; }
+        got=$(gpg --batch --quiet --decrypt -- "$file" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fi
+    [[ -n "${want:-}" ]] || { warn "⚠️ No $plain.sha256 to compare the decrypted data with"; return 1; }
+    if [[ "$got" == "$want" ]]; then log "✅ Decrypts to the original backup (checksum matches)"; return 0; fi
+    error "❌ Decrypted data does not match the original checksum (wrong key, or a damaged copy)"; return 1
 }
 
 backup_now() {
@@ -1309,6 +1405,8 @@ $(declare -f backup_listing_ok)
 $(declare -f write_backup_sidecars)
 $(declare -f remove_backup_files)
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
+BACKUP_COPY_ENCRYPT=$(printf '%q' "$BACKUP_COPY_ENCRYPT")
+BACKUP_COPY_RECIPIENT=$(printf '%q' "$BACKUP_COPY_RECIPIENT")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
 $(declare -f copy_backup_offsite)
 dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
@@ -1387,6 +1485,7 @@ status_report() {
 
 inventory_report() {  # inventory_report [--tsv] -> every container on this host, read-only
     local tsv=false ids name state health project restarts image wdir version imgid managed n=0 ours=0
+    [[ "${1:-}" == --json ]] && { inventory_json; return; }
     [[ "${1:-}" == --tsv ]] && tsv=true
     mapfile -t ids < <(docker ps -aq 2>/dev/null)
     if [[ "$tsv" == true ]]; then
@@ -1593,6 +1692,11 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
         if [[ -n "$(find "$BACKUP/$newest" -mmin +2880 2>/dev/null)" ]]; then diag_warn "Newest backup is more than 2 days old"; fi
     fi
     if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
+    if [[ -n "$BACKUP_COPY_DIR" ]]; then
+        if [[ ! -d "$BACKUP_COPY_DIR" || ! -w "$BACKUP_COPY_DIR" ]]; then diag_fail "Backup copy folder $BACKUP_COPY_DIR is missing or not writable — is the share mounted?"
+        elif command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$BACKUP_COPY_DIR"; then diag_warn "Backup copy folder $BACKUP_COPY_DIR isn't a mount point"
+        else diag_ok "Backup copy folder $BACKUP_COPY_DIR is available"; fi
+    fi
     for name in "$SECRETS:700" "$CREDS_FILE:600"; do
         [[ -e "${name%%:*}" ]] || continue
         mode=$(stat -c %a "${name%%:*}" 2>/dev/null)
@@ -2090,6 +2194,189 @@ proxmox_report() {  # proxmox_report [info|guests|storage|snapshots|backups]: re
     return 0
 }
 
+# ========================= WATCH: alerts on change (read-only) =========================
+valid_ntfy_url() { [[ "$1" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$ ]]; }
+
+ntfy_token() {  # prints NTFY_TOKEN from secrets/notify.env (parsed, never sourced; nothing if absent or odd)
+    local f="$SECRETS/notify.env" line v
+    [[ -r "$f" ]] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^NTFY_TOKEN=(.*)$ ]]; then
+            v=${BASH_REMATCH[1]}; v=${v#[\"\']}; v=${v%[\"\']}
+            [[ "$v" =~ ^[A-Za-z0-9_.-]+$ ]] && printf '%s' "$v"
+            return 0
+        fi
+    done < "$f"
+}
+
+notify_send() {  # notify_send TITLE PRIORITY(1-5) MESSAGE -> 0 sent, 1 failed, 2 NTFY_URL not set
+    local title=$1 prio=$2 text=$3 tok body rc=0
+    [[ -n "${NTFY_URL:-}" ]] || return 2
+    valid_ntfy_url "$NTFY_URL" || { error "❌ NTFY_URL isn't http(s)://host[:port]/topic"; return 1; }
+    [[ "$prio" =~ ^[1-5]$ ]] || prio=3
+    title=$(printf '%s' "$title" | tr -cd 'A-Za-z0-9 ._:-')
+    command -v curl >/dev/null 2>&1 || { error "❌ curl is needed to send alerts"; return 1; }
+    tok=$(ntfy_token)
+    body=$(mktemp) || return 1
+    printf '%s\n' "$text" > "$body"
+    # The token goes to curl through its config on stdin, so it never shows up in the process list
+    { printf 'header = "Title: %s"\nheader = "Priority: %s"\n' "$title" "$prio"
+      [[ -z "$tok" ]] || printf 'header = "Authorization: Bearer %s"\n' "$tok"; } \
+        | curl -fsS -m 10 -K - --data-binary "@$body" "$NTFY_URL" >/dev/null 2>&1 || rc=1
+    rm -f "$body"
+    (( rc == 0 )) || error "❌ Could not send the alert to ntfy (check NTFY_URL and the token)"
+    return $rc
+}
+
+watch_run() {  # watch_run -> runs diagnose, alerts only on NEW or RESOLVED problems; never restarts anything
+    local state out line key txt new="" resolved="" worst=3 sent_rc=0 f tmp
+    local -A cur=() old=()
+    state="$(dirname "$ENV_FILE")/watch.state"
+    out=$(diagnose_report 2>&1) || true
+    while IFS= read -r line; do
+        case "$line" in
+            "  ❌ "*|"  ⚠️ "*)
+                txt=${line#  }; key=$(printf '%s' "$txt" | tr -d '0-9')   # numbers change (GB free, restart counts); the problem doesn't
+                cur["$key"]=$txt ;;
+        esac
+    done <<< "$out"
+    if [[ -f "$state" ]]; then while IFS= read -r line; do [[ -n "$line" ]] && old["$line"]=1; done < "$state"; fi
+    for key in "${!cur[@]}"; do
+        [[ -n "${old[$key]:-}" ]] && continue
+        new+="${cur[$key]}"$'\n'
+        if [[ "${cur[$key]}" == ❌* ]]; then worst=5; elif (( worst < 4 )); then worst=4; fi
+    done
+    for key in "${!old[@]}"; do [[ -n "${cur[$key]:-}" ]] || resolved+="$key"$'\n'; done
+    if [[ -z "$new" && -z "$resolved" ]]; then info "watch: no change (${#cur[@]} open problem(s))"; return 0; fi
+    if [[ -z "${NTFY_URL:-}" ]]; then
+        [[ -z "$new" ]] || { echo "New problems:"; printf '%s' "$new" | sed 's/^/  /'; }
+        [[ -z "$resolved" ]] || { echo "Resolved:"; printf '%s' "$resolved" | sed 's/^/  /'; }
+        info "ℹ️ NTFY_URL isn't set, so nothing was sent and the state wasn't saved. Set it in $ENV_FILE to get alerts."
+        return 0
+    fi
+    if [[ -n "$new" ]]; then notify_send "PatFixIt $(hostname -s) problem" "$worst" "$new" || sent_rc=1; fi
+    if [[ -n "$resolved" ]]; then notify_send "PatFixIt $(hostname -s) resolved" 2 "Resolved (as last reported):"$'\n'"$resolved" || sent_rc=1; fi
+    (( sent_rc == 0 )) || return 1   # state stays as it was, so the next run tries again
+    tmp=$(mktemp "$state.XXXXXX") || return 1
+    for key in "${!cur[@]}"; do printf '%s\n' "$key"; done | sort > "$tmp"
+    chmod 600 "$tmp"; mv -- "$tmp" "$state"
+    log "watch: alert sent ($(printf '%s' "$new" | grep -c .) new, $(printf '%s' "$resolved" | grep -c .) resolved)"
+}
+
+watch_timer() {  # watch_timer install [--yes] | remove
+    local self cronf=/etc/cron.d/patfixit-watch line ans
+    case "${1:-}" in
+        install)
+            self=$(readlink -f "${BASH_SOURCE[0]}")
+            [[ "$self" =~ ^/[A-Za-z0-9_./@+-]+$ ]] || { error "❌ Script path '$self' has characters cron can't take safely"; return 1; }
+            line="*/15 * * * * root $self watch >> $LOG_DIR/watch.log 2>&1"
+            echo "This will write $cronf (read-only checks every 15 minutes; it never restarts anything):"
+            echo "  $line"
+            if [[ "${2:-}" != --yes ]]; then
+                [[ -t 0 ]] || { error "❌ Not interactive: re-run with --yes to confirm"; return 1; }
+                read -r -p "Write it? [y/N] " ans
+                [[ "$ans" == [yY]* ]] || { echo "Cancelled."; return 1; }
+            fi
+            printf '%s\n' "$line" > "$cronf" && chmod 644 "$cronf" || return 1
+            log "✅ Wrote $cronf" ;;
+        remove)
+            [[ -f "$cronf" ]] || { info "No watch timer installed"; return 0; }
+            rm -f "$cronf"; log "✅ Removed $cronf" ;;
+        *) error "❌ Usage: watch --install-timer [--yes] | --remove-timer"; return 1 ;;
+    esac
+}
+
+watch_cmd() {  # watch [--test | --install-timer [--yes] | --remove-timer]
+    case "${1:-}" in
+        "")               watch_run ;;
+        --test)           notify_send "PatFixIt $(hostname -s) test" 3 "Test alert from PatFixIt $VERSION"; local rc=$?
+                          (( rc != 2 )) || { error "❌ NTFY_URL isn't set in $ENV_FILE"; return 1; }
+                          return $rc ;;
+        --install-timer)  watch_timer install "${2:-}" ;;
+        --remove-timer)   watch_timer remove ;;
+        *)                error "❌ Unknown option '$1' (try: watch | watch --test | watch --install-timer | watch --remove-timer)"; return 1 ;;
+    esac
+}
+
+# ========================= JSON OUTPUT (read-only, no jq needed) =========================
+json_esc() {  # json_esc STRING -> a JSON string literal
+    local v=$1
+    v=${v//\\/\\\\}; v=${v//\"/\\\"}; v=${v//$'\n'/\\n}; v=${v//$'\r'/\\r}; v=${v//$'\t'/\\t}
+    v=$(printf '%s' "$v" | tr -d '\000-\010\013\014\016-\037')   # any other control characters are not valid in JSON text
+    printf '"%s"' "$v"
+}
+
+json_head() { printf '"patfixit_version":%s,"host":%s,"generated":%s' "$(json_esc "$VERSION")" "$(json_esc "$(hostname)")" "$(json_esc "$(date '+%F %T')")"; }
+
+inventory_json() {  # inventory --json: the --tsv data as {"containers":[...]}
+    local first=true name state health project restarts image managed wdir version imgid hdr=true
+    printf '{%s,"containers":[' "$(json_head)"
+    while IFS=$'\t' read -r name state health project restarts image managed wdir version imgid; do
+        if [[ "$hdr" == true ]]; then hdr=false; continue; fi
+        [[ "$first" == true ]] || printf ','
+        first=false
+        [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=0
+        printf '{"container":%s,"state":%s,"health":%s,"compose_project":%s,"restarts":%s,"image":%s,"managed":%s,"working_dir":%s,"version":%s,"image_id":%s}' \
+            "$(json_esc "$name")" "$(json_esc "$state")" "$(json_esc "$health")" "$(json_esc "$project")" "$restarts" "$(json_esc "$image")" \
+            "$([[ "$managed" == yes ]] && echo true || echo false)" "$(json_esc "$wdir")" "$(json_esc "$version")" "$(json_esc "$imgid")"
+    done < <(inventory_report --tsv)
+    printf ']}\n'
+}
+
+diagnose_json() {  # diagnose --json: same checks and exit code as diagnose
+    local out rc=0 line section="" status msg first=true ok=0 warn_n=0 fail_n=0 checks=""
+    out=$(diagnose_report 2>&1) || rc=$?
+    while IFS= read -r line; do
+        case "$line" in
+            "  ✅ "*) status=ok;   msg=${line#  ✅ }; ok=$((ok + 1)) ;;
+            "  ⚠️ "*) status=warn; msg=${line#  ⚠️ }; warn_n=$((warn_n + 1)) ;;
+            "  ❌ "*) status=fail; msg=${line#  ❌ }; fail_n=$((fail_n + 1)) ;;
+            "==="*|"Summary:"*|"  "*|"") continue ;;
+            *) section=$line; continue ;;
+        esac
+        [[ "$first" == true ]] || checks+=','
+        first=false
+        checks+="{\"section\":$(json_esc "$section"),\"status\":\"$status\",\"message\":$(json_esc "$msg")}"
+    done <<< "$out"
+    printf '{%s,"summary":{"ok":%s,"warnings":%s,"failed":%s},"checks":[%s]}\n' "$(json_head)" "$ok" "$warn_n" "$fail_n" "$checks"
+    return "$rc"
+}
+
+sysinfo_json() {  # sysinfo --json: {"sections":[{"name":..,"fields":[{key,value}],"lists":[{name,items}]}]}
+    local out line key val sec_open=false first_sec=true f_first=true i_first=true list_open=false
+    out=$(sysinfo_report 2>&1 | sed $'s/\033\\[[0-9;]*[A-Za-z]//g')
+    printf '{%s,"sections":[' "$(json_head)"
+    close_list() { if [[ "$list_open" == true ]]; then printf ']}'; list_open=false; fi; }
+    while IFS= read -r line; do
+        if [[ "$line" != " "* && -n "$line" ]]; then
+            close_list
+            [[ "$sec_open" == true ]] && printf ']}'
+            [[ "$first_sec" == true ]] || printf ','
+            first_sec=false; sec_open=true; f_first=true
+            printf '{"name":%s,"entries":[' "$(json_esc "$line")"
+        elif [[ "$line" == "    "* ]]; then
+            [[ "$list_open" == true ]] || continue
+            [[ "$i_first" == true ]] || printf ','
+            i_first=false
+            val=${line#"${line%%[![:space:]]*}"}
+            printf '%s' "$(json_esc "$val")"
+        elif [[ "$line" =~ ^\ \ ([^:]+):[[:space:]]*(.*)$ ]]; then
+            close_list
+            key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+            [[ "$f_first" == true ]] || printf ','
+            f_first=false
+            if [[ -z "$val" ]]; then
+                printf '{"key":%s,"items":[' "$(json_esc "$key")"; list_open=true; i_first=true
+            else
+                printf '{"key":%s,"value":%s}' "$(json_esc "$key")" "$(json_esc "$val")"
+            fi
+        fi
+    done <<< "$out"
+    close_list
+    [[ "$sec_open" == true ]] && printf ']}'
+    printf ']}\n'
+}
+
 valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
@@ -2190,13 +2477,14 @@ Commands:
                        Check a backup: checksum, contents, database dumps (default: newest);
                        --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
-  update               Update apps one at a time; a failing update is rolled back
-  inventory [--tsv]    List every container on this host with its compose project (read-only)
+  update [--check]     Update apps one at a time (a failing update is rolled back); --check only reports newer images (exit 10 = updates available; --notify sends ntfy)
+  inventory [--tsv|--json]  List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
-  diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
-  sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
+  diagnose [--json]    Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
+  sysinfo [--json]     Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+  watch [--test|--install-timer|--remove-timer]  Alert (ntfy) when a problem appears or clears; read-only
   proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
   unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
   logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
@@ -2224,7 +2512,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|watch) ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -2251,17 +2539,19 @@ main() {
                     remove_many purge "$@" ;;
         status|urls) need_docker; status_report ;;
         backup)     backup_now ;;
-        verify-backup) verify_backup "$@" ;;
+        verify-backup) if [[ "${1:-}" == *.age || "${1:-}" == *.gpg ]]; then verify_encrypted_copy "$@"; else verify_backup "$@"; fi ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;
-        update)     need_docker; update_containers ;;
+        update)     need_docker
+                    if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else update_containers; fi ;;
         health)     need_docker; health_report ;;
         inventory)  need_docker; inventory_report "$@" ;;
-        diagnose)   diagnose_report ;;
+        diagnose)   if [[ "${1:-}" == --json ]]; then diagnose_json; else diagnose_report; fi ;;
         logs)       need_docker; app_logs "$@" ;;
-        sysinfo)    sysinfo_report ;;
+        sysinfo)    if [[ "${1:-}" == --json ]]; then sysinfo_json; else sysinfo_report; fi ;;
         proxmox)    proxmox_report "$@" ;;
+        watch)      watch_cmd "$@" ;;
         nettest)    nettest_run "$@" ;;
         unused)     need_docker; unused_report ;;
         cleanup)    need_docker
