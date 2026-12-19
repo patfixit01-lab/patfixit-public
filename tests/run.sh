@@ -309,5 +309,31 @@ t "few apps on a small disk dont warn"     'free_gb() { echo 15; }; out=$(deploy
 t "filebrowser deploy warns it is archived" 'out=$(deploy_many filebrowser 2>&1); [[ "$out" == *"archived"*"FileRise"* ]]'
 t "essentials preset uses filerise"        '[[ " $(preset_apps essential | xargs) " == *" filerise "* && " $(preset_apps essential | xargs) " != *" filebrowser "* ]]'
 
+# --- 19.7.3: disk optimizations
+t "redeploy prunes replaced (untagged) images" ': > "$FAKE_LOG"; deploy_many ntfy >/dev/null 2>&1; grep -q "docker image prune -f" "$FAKE_LOG"'
+t "deploy stops before an app when disk runs low" 'free_gb() { local c; c=$(cat "$BASE/c" 2>/dev/null || echo 0); echo $((c + 1)) > "$BASE/c"; if (( c < 2 )); then echo 50; else echo 3; fi; }
+                                            ! out=$(deploy_many ntfy dozzle it-tools 2>&1) && [[ "$out" == *"Stopped before dozzle"*"dozzle it-tools"* && -d $DATA/ntfy && ! -d $DATA/dozzle ]]'
+t "journal cap is written and journald restarted" 'mkdir -p "$BASE/bin" "$BASE/jd"; printf "#!/bin/sh\necho \"systemctl \$*\" >> \"$BASE/sc.log\"\n" > "$BASE/bin/systemctl"; chmod +x "$BASE/bin/systemctl"
+                                            PATH="$BASE/bin:$PATH"; JOURNALD_DROPIN="$BASE/jd/patfixit.conf"; JOURNAL_MAX=300M; apply_journal_cap >/dev/null 2>&1
+                                            grep -qx "SystemMaxUse=300M" "$JOURNALD_DROPIN" && grep -q "restart systemd-journald" "$BASE/sc.log"'
+t "journal cap unchanged -> no restart"    'mkdir -p "$BASE/bin" "$BASE/jd"; printf "#!/bin/sh\necho \"systemctl \$*\" >> \"$BASE/sc.log\"\n" > "$BASE/bin/systemctl"; chmod +x "$BASE/bin/systemctl"
+                                            PATH="$BASE/bin:$PATH"; JOURNALD_DROPIN="$BASE/jd/patfixit.conf"; apply_journal_cap >/dev/null 2>&1; : > "$BASE/sc.log"; apply_journal_cap >/dev/null 2>&1; [[ ! -s "$BASE/sc.log" ]]'
+t "empty JOURNAL_MAX leaves journald alone" 'JOURNALD_DROPIN="$BASE/jd/patfixit.conf"; JOURNAL_MAX=; apply_journal_cap >/dev/null 2>&1; [[ ! -e "$JOURNALD_DROPIN" ]]'
+t "bad JOURNAL_MAX falls back to 500M"     'echo "JOURNAL_MAX=lots" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config >/dev/null 2>&1; [[ "$JOURNAL_MAX" == 500M && "$out" == *JOURNAL_MAX* ]]'
+t "bad DOCKER_STORE falls back to classic" 'echo "DOCKER_STORE=zfs" >> "$ENV_FILE"; load_config >/dev/null 2>&1; [[ "$DOCKER_STORE" == classic ]]'
+S='DOCKER_DAEMON_JSON="$BASE/daemon.json"; restart_docker() { echo r >> "$BASE/restarts"; }; docker_has_content() { return 1; }; '
+t "fresh containerd host is switched to classic" "$S"'docker_store_type() { [[ -s "$DOCKER_DAEMON_JSON" ]] && echo classic || echo containerd; }
+                                            apply_docker_store >/dev/null 2>&1; grep -q "\"containerd-snapshotter\": false" "$DOCKER_DAEMON_JSON" && [[ -s "$BASE/restarts" ]]'
+t "host with images is never switched"     "$S"'docker_store_type() { echo containerd; }; docker_has_content() { return 0; }
+                                            out=$(apply_docker_store 2>&1); [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/restarts" && "$out" == *diagnose* ]]'
+t "existing daemon.json is not edited"     "$S"'docker_store_type() { echo containerd; }; echo "{\"log-driver\": \"local\"}" > "$DOCKER_DAEMON_JSON"
+                                            out=$(apply_docker_store 2>&1); [[ "$(cat "$DOCKER_DAEMON_JSON")" == "{\"log-driver\": \"local\"}" && ! -e "$BASE/restarts" && "$out" == *containerd-snapshotter* ]]'
+t "switch that does not take is undone"    "$S"'docker_store_type() { echo containerd; }
+                                            out=$(apply_docker_store 2>&1); [[ ! -e "$DOCKER_DAEMON_JSON" && $(wc -l < "$BASE/restarts") == 2 && "$out" == *"left Docker as it was"* ]]'
+t "DOCKER_STORE=default changes nothing"   "$S"'DOCKER_STORE=default; docker_store_type() { echo containerd; }; apply_docker_store >/dev/null 2>&1; [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/restarts" ]]'
+t "classic host changes nothing"           "$S"'docker_store_type() { echo classic; }; apply_docker_store >/dev/null 2>&1; [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/restarts" ]]'
+t "store type: containerd snapshotter"     'docker() { echo "overlayfs [[\"driver-type\",\"io.containerd.snapshotter.v1\"]]"; }; [[ $(docker_store_type) == containerd ]]'
+t "store type: overlay2 is classic"        'docker() { echo "overlay2 [[\"Backing Filesystem\",\"extfs\"]]"; }; [[ $(docker_store_type) == classic ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

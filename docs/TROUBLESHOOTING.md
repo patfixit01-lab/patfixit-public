@@ -30,7 +30,23 @@ Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`).
 
 **Docker daemon not reachable.** `sudo systemctl start docker`, then `sudo ./patfixit.sh diagnose`.
 
-**Low disk.** `sudo ./patfixit.sh cleanup --dry-run` lists unused images; `sudo ./patfixit.sh cleanup` removes them (never containers or volumes).
+## Disk space
+
+The full stack's images are about 32 GB, so plan for 40 GB+ free. Where the space goes, all read-only:
+
+```bash
+sudo docker system df                                    # images, containers, volumes
+sudo du -xsh /var/lib/containerd /var/lib/docker ~/patfixit /var/log 2>/dev/null
+journalctl --disk-usage
+```
+
+- **Unused images.** `sudo ./patfixit.sh cleanup --dry-run` lists them; `sudo ./patfixit.sh cleanup` removes them (never containers, volumes or rollback images). Since 19.7.3, redeploys also remove the old untagged images they replace.
+- **Deploys stop below 10 GB free.** The check runs before every app, so a long run stops before an image download fills the disk. The apps it didn't get to are listed.
+- **System journal.** A crash-looping app can grow it by GBs. PatFixIt caps it at `JOURNAL_MAX` (default `500M`) in `/etc/systemd/journald.conf.d/patfixit.conf` when it sets up the host. Set `JOURNAL_MAX=` (empty) in `config/patfixit.env` to leave journald alone.
+- **Docker's image store.** Docker 29 uses the containerd image store on new installs. It keeps a compressed copy of every image next to the unpacked one, so the same apps take noticeably more disk. `diagnose` warns when a host uses it and shows the size of the compressed copies (`/var/lib/containerd/io.containerd.content.v1.content`).
+  - **New hosts:** with `DOCKER_STORE=classic` (the default), PatFixIt writes `{"features": {"containerd-snapshotter": false}}` to `/etc/docker/daemon.json` before the first image is pulled, restarts Docker and checks that the switch took. If it didn't, the file is put back. An existing `daemon.json` with settings in it is never edited; you get the line to add instead. `DOCKER_STORE=default` keeps Docker's choice.
+  - **Hosts that already have images are never switched.** Switching hides every existing image and container (they come back if you switch back), so every app would need its images downloaded again, which needs the free space you are short of. To do it anyway: take a backup, write the setting yourself, restart Docker, then `sudo ./patfixit.sh deploy <apps>`. Your app data in `~/patfixit/data` is not affected.
+- **Still short?** Grow the disk (on a Proxmox VM: resize the disk, then `growpart` and `resize2fs`), or remove apps you don't use: `sudo ./patfixit.sh remove <app>` keeps their data.
 
 **Settings file "has a syntax error".** `sudo bash -n ~/patfixit/config/patfixit.env` shows the line.
 

@@ -143,7 +143,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 ```
 ~/patfixit/
 ├── data/<app>/            # each app's docker-compose.yml + persistent data
-├── config/patfixit.env    # your settings (timezone, bind address, memory limit…)
+├── config/patfixit.env    # your settings (timezone, bind address, memory limit, DOCKER_STORE, JOURNAL_MAX…)
 ├── config/apps.map        # deployed apps and their ports
 ├── secrets/credentials.env# generated passwords (root-only)
 ├── backups/               # backup archives (root-only)
@@ -228,7 +228,7 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | Problem | What to do |
 |---|---|
 | An app "keeps crashing" | Read the log lines shown, or `sudo ./patfixit.sh logs <app>`. `sudo ./patfixit.sh diagnose` flags restart loops. Full log: `~/patfixit/logs/patfixit.log` |
-| "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup` |
+| "Only N GB free" / "Stopped before …" | Deploying needs 10 GB free, checked before every app. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup`. More in [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space) |
 | `verify-backup`: "Checksum MISMATCH" | The archive changed after it was made (disk error, partial copy, tampering). Use another backup; don't restore this one |
 | `update` says an app was rolled back | The new upstream image failed to start. The app runs its previous image. See `sudo docker logs patfixit_<app>` and try again later |
 | Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |

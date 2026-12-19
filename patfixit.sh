@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.2"
+readonly VERSION="19.7.3"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -54,6 +54,10 @@ SERVER_IP=""; NETWORK_TYPE=""
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
 AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+DOCKER_STORE="classic"; JOURNAL_MAX="500M"
+MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
+DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+JOURNALD_DROPIN="${PATFIXIT_JOURNALD_DROPIN:-/etc/systemd/journald.conf.d/patfixit.conf}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -432,7 +436,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -471,6 +475,12 @@ KEEP_BACKUPS=7
 BACKUP_COPY_DIR=
 # Set to show a different IP in URLs (empty = auto-detect)
 SERVER_IP_OVERRIDE=
+# Docker image store on a NEW host (no images yet): classic = one copy of each image,
+# default = Docker 29's containerd store, which also keeps a compressed copy (more disk).
+# Hosts that already have images are never switched.
+DOCKER_STORE=classic
+# Cap for the system journal, e.g. 500M (empty = leave journald alone)
+JOURNAL_MAX=500M
 EOF
         chmod 600 "$ENV_FILE"
         log "📝 Created $ENV_FILE"
@@ -489,6 +499,8 @@ EOF
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
         BACKUP_COPY_DIR=""
     fi
+    [[ "$DOCKER_STORE" == classic || "$DOCKER_STORE" == default ]] || { warn "⚠️ DOCKER_STORE='$DOCKER_STORE' must be classic or default — using classic"; DOCKER_STORE=classic; }
+    [[ -z "$JOURNAL_MAX" || "$JOURNAL_MAX" =~ ^[1-9][0-9]*[KMG]$ ]] || { warn "⚠️ JOURNAL_MAX='$JOURNAL_MAX' isn't a size like 500M or 1G — using 500M"; JOURNAL_MAX=500M; }
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
         read -r -a ids < <(default_ids)
@@ -646,7 +658,70 @@ setup_host() {  # setup_host [menu]
     bootstrap_os
     install_docker || die "❌ Docker installation failed — see $LOG_FILE"
     docker info >/dev/null 2>&1 || die "❌ Docker is installed but not running (try: systemctl start docker)"
+    apply_docker_store
+    docker info >/dev/null 2>&1 || die "❌ Docker isn't running after the image store change (try: systemctl start docker)"
+    apply_journal_cap
     ensure_network || die "❌ Could not create Docker network $NETWORK"
+}
+
+# ========================= DISK SPACE =========================
+docker_store_type() {  # -> containerd | classic | unknown
+    local status
+    status=$(docker info --format '{{.Driver}} {{json .DriverStatus}}' 2>/dev/null) || { echo unknown; return 0; }
+    if [[ "$status" == *io.containerd.snapshotter* || "$status" == overlayfs* ]]; then echo containerd
+    elif [[ -n "${status// /}" ]]; then echo classic
+    else echo unknown; fi
+}
+
+docker_has_content() {  # any images or containers? (switching the image store would hide them)
+    [[ -n "$(docker images -q 2>/dev/null)$(docker ps -aq 2>/dev/null)" ]]
+}
+
+restart_docker() {  # restart_docker -> 0 once the daemon answers again
+    systemctl restart docker >/dev/null 2>&1 || return 1
+    for _ in $(seq 1 20); do docker info >/dev/null 2>&1 && return 0; sleep 1; done
+    return 1
+}
+
+apply_docker_store() {  # new hosts only: Docker 29's containerd store keeps a compressed copy of every layer as well
+    [[ "$DOCKER_STORE" == classic ]] || return 0
+    [[ "$(docker_store_type)" == containerd ]] || return 0
+    if docker_has_content; then
+        info "ℹ️ Docker uses the containerd image store, which also keeps a compressed copy of every image."
+        info "   Not switching: this host already has images or containers, and switching would hide them. See: $0 diagnose"
+        return 0
+    fi
+    if [[ -s "$DOCKER_DAEMON_JSON" ]] && ! grep -qE '^[[:space:]]*\{[[:space:]]*\}[[:space:]]*$' "$DOCKER_DAEMON_JSON"; then
+        warn "⚠️ $DOCKER_DAEMON_JSON already has settings, so PatFixIt won't edit it. To use less disk, add"
+        warn "   \"features\": {\"containerd-snapshotter\": false} to it and restart Docker (before pulling any images)."
+        return 0
+    fi
+    local had=false
+    if [[ -e "$DOCKER_DAEMON_JSON" ]]; then had=true; cp -p "$DOCKER_DAEMON_JSON" "$DOCKER_DAEMON_JSON.patfixit-bak"; fi
+    mkdir -p "$(dirname "$DOCKER_DAEMON_JSON")"
+    printf '{\n  "features": { "containerd-snapshotter": false }\n}\n' > "$DOCKER_DAEMON_JSON"
+    if restart_docker && [[ "$(docker_store_type)" == classic ]]; then
+        rm -f "$DOCKER_DAEMON_JSON.patfixit-bak"
+        log "✅ Docker uses the classic image store (one copy of each image): $DOCKER_DAEMON_JSON"
+        return 0
+    fi
+    if [[ "$had" == true ]]; then mv -f "$DOCKER_DAEMON_JSON.patfixit-bak" "$DOCKER_DAEMON_JSON"; else rm -f "$DOCKER_DAEMON_JSON"; fi
+    restart_docker || true
+    warn "⚠️ Docker didn't switch to the classic image store — left Docker as it was."
+    warn "   To stop trying, set DOCKER_STORE=default in $ENV_FILE"
+}
+
+apply_journal_cap() {  # cap the systemd journal; a crash-looping app can grow it by GBs
+    [[ -n "$JOURNAL_MAX" ]] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local want
+    want=$(printf '# Written by PatFixIt from JOURNAL_MAX in %s. Delete this file to undo.\n[Journal]\nSystemMaxUse=%s' "$ENV_FILE" "$JOURNAL_MAX")
+    [[ -f "$JOURNALD_DROPIN" && "$(cat "$JOURNALD_DROPIN" 2>/dev/null)" == "$want" ]] && return 0
+    if ! { mkdir -p "$(dirname "$JOURNALD_DROPIN")" && printf '%s\n' "$want" > "$JOURNALD_DROPIN"; }; then
+        warn "⚠️ Could not write $JOURNALD_DROPIN — journal size left as it was"; return 0
+    fi
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    log "✅ System journal capped at $JOURNAL_MAX ($JOURNALD_DROPIN)"
 }
 
 need_docker() {
@@ -929,13 +1004,7 @@ free_gb() {  # free_gb -> whole GB free on $BASE (empty if unknown)
 deploy_many() {  # deploy_many APP... ; returns 1 if any failed
     local name ok=0 failed=() n=0 apps total avail
     check_app_names "$@" || return 1
-    # The menu opens on a full disk so you can clean up, but pulling images there fills it completely
     avail=$(free_gb)
-    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < 10 )); then
-        error "❌ Only ${avail}GB free on $BASE — at least 10GB needed to deploy. Nothing was changed."
-        error "   Free up space first: Maintenance → Clean up Docker, or: docker system df"
-        return 1
-    fi
     mapfile -t apps < <(with_needed_apps "$@")
     total=${#apps[@]}
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( total >= 10 && avail < 40 )); then
@@ -944,9 +1013,24 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
     fi
     for name in "${apps[@]}"; do
         n=$((n + 1))
+        # Checked before every app: the menu opens on a full disk so you can clean up,
+        # and a long run must stop before an image pull fills the disk completely
+        avail=$(free_gb)
+        if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < MIN_FREE_GB )); then
+            if (( n == 1 )); then
+                error "❌ Only ${avail}GB free on $BASE — at least ${MIN_FREE_GB}GB needed to deploy. Nothing was changed."
+            else
+                error "❌ Only ${avail}GB free on $BASE. Stopped before $name; not deployed: ${apps[*]:n-1}"
+            fi
+            error "   Free up space first: Maintenance → Clean up Docker, or: docker system df"
+            failed+=("${apps[@]:n-1}")
+            break
+        fi
         info "[$n/$total] $name"
         if deploy_app "$name"; then ok=$((ok + 1)); else failed+=("$name"); fi
     done
+    # Redeploys pull newer images and leave the old ones untagged. Rollback images are tagged, so they stay.
+    (( ok > 0 )) && { docker image prune -f >/dev/null 2>&1 || true; }
     echo >&2
     log "Done: ${ok}/${total} deployed"
     if [[ ${#failed[@]} -gt 0 ]]; then
@@ -1597,6 +1681,10 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
     if (( disk < 2 )); then diag_fail "Disk: only ${disk}GB free in $BASE"
     elif (( disk <= 10 )); then diag_warn "Disk: only ${disk}GB free in $BASE"
     else diag_ok "Disk: ${disk}GB free"; fi
+    if [[ "$DOCKER_STORE" == classic && "$(docker_store_type)" == containerd ]]; then
+        local content; content=$(du -sh /var/lib/containerd/io.containerd.content.v1.content 2>/dev/null | cut -f1)
+        diag_warn "Docker's containerd image store keeps an extra compressed copy of every image (${content:-size unknown}). See docs/TROUBLESHOOTING.md (Disk space)"
+    fi
     mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null); mem=${mem:-0}
     if (( mem > 1024 )); then diag_ok "Memory: ${mem}MB available"; else diag_warn "Memory: only ${mem}MB available"; fi
     if dns_ok; then diag_ok "DNS resolves registry-1.docker.io"; else diag_warn "DNS lookup of registry-1.docker.io failed (image pulls will fail)"; fi
