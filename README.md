@@ -26,7 +26,7 @@
 |---|---|---|
 | OS | Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS/RHEL, Arch | Ubuntu 22.04+/Debian 12+ |
 | RAM | 2 GB (a few apps) | 4 GB+ (full stack) |
-| Disk | 10 GB free | 20 GB+ free |
+| Disk | 10 GB free (a few apps) | 40 GB+ free (full stack: ~32 GB of images) |
 | Access | `sudo` / root | |
 
 Docker and Docker Compose are installed automatically if missing.
@@ -102,7 +102,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 | `scrutiny` | Monitoring | 8086 | Disk S.M.A.R.T. monitoring |
 | `vaultwarden` | Security apps (Vaultwarden, Wazuh) | 8012 | Password manager (needs HTTPS) |
 | `wazuh` | Security apps (Vaultwarden, Wazuh) | 1515 | Wazuh manager (agent enrollment) |
-| `filebrowser` | File Management | 8031 | Web file manager |
+| `filebrowser` | File Management | 8031 | Web file manager — archived upstream (2026-09-01), no security fixes; prefer `filerise` |
 | `filerise` | File Management | 3005 | File sharing |
 | `nextcloud` | File Management | 8006 | Cloud storage suite |
 | `paperless` | File Management | 8010 | Documents (needs redis) |

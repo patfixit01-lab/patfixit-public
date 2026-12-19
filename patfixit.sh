@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.1"
+readonly VERSION="19.7.2"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -130,7 +130,7 @@ app scrutiny      ghcr.io/analogj/scrutiny:master-omnibus           8086  8080  
 app vaultwarden   vaultwarden/server:latest                         8012  80    security      "Password manager (needs HTTPS)"
 app wazuh         wazuh/wazuh-manager:4.14.6                        1515  1515  security      "Wazuh manager (agent enrollment)"
 # Files
-app filebrowser   filebrowser/filebrowser:latest                    8031  80    files         "Web file manager"
+app filebrowser   filebrowser/filebrowser:latest                    8031  80    files         "Web file manager (archived upstream — prefer FileRise)"
 app filerise      error311/filerise-docker:latest                   3005  80    files         "File sharing"
 app nextcloud     nextcloud:latest                                  8006  80    files         "Cloud storage suite"
 app paperless     ghcr.io/paperless-ngx/paperless-ngx:latest        8010  8000  files         "Documents (needs redis)"
@@ -877,6 +877,9 @@ keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeployi
 
 app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, shown right after the deploy
     case "$1" in
+        filebrowser)
+            warn "   ⚠️ File Browser was archived upstream on 2026-09-01: no more releases or security fixes."
+            warn "      Keep it off the internet, or move to FileRise (files category): $0 deploy filerise" ;;
         homarr)
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
@@ -935,6 +938,10 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
     fi
     mapfile -t apps < <(with_needed_apps "$@")
     total=${#apps[@]}
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( total >= 10 && avail < 40 )); then
+        warn "⚠️ ${avail}GB free for $total apps. A fresh full stack downloads about 32GB of images; 40GB+ free is recommended."
+        warn "   Redeploying apps whose images are already here needs much less. Deploying stops below 10GB free."
+    fi
     for name in "${apps[@]}"; do
         n=$((n + 1))
         info "[$n/$total] $name"
@@ -1710,6 +1717,13 @@ main_menu() {
     done
 }
 
+preset_apps() {  # preset_apps essential|media -> the apps of a Quick Deploy preset
+    case "$1" in
+        essential) printf '%s\n' homarr portainer filerise vaultwarden uptime-kuma ;;
+        media)     printf '%s\n' homarr jellyfin navidrome immich ;;
+    esac
+}
+
 quick_deploy_wizard() {
     local kind features apps=() f picked
     kind=$(menu "Quick Deploy — Step 1/3" "What do you want to set up?" \
@@ -1719,8 +1733,7 @@ quick_deploy_wizard() {
         custom    "Let me pick the apps") || return 0
 
     case "$kind" in
-        essential) apps=(homarr portainer filebrowser vaultwarden uptime-kuma) ;;
-        media)     apps=(homarr jellyfin navidrome immich) ;;
+        essential|media) mapfile -t apps < <(preset_apps "$kind") ;;
         complete)  mapfile -t apps < <(apps_in "${CORE_CATEGORIES[@]}") ;;
         custom)
             local items core; mapfile -t core < <(apps_in "${CORE_CATEGORIES[@]}")

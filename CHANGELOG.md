@@ -1,5 +1,14 @@
 # Changelog
 
+## 19.7.2
+
+### Changed
+- **Disk requirement corrected**: the README said 20GB+ for the full stack, but the full stack's images alone are about 32GB. It now says 40GB+. Deploying 10 or more apps with less than 40GB free shows a warning (it doesn't stop; redeploying apps whose images are already present needs much less). The 10GB minimum from 19.7.1 still applies.
+- **File Browser is marked as archived**: upstream archived it on 2026-09-01, with no further releases or security fixes. The Essentials preset in Quick Deploy now uses FileRise instead, and deploying `filebrowser` shows a warning. Existing Filebrowser installs keep working and are not removed.
+
+### Note
+- MongoDB on a CPU without AVX already falls back to `mongo:4.4` (since an earlier release). Hosts still on 19.1.x deploy `mongo:latest`, which crash-loops with exit code 132; update the script and redeploy `mongodb`, or set the Proxmox VM CPU type to `host`.
+
 ## 19.7.1
 
 ### Fixed

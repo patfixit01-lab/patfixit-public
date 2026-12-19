@@ -302,5 +302,12 @@ t "crash log lines go to the log file too" 'export FAKE_CRASH=ntfy; deploy_many 
 t "deploy refuses on a nearly full disk"   'free_gb() { echo 3; }; before=$(wc -l < "$FAKE_LOG"); ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 3GB free"* ]] && [[ $(wc -l < "$FAKE_LOG") == "$before" && ! -d $DATA/ntfy ]]'
 t "deploy goes ahead with enough space"    'free_gb() { echo 50; }; deploy_many ntfy >/dev/null 2>&1'
 
+# --- 19.7.2: full-stack disk warning, Filebrowser marked deprecated
+t "big deploy on a small disk warns"       'free_gb() { echo 15; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" == *"about 32GB"* ]]'
+t "big deploy on a big disk doesnt warn"   'free_gb() { echo 60; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" != *"about 32GB"* ]]'
+t "few apps on a small disk dont warn"     'free_gb() { echo 15; }; out=$(deploy_many ntfy 2>&1); [[ "$out" != *"about 32GB"* ]]'
+t "filebrowser deploy warns it is archived" 'out=$(deploy_many filebrowser 2>&1); [[ "$out" == *"archived"*"FileRise"* ]]'
+t "essentials preset uses filerise"        '[[ " $(preset_apps essential | xargs) " == *" filerise "* && " $(preset_apps essential | xargs) " != *" filebrowser "* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
