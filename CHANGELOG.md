@@ -8,9 +8,12 @@
   - `watch --test` sends a test message. `watch --install-timer` shows the cron line (every 15 minutes, `/etc/cron.d/patfixit-watch`) and asks before writing it (`--yes` to skip the question); `watch --remove-timer` removes that one file.
   - Without `NTFY_URL`, `watch` prints the changes and sends nothing.
 - **`update --check [--notify]`**: compares each running container's image digest with the registry's (needs `docker buildx`) and reports `=` current, `↑` newer image, `?` unknown. It pulls, tags and restarts nothing. Exit 0 = all current, 10 = updates available, 1 = can't check. For multi-architecture images the registry digest is the manifest list's, so a locally built or single-arch image shows as unknown.
+- **Encrypted backup copy** (optional): set `BACKUP_COPY_ENCRYPT=age` (or `gpg`) and `BACKUP_COPY_RECIPIENT=<age public key or gpg key id>` next to `BACKUP_COPY_DIR`. The copy lands as `<archive>.age` (or `.gpg`) with `<archive>.age.sha256` (the encrypted file) and `<archive>.sha256` (the archive it decrypts to). Only the public key is needed on the server. The local archive, its checksum and the nightly job's format are unchanged. If the tool or recipient is missing, the copy is refused (nothing is written there) and the local backup is kept.
+- `verify-backup FILE.age --identity KEYFILE` (or `FILE.gpg`, using your gpg keyring) checks the encrypted file's checksum, then decrypts into a pipe and compares the result with the original checksum. Nothing decrypted touches the disk. Without `--identity` it checks only the encrypted file and says that decryption wasn't tested.
 - `diagnose` now also checks that `BACKUP_COPY_DIR` exists, is writable and is a mount point.
 
 ### Not tested
+- Encrypted copies were tested with the real `age` and `gpg` programs on a test key. They have not been tested against your NAS or your keys. Do a restore test from the `.age` file before relying on it.
 - Sending to a real ntfy server: the tests use a fake `curl` and check what it receives.
 - `update --check` against real registries is exercised only in CI (it-tools and the other deployed apps); the unit tests use a stubbed `docker`.
 

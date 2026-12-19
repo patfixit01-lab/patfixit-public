@@ -53,7 +53,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""; NTFY_URL=""
+AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""; BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; NTFY_URL=""
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -429,7 +429,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|NTFY_URL)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|NTFY_URL)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -466,6 +466,10 @@ KEEP_BACKUPS=7
 # Optional second location for every backup (absolute path, e.g. a mounted NAS share).
 # Each backup is copied, checksum-verified, and never overwrites an existing file.
 BACKUP_COPY_DIR=
+# Optional: encrypt that copy (age or gpg) to a PUBLIC key; the private key need not be on this server.
+# BACKUP_COPY_ENCRYPT=age  and  BACKUP_COPY_RECIPIENT=age1...   (or gpg and a key id / email)
+BACKUP_COPY_ENCRYPT=
+BACKUP_COPY_RECIPIENT=
 # Optional ntfy topic URL for the "watch" alerts, e.g. http://192.168.1.10:8080/patfixit
 # (a token, if your ntfy needs one, goes in secrets/notify.env as NTFY_TOKEN=...)
 NTFY_URL=
@@ -488,6 +492,9 @@ EOF
     if [[ -n "$BACKUP_COPY_DIR" ]] && ! [[ "$BACKUP_COPY_DIR" == /* && "$BACKUP_COPY_DIR" != *..* && "$BACKUP_COPY_DIR" =~ ^[A-Za-z0-9_./@+:-]+$ ]]; then
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
         BACKUP_COPY_DIR=""
+    fi
+    if [[ -n "$BACKUP_COPY_ENCRYPT" && "$BACKUP_COPY_ENCRYPT" != age && "$BACKUP_COPY_ENCRYPT" != gpg ]]; then
+        warn "⚠️ BACKUP_COPY_ENCRYPT='$BACKUP_COPY_ENCRYPT' must be age or gpg — the copy will be refused until fixed"
     fi
     if [[ -n "$NTFY_URL" ]] && ! valid_ntfy_url "$NTFY_URL"; then
         warn "⚠️ NTFY_URL='$NTFY_URL' must look like http://host:port/topic — alerts disabled"
@@ -1256,32 +1263,79 @@ backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of 
 }
 
 copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BACKUP_COPY_DIR, verified, never overwrites
-    local src=$1 dest=${BACKUP_COPY_DIR:-} base ext srcsum dstsum need avail
+    # With BACKUP_COPY_ENCRYPT=age|gpg the copy is encrypted to BACKUP_COPY_RECIPIENT (a public key; the private key never
+    # needs to be on this server). The local archive is untouched.
+    local src=$1 dest=${BACKUP_COPY_DIR:-} enc=${BACKUP_COPY_ENCRYPT:-} rcp=${BACKUP_COPY_RECIPIENT:-} base out ext srcsum dstsum need avail
     [[ -n "$dest" ]] || return 0
-    base=$(basename "$src")
+    base=$(basename "$src"); out=$base
+    if [[ -n "$enc" ]]; then
+        [[ "$enc" == age || "$enc" == gpg ]] || { error "❌ BACKUP_COPY_ENCRYPT must be age or gpg"; return 1; }
+        command -v "$enc" >/dev/null 2>&1 || { error "❌ BACKUP_COPY_ENCRYPT=$enc but '$enc' isn't installed — the copy was NOT made (local backup kept)"; return 1; }
+        [[ "$rcp" =~ ^[A-Za-z0-9@._+:=-]{3,200}$ ]] || { error "❌ BACKUP_COPY_RECIPIENT is missing or odd (an age public key like age1..., or a gpg key id/email) — the copy was NOT made"; return 1; }
+        out=$base.$enc
+    fi
     [[ -d "$dest" && -w "$dest" ]] || { error "❌ Backup copy destination $dest is missing or not writable — is the share mounted?"; return 1; }
     [[ "$(cd "$dest" && pwd -P)" != "$(cd "$BACKUP" && pwd -P)" ]] || { error "❌ BACKUP_COPY_DIR is the same folder as the backups"; return 1; }
     if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$dest"; then
         warn "⚠️ $dest isn't a mount point. If it should be a NAS/USB share and it's unmounted, the copy lands on this disk."
     fi
-    [[ ! -e "$dest/$base" ]] || { error "❌ $dest/$base already exists — refusing to overwrite it"; return 1; }
+    [[ ! -e "$dest/$out" ]] || { error "❌ $dest/$out already exists — refusing to overwrite it"; return 1; }
     need=$(( $(stat -c %s "$src") / 1024 + 1024 ))
     avail=$(df -Pk "$dest" 2>/dev/null | awk 'NR == 2 {print $4}')
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need )); then
         error "❌ Not enough free space in $dest for the copy"; return 1
     fi
-    (umask 077; cp -- "$src" "$dest/$base.partial") || { rm -f "$dest/$base.partial"; error "❌ Copy to $dest failed"; return 1; }
     srcsum=$(sha256sum "$src" | cut -d' ' -f1)
-    dstsum=$(sha256sum "$dest/$base.partial" | cut -d' ' -f1)
-    if [[ "$srcsum" != "$dstsum" ]]; then
-        rm -f "$dest/$base.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
+    case "$enc" in
+        age) (umask 077; age -r "$rcp" -o "$dest/$out.partial" -- "$src" 2>/dev/null) || { rm -f "$dest/$out.partial"; error "❌ age could not encrypt the copy (is BACKUP_COPY_RECIPIENT a valid age public key?)"; return 1; } ;;
+        gpg) (umask 077; gpg --batch --yes --quiet --trust-model always -r "$rcp" -o "$dest/$out.partial" --encrypt -- "$src" 2>/dev/null) || { rm -f "$dest/$out.partial"; error "❌ gpg could not encrypt the copy (is the public key for $rcp imported?)"; return 1; } ;;
+        *)   (umask 077; cp -- "$src" "$dest/$out.partial") || { rm -f "$dest/$out.partial"; error "❌ Copy to $dest failed"; return 1; } ;;
+    esac
+    dstsum=$(sha256sum "$dest/$out.partial" | cut -d' ' -f1)
+    if [[ -z "$enc" && "$srcsum" != "$dstsum" ]]; then
+        rm -f "$dest/$out.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
     fi
-    mv -- "$dest/$base.partial" "$dest/$base" || { rm -f "$dest/$base.partial"; return 1; }
+    if [[ -n "$enc" && ! -s "$dest/$out.partial" ]]; then
+        rm -f "$dest/$out.partial"; error "❌ The encrypted copy is empty — removed it"; return 1
+    fi
+    mv -- "$dest/$out.partial" "$dest/$out" || { rm -f "$dest/$out.partial"; return 1; }
+    if [[ -n "$enc" ]]; then
+        # <archive>.age.sha256 = checksum of the encrypted file; <archive>.sha256 = checksum of the archive it decrypts to
+        (umask 077; printf '%s  %s\n' "$dstsum" "$out" > "$dest/$out.sha256"
+                    printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
+        [[ -f "$src.manifest" ]] && (umask 077; cp -- "$src.manifest" "$dest/$base.manifest")
+        log "📤 Copied encrypted ($enc): $dest/$out"
+        return 0
+    fi
     for ext in sha256 manifest; do
         [[ -f "$src.$ext" ]] && (umask 077; cp -- "$src.$ext" "$dest/$base.$ext")
     done
     [[ -f "$dest/$base.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
     log "📤 Copied and verified: $dest/$base"
+}
+
+verify_encrypted_copy() {  # verify_encrypted_copy FILE.age|FILE.gpg [--identity AGE_KEY_FILE] -> checks the copy; decrypts to a pipe, never to disk
+    local file=${1:-} flag=${2:-} key=${3:-} enc dir base plain want got=""
+    [[ -f "$file" ]] || { error "❌ $file not found"; return 1; }
+    case "$file" in *.age) enc=age ;; *.gpg) enc=gpg ;; *) error "❌ Expected a .age or .gpg file"; return 1 ;; esac
+    dir=$(dirname "$file"); base=$(basename "$file"); plain=${base%.*}
+    if [[ -f "$file.sha256" ]]; then
+        (cd "$dir" && sha256sum --status -c "$base.sha256" 2>/dev/null) || { error "❌ $base does NOT match its checksum — don't rely on it"; return 1; }
+        log "✅ Encrypted file matches its checksum"
+    else warn "⚠️ No $base.sha256 next to it — skipping the file checksum"; fi
+    [[ -f "$dir/$plain.sha256" ]] && want=$(cut -d' ' -f1 "$dir/$plain.sha256")
+    if [[ "$enc" == age ]]; then
+        if [[ "$flag" != --identity || -z "$key" ]]; then info "ℹ️ Decryption not tested: add --identity /path/to/age-key.txt (the private key stays wherever you keep it)"; return 0; fi
+        [[ -r "$key" ]] || { error "❌ Can't read the key file"; return 1; }
+        command -v age >/dev/null 2>&1 || { error "❌ age isn't installed"; return 1; }
+        got=$(age -d -i "$key" -- "$file" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    else
+        command -v gpg >/dev/null 2>&1 || { error "❌ gpg isn't installed"; return 1; }
+        got=$(gpg --batch --quiet --decrypt -- "$file" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fi
+    [[ -n "${want:-}" ]] || { warn "⚠️ No $plain.sha256 to compare the decrypted data with"; return 1; }
+    if [[ "$got" == "$want" ]]; then log "✅ Decrypts to the original backup (checksum matches)"; return 0; fi
+    error "❌ Decrypted data does not match the original checksum (wrong key, or a damaged copy)"; return 1
 }
 
 backup_now() {
@@ -1351,6 +1405,8 @@ $(declare -f backup_listing_ok)
 $(declare -f write_backup_sidecars)
 $(declare -f remove_backup_files)
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
+BACKUP_COPY_ENCRYPT=$(printf '%q' "$BACKUP_COPY_ENCRYPT")
+BACKUP_COPY_RECIPIENT=$(printf '%q' "$BACKUP_COPY_RECIPIENT")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
 $(declare -f copy_backup_offsite)
 dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
@@ -2403,7 +2459,7 @@ main() {
                     remove_many purge "$@" ;;
         status|urls) need_docker; status_report ;;
         backup)     backup_now ;;
-        verify-backup) verify_backup "$@" ;;
+        verify-backup) if [[ "${1:-}" == *.age || "${1:-}" == *.gpg ]]; then verify_encrypted_copy "$@"; else verify_backup "$@"; fi ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;

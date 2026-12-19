@@ -67,3 +67,31 @@ To undo a restore, stop the apps and move the folders from `pre-restore_<date>/`
 - **Database files in the archive are copied while the database runs**, so they may not always start cleanly. `restore` unpacks the files; it does not replay the SQL dumps for you. If a database refuses to start after a restore, load the dump from `data/<app>/dumps/` by hand.
 - **Backups are not encrypted** and contain `secrets/`.
 - **Rollbacks from `tools/release.sh` do not roll back data.** See [DEPLOYMENT.md](DEPLOYMENT.md).
+
+
+## Encrypting the second copy (optional)
+
+Set these in `config/patfixit.env` (public information only):
+
+```
+BACKUP_COPY_DIR=/mnt/nas/patfixit
+BACKUP_COPY_ENCRYPT=age
+BACKUP_COPY_RECIPIENT=age1...        # output of: age-keygen -y key.txt
+```
+
+Create the key pair on your workstation, not on the server (`age-keygen -o key.txt`) and keep `key.txt` somewhere safe that is NOT only on the server: without it the encrypted copies can't be opened. The nightly job then writes `patfixit_DATE.tar.gz.age` plus two checksum files next to it. For gpg use `BACKUP_COPY_ENCRYPT=gpg` and a key id or e-mail that is imported on the server.
+
+Check a copy (the key file stays wherever you keep it):
+
+```
+sudo ./patfixit.sh verify-backup /mnt/nas/patfixit/patfixit_2026-01-01_020000.tar.gz.age --identity ./key.txt
+```
+
+To restore from one, decrypt it on a machine that has the key, then use the normal `restore`:
+
+```
+age -d -i key.txt -o patfixit_2026-01-01_020000.tar.gz patfixit_2026-01-01_020000.tar.gz.age
+sha256sum -c patfixit_2026-01-01_020000.tar.gz.sha256
+```
+
+The `.manifest` file next to the copy is not encrypted; it lists app names and file paths, not contents. Do a test restore before you rely on this.

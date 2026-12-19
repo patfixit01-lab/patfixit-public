@@ -347,5 +347,29 @@ t "update --check pulls and restarts nothing" "$UC"'; FAKE_REMOTE_DIGEST=sha256:
 t "update --check --notify posts to ntfy"  "$UC"'; export CURL_LOG="$TMP/curl.log" PATH="$TMP/cbin:$PATH"; : > "$CURL_LOG"; NTFY_URL=http://192.0.2.5:8080/p; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check --notify >/dev/null 2>&1; grep -q "patfixit_ntfy" "$CURL_LOG"'
 t "update --check rejects an unknown option" "$UC"'; ! update_check --frob >/dev/null 2>&1'
 
+# --- encrypted backup copy (real age and gpg when installed; skipped if absent)
+EB='have_age=$(command -v age-keygen >/dev/null && command -v age >/dev/null && echo 1); [[ -n "$have_age" ]] || { echo "age not installed: skipped"; exit 0; }
+    age-keygen -o "$TMP/age.key" >/dev/null 2>&1; export REC=$(age-keygen -y "$TMP/age.key"); ED="$PATFIXIT_HOME/ed"; mkdir -p "$BACKUP" "$ED"
+    head -c 4000 /dev/urandom > "$BACKUP/patfixit_t.tar.gz"; (cd "$BACKUP" && sha256sum patfixit_t.tar.gz > patfixit_t.tar.gz.sha256); BACKUP_COPY_DIR="$ED"; BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=$REC'
+t "encrypted copy: age round trip verifies"  "$EB"'; before=$(sha256sum "$BACKUP/patfixit_t.tar.gz"); copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 || exit 1
+                                            [[ -f "$ED/patfixit_t.tar.gz.age" && -f "$ED/patfixit_t.tar.gz.age.sha256" && ! -e "$ED/patfixit_t.tar.gz" ]] || exit 1
+                                            [[ "$before" == "$(sha256sum "$BACKUP/patfixit_t.tar.gz")" ]] || exit 1
+                                            ! grep -q "$(head -c 20 "$BACKUP/patfixit_t.tar.gz" | xxd -p | head -c 12)" "$ED/patfixit_t.tar.gz.age" 2>/dev/null
+                                            verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/age.key" >/dev/null 2>&1'
+t "encrypted copy: wrong key fails verification" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; age-keygen -o "$TMP/other.key" >/dev/null 2>&1; ! verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/other.key" >/dev/null 2>&1'
+t "encrypted copy: damaged file fails its checksum" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; printf x >> "$ED/patfixit_t.tar.gz.age"; ! verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" --identity "$TMP/age.key" >/dev/null 2>&1'
+t "encrypted copy: needs a recipient"        "$EB"'; BACKUP_COPY_RECIPIENT=""; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 && [[ -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: a bad recipient leaves nothing behind" "$EB"'; BACKUP_COPY_RECIPIENT="not-a-key"; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1 && [[ -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: never overwrites"         "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1'
+t "encrypted copy: refuses when the tool is missing" "$EB"'; mkdir -p "$TMP/none"; out=$(PATH="$TMP/none" copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" 2>&1); [[ $? -ne 0 && "$out" == *"installed"* && -z "$(ls -A "$ED")" ]]'
+t "encrypted copy: unknown mode is refused"  "$EB"'; BACKUP_COPY_ENCRYPT=rot13; ! copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1'
+t "encrypted copy: age without --identity says so" "$EB"'; copy_backup_offsite "$BACKUP/patfixit_t.tar.gz" >/dev/null 2>&1; out=$(verify_encrypted_copy "$ED/patfixit_t.tar.gz.age" 2>&1); [[ $? -eq 0 && "$out" == *"not tested"* ]]'
+t "encrypted copy: gpg round trip"           'command -v gpg >/dev/null || { echo "gpg not installed: skipped"; exit 0; }
+                                            export GNUPGHOME="$TMP/gnupg"; mkdir -p -m 700 "$GNUPGHOME"; gpg --batch --pinentry-mode loopback --passphrase "" --quick-gen-key test@example.invalid default default never >/dev/null 2>&1 || { echo "gpg key generation unavailable: skipped"; exit 0; }
+                                            ED="$PATFIXIT_HOME/ed"; mkdir -p "$BACKUP" "$ED"; head -c 3000 /dev/urandom > "$BACKUP/patfixit_g.tar.gz"; (cd "$BACKUP" && sha256sum patfixit_g.tar.gz > patfixit_g.tar.gz.sha256)
+                                            BACKUP_COPY_DIR="$ED"; BACKUP_COPY_ENCRYPT=gpg; BACKUP_COPY_RECIPIENT=test@example.invalid
+                                            copy_backup_offsite "$BACKUP/patfixit_g.tar.gz" >/dev/null 2>&1 && verify_encrypted_copy "$ED/patfixit_g.tar.gz.gpg" >/dev/null 2>&1'
+t "nightly script carries the encryption settings" 'BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=age1abc; out=$(nightly_backup_script); [[ "$out" == *"BACKUP_COPY_ENCRYPT=age"* && "$out" == *"BACKUP_COPY_RECIPIENT=age1abc"* ]] && bash -n <(printf "%s\n" "$out")'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
