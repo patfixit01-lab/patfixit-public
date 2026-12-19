@@ -1,5 +1,15 @@
 # Changelog
 
+## 19.7.1
+
+### Fixed
+- **Wazuh never deployed**: Wazuh publishes no `:latest` tag, so `wazuh/wazuh-manager:latest` failed to pull every time. It is now pinned to `4.14.6` (the version in Wazuh's current Docker docs). To upgrade later, change the tag in the app table.
+- **"Its last log lines:" was empty in `logs/patfixit.log`**: after a crash or a failed update, the container's log lines were only printed to the terminal. They are now also written to the log file.
+- **Deploying from the menu on a nearly full disk**: the menu opens on a full disk on purpose so you can clean up, but deploying from it only warned and then pulled images anyway. Every deploy now stops before changing anything if less than 10GB is free on the PatFixIt folder.
+
+### Not changed
+- Wazuh is still the manager container only (agent enrollment on port 1515). The indexer and dashboard need more memory than a small host has, and are not added.
+
 ## 19.7.0
 
 ### Added

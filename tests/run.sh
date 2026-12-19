@@ -296,5 +296,11 @@ t "proxmox views only call read-only verbs" 'mkdir -p "$TMP/p1"; for c in pvesh 
 t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/bin/sh\necho \"sda disk\"\n" > "$TMP/s1/lsblk"; printf "#!/bin/sh\necho \"SMART overall-health self-assessment test result: PASSED\"\n" > "$TMP/s1/smartctl"; chmod +x "$TMP/s1/"*
                                             out=$(PATH="$TMP/s1:$PATH" sysinfo_report 2>&1); [[ "$out" == *"SMART sda:"*"PASSED"* ]]'
 
+# --- 19.7.1: pinned Wazuh tag, crash logs in the log file, no deploys on a nearly full disk
+t "wazuh uses a pinned version tag"        '[[ "${APP_IMAGE[wazuh]}" =~ ^wazuh/wazuh-manager:[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+t "crash log lines go to the log file too" 'export FAKE_CRASH=ntfy; deploy_many ntfy >/dev/null 2>&1; grep -q "fatal: example crash" "$LOG_FILE"'
+t "deploy refuses on a nearly full disk"   'free_gb() { echo 3; }; before=$(wc -l < "$FAKE_LOG"); ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 3GB free"* ]] && [[ $(wc -l < "$FAKE_LOG") == "$before" && ! -d $DATA/ntfy ]]'
+t "deploy goes ahead with enough space"    'free_gb() { echo 50; }; deploy_many ntfy >/dev/null 2>&1'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

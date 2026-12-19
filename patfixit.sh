@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.0"
+readonly VERSION="19.7.1"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -63,6 +63,9 @@ _log() {
     local line; line="$(date '+%F %T') | $*"
     printf '%s%s%s\n' "$color" "$line" "$NC" >&2
     if [[ -d "$LOG_DIR" ]]; then printf '%s\n' "$line" >> "$LOG_FILE"; fi
+}
+log_lines() {  # stdin -> stderr and, when it exists, the log file (for container logs shown after a failure)
+    if [[ -d "$LOG_DIR" ]]; then tee -a "$LOG_FILE" >&2; else cat >&2; fi
 }
 log()   { _log "$GREEN"  "$@"; }
 info()  { _log "$CYAN"   "$@"; }
@@ -125,7 +128,7 @@ app beszel        henrygd/beszel:latest                             8090  8090  
 app scrutiny      ghcr.io/analogj/scrutiny:master-omnibus           8086  8080  monitoring    "Disk S.M.A.R.T. monitoring"
 # Security apps
 app vaultwarden   vaultwarden/server:latest                         8012  80    security      "Password manager (needs HTTPS)"
-app wazuh         wazuh/wazuh-manager:latest                        1515  1515  security      "Wazuh manager (agent enrollment)"
+app wazuh         wazuh/wazuh-manager:4.14.6                        1515  1515  security      "Wazuh manager (agent enrollment)"
 # Files
 app filebrowser   filebrowser/filebrowser:latest                    8031  80    files         "Web file manager"
 app filerise      error311/filerise-docker:latest                   3005  80    files         "File sharing"
@@ -905,7 +908,7 @@ deploy_app() {
         record_app "$name" "$port"
         if ! stays_up "$name"; then
             error "❌ $name started but keeps crashing. Its last log lines:"
-            docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' >&2
+            docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' | log_lines
             return 1
         fi
         log "✅ $name → $(app_url "$name" "$port")"
@@ -916,9 +919,20 @@ deploy_app() {
     return 1
 }
 
+free_gb() {  # free_gb -> whole GB free on $BASE (empty if unknown)
+    df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'
+}
+
 deploy_many() {  # deploy_many APP... ; returns 1 if any failed
-    local name ok=0 failed=() n=0 apps total
+    local name ok=0 failed=() n=0 apps total avail
     check_app_names "$@" || return 1
+    # The menu opens on a full disk so you can clean up, but pulling images there fills it completely
+    avail=$(free_gb)
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < 10 )); then
+        error "❌ Only ${avail}GB free on $BASE — at least 10GB needed to deploy. Nothing was changed."
+        error "   Free up space first: Maintenance → Clean up Docker, or: docker system df"
+        return 1
+    fi
     mapfile -t apps < <(with_needed_apps "$@")
     total=${#apps[@]}
     for name in "${apps[@]}"; do
@@ -1021,7 +1035,7 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
         log "✅ $name updated"; return 0
     fi
     error "❌ $name failed after the update. Its last log lines:"
-    docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' >&2
+    docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' | log_lines
     (( ${#saved[@]} > 0 )) || { error "   $name had no containers before the update, so there's nothing to roll back to"; return 2; }
     rollback_app_images "$name" "${saved[@]}"
 }
