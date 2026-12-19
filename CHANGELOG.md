@@ -1,5 +1,17 @@
 # Changelog
 
+## 19.8.0
+
+### Added
+- **`watch`**: runs the `diagnose` checks and sends an ntfy message only when a problem appears or clears (including a stale or missing backup, a failed checksum and an unavailable `BACKUP_COPY_DIR`). The same problem is reported once until it clears. It never restarts or changes anything. If sending fails, the state isn't saved, so the next run tries again.
+  - Set `NTFY_URL=http://host:port/topic` in `config/patfixit.env`. If your ntfy needs a token, put `NTFY_TOKEN=...` in `secrets/notify.env`; it is passed to curl on stdin, never on the command line.
+  - `watch --test` sends a test message. `watch --install-timer` shows the cron line (every 15 minutes, `/etc/cron.d/patfixit-watch`) and asks before writing it (`--yes` to skip the question); `watch --remove-timer` removes that one file.
+  - Without `NTFY_URL`, `watch` prints the changes and sends nothing.
+- `diagnose` now also checks that `BACKUP_COPY_DIR` exists, is writable and is a mount point.
+
+### Not tested
+- Sending to a real ntfy server: the tests use a fake `curl` and check what it receives.
+
 ## 19.7.0
 
 ### Added

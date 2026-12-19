@@ -296,5 +296,43 @@ t "proxmox views only call read-only verbs" 'mkdir -p "$TMP/p1"; for c in pvesh 
 t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/bin/sh\necho \"sda disk\"\n" > "$TMP/s1/lsblk"; printf "#!/bin/sh\necho \"SMART overall-health self-assessment test result: PASSED\"\n" > "$TMP/s1/smartctl"; chmod +x "$TMP/s1/"*
                                             out=$(PATH="$TMP/s1:$PATH" sysinfo_report 2>&1); [[ "$out" == *"SMART sda:"*"PASSED"* ]]'
 
+# --- 19.8.0: watch (alerts on change). A fake curl stands in for ntfy; no network is used.
+mkdir -p "$TMP/cbin"
+cat > "$TMP/cbin/curl" <<'STUB'
+#!/usr/bin/env bash
+# logs argv, the config read from stdin (-K -) and the body file; FAKE_CURL_FAIL=1 makes it fail
+echo "ARGV: $*" >> "$CURL_LOG"
+cfg=$(cat); echo "CFG: $cfg" >> "$CURL_LOG"
+for a in "$@"; do [[ "$a" == @* ]] && echo "BODY: $(cat "${a#@}")" >> "$CURL_LOG"; done
+[[ "${FAKE_CURL_FAIL:-}" == 1 ]] && exit 22
+exit 0
+STUB
+chmod +x "$TMP/cbin/curl"
+W='export CURL_LOG="$TMP/curl.log" PATH="$TMP/cbin:$PATH"; dns_ok() { return 0; }; NTFY_URL=http://192.0.2.5:8080/patfixit; deploy_many ntfy >/dev/null 2>&1; : > "$CURL_LOG"'
+t "watch sends one alert for a new problem, then stays quiet" "$W"'
+                                            export FAKE_STATE_ntfy=exited; watch_run >/dev/null 2>&1; n1=$(grep -c "^ARGV" "$CURL_LOG"); watch_run >/dev/null 2>&1; n2=$(grep -c "^ARGV" "$CURL_LOG")
+                                            [[ $n1 -ge 1 && $n2 -eq $n1 ]] && grep -q "ntfy: exited" "$CURL_LOG"'
+t "watch reports a problem as resolved"     "$W"'
+                                            export FAKE_STATE_ntfy=exited; watch_run >/dev/null 2>&1; unset FAKE_STATE_ntfy; : > "$CURL_LOG"; watch_run >/dev/null 2>&1; grep -q "Resolved" "$CURL_LOG"'
+t "watch retries after a failed send"       "$W"'
+                                            export FAKE_STATE_ntfy=exited; FAKE_CURL_FAIL=1 watch_run >/dev/null 2>&1; [[ $? -ne 0 ]] || exit 1; [[ ! -f "$(dirname "$ENV_FILE")/watch.state" ]] || exit 1
+                                            : > "$CURL_LOG"; watch_run >/dev/null 2>&1; grep -q "^ARGV" "$CURL_LOG"'
+t "watch without NTFY_URL prints and sends nothing" "$W"'
+                                            NTFY_URL=""; export FAKE_STATE_ntfy=exited; out=$(watch_run 2>&1); [[ $? -eq 0 && "$out" == *"New problems"* && ! -s "$CURL_LOG" ]]'
+t "watch never restarts or changes containers" "$W"'
+                                            export FAKE_STATE_ntfy=exited; : > "$FAKE_LOG"; watch_run >/dev/null 2>&1; ! grep -qE "docker (rm|stop|kill|restart|start|prune|volume|pull|run|compose (up|down|stop|start|restart|pull))" "$FAKE_LOG"'
+t "ntfy token goes through stdin, never argv" "$W"'
+                                            printf "NTFY_TOKEN=tk_SECRET123\n" > "$SECRETS/notify.env"; notify_send test 3 hello || exit 1
+                                            grep -q "Bearer tk_SECRET123" "$CURL_LOG" && ! grep "^ARGV" "$CURL_LOG" | grep -q tk_SECRET123'
+t "ntfy rejects an odd token and a bad URL"  "$W"'
+                                            printf "NTFY_TOKEN=a\"b\n" > "$SECRETS/notify.env"; notify_send t 3 m || exit 1; ! grep -q "Authorization" "$CURL_LOG" || exit 1
+                                            NTFY_URL="http://x;rm -rf /"; ! notify_send t 3 m 2>/dev/null'
+t "watch --test needs NTFY_URL"             'NTFY_URL=""; ! watch_cmd --test >/dev/null 2>&1'
+t "watch rejects an unknown option"         '! watch_cmd --frob >/dev/null 2>&1'
+t "watch --install-timer refuses without a tty or --yes" '! watch_timer install </dev/null >/dev/null 2>&1'
+t "diagnose fails when BACKUP_COPY_DIR is missing" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=/nonexistent/share; out=$(diagnose_report); [[ $? -eq 1 && "$out" == *"Backup copy folder"*"missing"* ]]'
+t "NTFY_URL in config is validated"         'printf "NTFY_URL=javascript:alert(1)\n" >> "$ENV_FILE"; load_config >/dev/null 2>&1; [[ -z "$NTFY_URL" ]]'
+t "watch is a valid command"                'out=$(bash "$SCRIPT" watch --frob 2>&1); [[ "$out" != *"Unknown command"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

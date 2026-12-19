@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.0"
+readonly VERSION="19.8.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -53,7 +53,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""; NTFY_URL=""
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -429,7 +429,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|NTFY_URL)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -466,6 +466,9 @@ KEEP_BACKUPS=7
 # Optional second location for every backup (absolute path, e.g. a mounted NAS share).
 # Each backup is copied, checksum-verified, and never overwrites an existing file.
 BACKUP_COPY_DIR=
+# Optional ntfy topic URL for the "watch" alerts, e.g. http://192.168.1.10:8080/patfixit
+# (a token, if your ntfy needs one, goes in secrets/notify.env as NTFY_TOKEN=...)
+NTFY_URL=
 # Set to show a different IP in URLs (empty = auto-detect)
 SERVER_IP_OVERRIDE=
 EOF
@@ -485,6 +488,10 @@ EOF
     if [[ -n "$BACKUP_COPY_DIR" ]] && ! [[ "$BACKUP_COPY_DIR" == /* && "$BACKUP_COPY_DIR" != *..* && "$BACKUP_COPY_DIR" =~ ^[A-Za-z0-9_./@+:-]+$ ]]; then
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
         BACKUP_COPY_DIR=""
+    fi
+    if [[ -n "$NTFY_URL" ]] && ! valid_ntfy_url "$NTFY_URL"; then
+        warn "⚠️ NTFY_URL='$NTFY_URL' must look like http://host:port/topic — alerts disabled"
+        NTFY_URL=""
     fi
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
@@ -1593,6 +1600,11 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
         if [[ -n "$(find "$BACKUP/$newest" -mmin +2880 2>/dev/null)" ]]; then diag_warn "Newest backup is more than 2 days old"; fi
     fi
     if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
+    if [[ -n "$BACKUP_COPY_DIR" ]]; then
+        if [[ ! -d "$BACKUP_COPY_DIR" || ! -w "$BACKUP_COPY_DIR" ]]; then diag_fail "Backup copy folder $BACKUP_COPY_DIR is missing or not writable — is the share mounted?"
+        elif command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$BACKUP_COPY_DIR"; then diag_warn "Backup copy folder $BACKUP_COPY_DIR isn't a mount point"
+        else diag_ok "Backup copy folder $BACKUP_COPY_DIR is available"; fi
+    fi
     for name in "$SECRETS:700" "$CREDS_FILE:600"; do
         [[ -e "${name%%:*}" ]] || continue
         mode=$(stat -c %a "${name%%:*}" 2>/dev/null)
@@ -2090,6 +2102,110 @@ proxmox_report() {  # proxmox_report [info|guests|storage|snapshots|backups]: re
     return 0
 }
 
+# ========================= WATCH: alerts on change (read-only) =========================
+valid_ntfy_url() { [[ "$1" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$ ]]; }
+
+ntfy_token() {  # prints NTFY_TOKEN from secrets/notify.env (parsed, never sourced; nothing if absent or odd)
+    local f="$SECRETS/notify.env" line v
+    [[ -r "$f" ]] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^NTFY_TOKEN=(.*)$ ]]; then
+            v=${BASH_REMATCH[1]}; v=${v#[\"\']}; v=${v%[\"\']}
+            [[ "$v" =~ ^[A-Za-z0-9_.-]+$ ]] && printf '%s' "$v"
+            return 0
+        fi
+    done < "$f"
+}
+
+notify_send() {  # notify_send TITLE PRIORITY(1-5) MESSAGE -> 0 sent, 1 failed, 2 NTFY_URL not set
+    local title=$1 prio=$2 text=$3 tok body rc=0
+    [[ -n "${NTFY_URL:-}" ]] || return 2
+    valid_ntfy_url "$NTFY_URL" || { error "❌ NTFY_URL isn't http(s)://host[:port]/topic"; return 1; }
+    [[ "$prio" =~ ^[1-5]$ ]] || prio=3
+    title=$(printf '%s' "$title" | tr -cd 'A-Za-z0-9 ._:-')
+    command -v curl >/dev/null 2>&1 || { error "❌ curl is needed to send alerts"; return 1; }
+    tok=$(ntfy_token)
+    body=$(mktemp) || return 1
+    printf '%s\n' "$text" > "$body"
+    # The token goes to curl through its config on stdin, so it never shows up in the process list
+    { printf 'header = "Title: %s"\nheader = "Priority: %s"\n' "$title" "$prio"
+      [[ -z "$tok" ]] || printf 'header = "Authorization: Bearer %s"\n' "$tok"; } \
+        | curl -fsS -m 10 -K - --data-binary "@$body" "$NTFY_URL" >/dev/null 2>&1 || rc=1
+    rm -f "$body"
+    (( rc == 0 )) || error "❌ Could not send the alert to ntfy (check NTFY_URL and the token)"
+    return $rc
+}
+
+watch_run() {  # watch_run -> runs diagnose, alerts only on NEW or RESOLVED problems; never restarts anything
+    local state out line key txt new="" resolved="" worst=3 sent_rc=0 f tmp
+    local -A cur=() old=()
+    state="$(dirname "$ENV_FILE")/watch.state"
+    out=$(diagnose_report 2>&1) || true
+    while IFS= read -r line; do
+        case "$line" in
+            "  ❌ "*|"  ⚠️ "*)
+                txt=${line#  }; key=$(printf '%s' "$txt" | tr -d '0-9')   # numbers change (GB free, restart counts); the problem doesn't
+                cur["$key"]=$txt ;;
+        esac
+    done <<< "$out"
+    if [[ -f "$state" ]]; then while IFS= read -r line; do [[ -n "$line" ]] && old["$line"]=1; done < "$state"; fi
+    for key in "${!cur[@]}"; do
+        [[ -n "${old[$key]:-}" ]] && continue
+        new+="${cur[$key]}"$'\n'
+        if [[ "${cur[$key]}" == ❌* ]]; then worst=5; elif (( worst < 4 )); then worst=4; fi
+    done
+    for key in "${!old[@]}"; do [[ -n "${cur[$key]:-}" ]] || resolved+="$key"$'\n'; done
+    if [[ -z "$new" && -z "$resolved" ]]; then info "watch: no change (${#cur[@]} open problem(s))"; return 0; fi
+    if [[ -z "${NTFY_URL:-}" ]]; then
+        [[ -z "$new" ]] || { echo "New problems:"; printf '%s' "$new" | sed 's/^/  /'; }
+        [[ -z "$resolved" ]] || { echo "Resolved:"; printf '%s' "$resolved" | sed 's/^/  /'; }
+        info "ℹ️ NTFY_URL isn't set, so nothing was sent and the state wasn't saved. Set it in $ENV_FILE to get alerts."
+        return 0
+    fi
+    if [[ -n "$new" ]]; then notify_send "PatFixIt $(hostname -s) problem" "$worst" "$new" || sent_rc=1; fi
+    if [[ -n "$resolved" ]]; then notify_send "PatFixIt $(hostname -s) resolved" 2 "Resolved (as last reported):"$'\n'"$resolved" || sent_rc=1; fi
+    (( sent_rc == 0 )) || return 1   # state stays as it was, so the next run tries again
+    tmp=$(mktemp "$state.XXXXXX") || return 1
+    for key in "${!cur[@]}"; do printf '%s\n' "$key"; done | sort > "$tmp"
+    chmod 600 "$tmp"; mv -- "$tmp" "$state"
+    log "watch: alert sent ($(printf '%s' "$new" | grep -c .) new, $(printf '%s' "$resolved" | grep -c .) resolved)"
+}
+
+watch_timer() {  # watch_timer install [--yes] | remove
+    local self cronf=/etc/cron.d/patfixit-watch line ans
+    case "${1:-}" in
+        install)
+            self=$(readlink -f "${BASH_SOURCE[0]}")
+            [[ "$self" =~ ^/[A-Za-z0-9_./@+-]+$ ]] || { error "❌ Script path '$self' has characters cron can't take safely"; return 1; }
+            line="*/15 * * * * root $self watch >> $LOG_DIR/watch.log 2>&1"
+            echo "This will write $cronf (read-only checks every 15 minutes; it never restarts anything):"
+            echo "  $line"
+            if [[ "${2:-}" != --yes ]]; then
+                [[ -t 0 ]] || { error "❌ Not interactive: re-run with --yes to confirm"; return 1; }
+                read -r -p "Write it? [y/N] " ans
+                [[ "$ans" == [yY]* ]] || { echo "Cancelled."; return 1; }
+            fi
+            printf '%s\n' "$line" > "$cronf" && chmod 644 "$cronf" || return 1
+            log "✅ Wrote $cronf" ;;
+        remove)
+            [[ -f "$cronf" ]] || { info "No watch timer installed"; return 0; }
+            rm -f "$cronf"; log "✅ Removed $cronf" ;;
+        *) error "❌ Usage: watch --install-timer [--yes] | --remove-timer"; return 1 ;;
+    esac
+}
+
+watch_cmd() {  # watch [--test | --install-timer [--yes] | --remove-timer]
+    case "${1:-}" in
+        "")               watch_run ;;
+        --test)           notify_send "PatFixIt $(hostname -s) test" 3 "Test alert from PatFixIt $VERSION"; local rc=$?
+                          (( rc != 2 )) || { error "❌ NTFY_URL isn't set in $ENV_FILE"; return 1; }
+                          return $rc ;;
+        --install-timer)  watch_timer install "${2:-}" ;;
+        --remove-timer)   watch_timer remove ;;
+        *)                error "❌ Unknown option '$1' (try: watch | watch --test | watch --install-timer | watch --remove-timer)"; return 1 ;;
+    esac
+}
+
 valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
@@ -2197,6 +2313,7 @@ Commands:
   diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
   sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+  watch [--test|--install-timer|--remove-timer]  Alert (ntfy) when a problem appears or clears; read-only
   proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
   unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
   logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
@@ -2224,7 +2341,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|watch) ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -2262,6 +2379,7 @@ main() {
         logs)       need_docker; app_logs "$@" ;;
         sysinfo)    sysinfo_report ;;
         proxmox)    proxmox_report "$@" ;;
+        watch)      watch_cmd "$@" ;;
         nettest)    nettest_run "$@" ;;
         unused)     need_docker; unused_report ;;
         cleanup)    need_docker
