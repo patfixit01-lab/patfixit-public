@@ -10,6 +10,7 @@
 - **`JOURNAL_MAX`** (default `500M`, in `config/patfixit.env`): host setup caps the systemd journal in `/etc/systemd/journald.conf.d/patfixit.conf`. A crash-looping app had grown it to about 800 MB. Empty = leave journald alone. Existing installs get the cap the next time they deploy.
 - **`DOCKER_STORE`** (default `classic`): Docker 29 uses the containerd image store on new installs, which keeps a compressed copy of every image as well. On a host with no images or containers yet, PatFixIt sets `"containerd-snapshotter": false` in `/etc/docker/daemon.json`, restarts Docker and checks the result; if the switch doesn't take, the file is restored. An existing `daemon.json` with settings is never edited. Hosts that already have images are **never switched** (that would hide them); `diagnose` reports the extra space instead. `DOCKER_STORE=default` keeps Docker's choice.
 - `docs/TROUBLESHOOTING.md` has a **Disk space** section.
+- **README requirements rewritten**: CPU row (AVX), RAM corrected to 8 GB for the full stack with Immich (4 GB wasn't enough), and a per-preset table of disk and RAM needs.
 
 ### Not tested
 - The image store switch was tested with stubbed Docker commands, not on a real fresh Docker 29 host. Docker's docs show only the key that turns the containerd store on; setting it to `false` follows from that and is verified at runtime, with automatic undo.
