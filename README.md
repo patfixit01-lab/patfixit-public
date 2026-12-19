@@ -24,10 +24,24 @@
 
 | | Minimum | Recommended |
 |---|---|---|
-| OS | Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS/RHEL, Arch | Ubuntu 22.04+/Debian 12+ |
-| RAM | 2 GB (a few apps) | 4 GB+ (full stack) |
-| Disk | 10 GB free (a few apps) | 40 GB+ free (full stack: ~32 GB of images) |
+| OS | Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS/RHEL, Arch | Ubuntu 22.04+ / Debian 12+ |
+| CPU | 64-bit x86 or ARM (Raspberry Pi 4/5) | x86 with AVX (on a Proxmox VM: CPU type `host`) |
+| RAM | 2 GB (Essentials) | 8 GB (full stack with Immich) |
+| Disk | 10 GB free | Depends on what you deploy (below), plus room for your files |
 | Access | `sudo` / root | |
+
+**Plan by preset** (approximate, measured on x86; your photos, media and documents come on top):
+
+| Quick Deploy preset | Apps | Images on disk | Free disk to start | RAM |
+|---|---|---|---|---|
+| Essentials | Homarr, Portainer, FileRise, Vaultwarden, Uptime Kuma | ~4 GB | 15 GB | 2 GB |
+| Media | Homarr, Jellyfin, Navidrome, Immich (+ its database, Redis, ML) | ~10 GB | 20 GB | 6 GB (Immich ML needs ~2 GB) |
+| Complete | every core app | ~32 GB | 40 GB+ | 8 GB |
+
+- Deploys stop before any app when less than **10 GB** is free, so a run never fills the disk. See [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space).
+- On Docker 29+ installs, PatFixIt uses the classic image store on a new host (`DOCKER_STORE=classic`). Docker's default containerd store keeps an extra compressed copy of every image and needs noticeably more disk than the table shows.
+- Under 8 GB of RAM, skip what you don't use rather than running everything: Immich's ML, Paperless, Home Assistant, Activepieces and Nextcloud are the largest. With less RAM, keep swap enabled.
+- MongoDB 5+ needs AVX (x86) or ARMv8.2; without it PatFixIt falls back to `mongo:4.4` ([details](#apps-that-need-extra-setup)).
 
 Docker and Docker Compose are installed automatically if missing.
 
@@ -143,7 +157,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 ```
 ~/patfixit/
 ├── data/<app>/            # each app's docker-compose.yml + persistent data
-├── config/patfixit.env    # your settings (timezone, bind address, memory limit…)
+├── config/patfixit.env    # your settings (timezone, bind address, memory limit, DOCKER_STORE, JOURNAL_MAX…)
 ├── config/apps.map        # deployed apps and their ports
 ├── secrets/credentials.env# generated passwords (root-only)
 ├── backups/               # backup archives (root-only)
@@ -228,7 +242,7 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | Problem | What to do |
 |---|---|
 | An app "keeps crashing" | Read the log lines shown, or `sudo ./patfixit.sh logs <app>`. `sudo ./patfixit.sh diagnose` flags restart loops. Full log: `~/patfixit/logs/patfixit.log` |
-| "Only N GB free" | Deploying needs 10 GB. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup` |
+| "Only N GB free" / "Stopped before …" | Deploying needs 10 GB free, checked before every app. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup`. More in [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space) |
 | `verify-backup`: "Checksum MISMATCH" | The archive changed after it was made (disk error, partial copy, tampering). Use another backup; don't restore this one |
 | `update` says an app was rolled back | The new upstream image failed to start. The app runs its previous image. See `sudo docker logs patfixit_<app>` and try again later |
 | Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
