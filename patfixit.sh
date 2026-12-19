@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.6.0"
+readonly VERSION="19.7.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -2043,11 +2043,50 @@ sysinfo_report() {  # read-only host overview; every optional tool is checked fi
         echo "  Listening ports (TCP/UDP):"
         ss -H -tuln 2>/dev/null | awk '{print "    " $1, $5}' | sort -u | head -n 40
     else sysinfo_line "Listening:" "not available (ss)"; fi
+    if have smartctl && have lsblk; then
+        local dev health
+        while read -r dev; do
+            [[ "$dev" =~ ^[a-z0-9]+$ ]] || continue
+            health=$(smartctl -H "/dev/$dev" 2>&1 | grep -iE 'overall-health|SMART Health Status' | head -n1)
+            if [[ -n "$health" ]]; then sysinfo_line "SMART $dev:" "${health##*: }"
+            else sysinfo_line "SMART $dev:" "no result (needs root, or no SMART support)"; fi
+        done < <(lsblk -dno NAME,TYPE 2>/dev/null | awk '$2 == "disk" {print $1}')
+    else sysinfo_line "SMART:" "not available (smartctl)"; fi
     echo "${BOLD}Services${NC}"
     if have systemctl && [[ -d /run/systemd/system ]]; then
         out=$(systemctl --failed --no-legend --plain 2>/dev/null)
         if [[ -n "$out" ]]; then echo "  Failed units:"; printf '    %s\n' "${out//$'\n'/$'\n'    }"; else sysinfo_line "Failed units:" "none"; fi
     else sysinfo_line "systemd:" "not available"; fi
+    return 0
+}
+
+proxmox_report() {  # proxmox_report [info|guests|storage|snapshots|backups]: read-only; needs a Proxmox VE host
+    local what=${1:-info} node id
+    case "$what" in info|guests|storage|snapshots|backups) ;; *) error "❌ Unknown proxmox view '$what' (info|guests|storage|snapshots|backups)"; return 1 ;; esac
+    if ! have pvesh; then error "❌ Not a Proxmox VE host (pvesh not found). This command is optional and read-only."; return 1; fi
+    node=$(hostname -s 2>/dev/null); valid_host "$node" || { error "❌ Can't determine a valid node name"; return 1; }
+    case "$what" in
+        info)
+            echo "${BOLD}Proxmox${NC}"
+            have pveversion && sysinfo_line "Version:" "$(pveversion 2>&1 | head -n1)"
+            sysinfo_line "Node:" "$node"
+            pvesh get "/nodes/$node/status" --output-format text 2>&1 | head -n 30 ;;
+        guests)
+            echo "${BOLD}VMs${NC}";  have qm && qm list 2>&1 || echo "  qm not available"
+            echo "${BOLD}Containers${NC}"; have pct && pct list 2>&1 || echo "  pct not available" ;;
+        storage)
+            echo "${BOLD}Storage${NC}"; have pvesm && pvesm status 2>&1 || echo "  pvesm not available"
+            echo "${BOLD}Thin pools${NC}"
+            if have lvs; then lvs --noheadings -o vg_name,lv_name,lv_size,data_percent,metadata_percent --select 'lv_attr =~ ^t' 2>&1 || true
+            else echo "  lvs not available"; fi ;;
+        snapshots)
+            echo "${BOLD}Snapshots${NC}"
+            if have qm; then while read -r id; do [[ "$id" =~ ^[0-9]+$ ]] || continue; echo "  VM $id:"; qm listsnapshot "$id" 2>&1 | sed 's/^/    /'; done < <(qm list 2>/dev/null | awk 'NR > 1 {print $1}'); fi
+            if have pct; then while read -r id; do [[ "$id" =~ ^[0-9]+$ ]] || continue; echo "  CT $id:"; pct listsnapshot "$id" 2>&1 | sed 's/^/    /'; done < <(pct list 2>/dev/null | awk 'NR > 1 {print $1}'); fi ;;
+        backups)
+            echo "${BOLD}Backup jobs${NC}";  pvesh get /cluster/backup --output-format text 2>&1 | head -n 40
+            echo "${BOLD}Recent backup tasks${NC}"; pvesh get "/nodes/$node/tasks" --typefilter vzdump --limit 10 --output-format text 2>&1 | head -n 30 ;;
+    esac
     return 0
 }
 
@@ -2158,6 +2197,7 @@ Commands:
   diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
   sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+  proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
   unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
   logs <app> [N] [--all]  Last N log lines (default 100) of an app; --all adds its helper containers
   version              Print version
@@ -2184,7 +2224,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|unused) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused) ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -2221,6 +2261,7 @@ main() {
         diagnose)   diagnose_report ;;
         logs)       need_docker; app_logs "$@" ;;
         sysinfo)    sysinfo_report ;;
+        proxmox)    proxmox_report "$@" ;;
         nettest)    nettest_run "$@" ;;
         unused)     need_docker; unused_report ;;
         cleanup)    need_docker

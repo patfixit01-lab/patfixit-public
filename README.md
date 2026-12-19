@@ -59,6 +59,7 @@ sudo ./patfixit.sh health               # exit code 1 = app down or disk low
 sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
 sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, uptime, load, memory, disk, network, ports, failed services
 sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
+sudo ./patfixit.sh proxmox guests          # Proxmox VE host only, read-only: info | guests | storage | snapshots | backups
 sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz

@@ -1,5 +1,14 @@
 # Changelog
 
+## 19.7.0
+
+### Added
+- **`proxmox [info|guests|storage|snapshots|backups]`**: a read-only view for a Proxmox VE host: version and node status, VM and container lists, storage and LVM thin-pool usage, snapshot inventory, backup jobs and the last vzdump tasks. It only calls list/status commands (`pvesh get`, `qm list`, `qm listsnapshot`, `pct list`, `pct listsnapshot`, `pvesm status`, `lvs`). On a host without `pvesh` it says so and exits 1; nothing else in PatFixIt depends on Proxmox.
+- **`sysinfo`** now shows each disk's SMART overall health when `smartctl` and `lsblk` are installed (usually needs root); otherwise it says "not available".
+
+### Not tested
+- The Proxmox command was tested against stub commands that check which verbs are called, not on a real Proxmox host. Try `proxmox info` and `proxmox guests` on yours first.
+
 ## 19.6.0
 
 ### Added

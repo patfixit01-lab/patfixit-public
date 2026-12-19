@@ -287,5 +287,14 @@ t "sysinfo, nettest, unused are valid commands" 'out=$(bash "$SCRIPT" help); [[ 
 t "unknown command exits non-zero"        '! bash "$SCRIPT" frobnicate'
 t "deploy typo stops before host setup"    'out=$(bash "$SCRIPT" deploy jellyfim 2>&1); [[ $? -eq 1 && "$out" == *"Unknown app"* && "$out" != *Disk* ]]'
 
+# --- 19.7.0: proxmox (read-only), SMART in sysinfo. Validated with stub commands only, not on a real Proxmox host.
+t "proxmox refuses on a non-Proxmox host"  'mkdir -p "$TMP/p0"; ln -sf "$(command -v hostname)" "$TMP/p0/hostname"; out=$(PATH="$TMP/p0" proxmox_report 2>&1); [[ $? -eq 1 && "$out" == *"Not a Proxmox"* ]]'
+t "proxmox rejects an unknown view"        '! proxmox_report frob >/dev/null 2>&1'
+t "proxmox views only call read-only verbs" 'mkdir -p "$TMP/p1"; for c in pvesh qm pct pvesm pveversion lvs; do printf "#!/bin/sh\necho \"$c \$*\" >> \"$TMP/pve.log\"\n[ \"$c\" = qm ] && [ \"\$1\" = list ] && printf \"VMID NAME\\n100 web\\n\"\nexit 0\n" > "$TMP/p1/$c"; chmod +x "$TMP/p1/$c"; done
+                                            : > "$TMP/pve.log"; for v in info guests storage snapshots backups; do PATH="$TMP/p1:$PATH" proxmox_report $v >/dev/null 2>&1 || exit 1; done
+                                            grep -q "qm listsnapshot 100" "$TMP/pve.log" && grep -q "pvesh get /cluster/backup" "$TMP/pve.log" && ! grep -qE "^(qm|pct) (start|stop|shutdown|destroy|snapshot|rollback|delete|create|set)|^pvesh (create|set|delete)" "$TMP/pve.log"'
+t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/bin/sh\necho \"sda disk\"\n" > "$TMP/s1/lsblk"; printf "#!/bin/sh\necho \"SMART overall-health self-assessment test result: PASSED\"\n" > "$TMP/s1/smartctl"; chmod +x "$TMP/s1/"*
+                                            out=$(PATH="$TMP/s1:$PATH" sysinfo_report 2>&1); [[ "$out" == *"SMART sda:"*"PASSED"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
