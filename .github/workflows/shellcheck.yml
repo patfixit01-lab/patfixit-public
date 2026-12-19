@@ -122,6 +122,13 @@ jobs:
           grep -q "it-tools: running" <<< "$out"
           grep -q "Newest backup .*checksum matches" <<< "$out"
           out=$($PF ./patfixit.sh logs it-tools 5); [[ -n "$out" ]]
+          # update --check only reports: exit 0 (current) or 10 (newer images exist) are both fine, anything else is a bug
+          rc=0; out=$($PF ./patfixit.sh update --check) || rc=$?
+          printf '%s\n' "$out"
+          [[ $rc -eq 0 || $rc -eq 10 ]]
+          grep -q "patfixit_it-tools" <<< "$out"
+          # watch without NTFY_URL prints and sends nothing
+          $PF ./patfixit.sh watch
           $PF ./patfixit.sh inventory --tsv | awk -F'\t' 'NR == 1 && $9 == "version" && $10 == "image_id" {h = 1} $1 == "patfixit_postgres" && $10 ~ /^[0-9a-f]{12}$/ {p = 1} END {exit !(h && p)}'
           $PF ./patfixit.sh inventory --tsv | awk -F'\t' '$1 == "patfixit_postgres" && $7 == "yes" {found = 1} END {exit !found}'
           before=$(sudo docker ps -aq | sort)

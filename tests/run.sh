@@ -16,6 +16,9 @@ case "$*" in
     "compose version"*) exit 0 ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
+    "buildx version"*) [[ "${FAKE_NOBUILDX:-}" == 1 ]] && exit 1; exit 0 ;;
+    "buildx imagetools inspect"*) [[ -n "${FAKE_REMOTE_DIGEST:-}" ]] && echo "$FAKE_REMOTE_DIGEST"; exit 0 ;;
+    "image inspect -f {{range .RepoDigests}}"*) [[ -n "${FAKE_LOCAL_DIGEST:-}" ]] && echo "docker.io/x/y@$FAKE_LOCAL_DIGEST"; exit 0 ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
 esac
@@ -333,6 +336,16 @@ t "watch --install-timer refuses without a tty or --yes" '! watch_timer install 
 t "diagnose fails when BACKUP_COPY_DIR is missing" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=/nonexistent/share; out=$(diagnose_report); [[ $? -eq 1 && "$out" == *"Backup copy folder"*"missing"* ]]'
 t "NTFY_URL in config is validated"         'printf "NTFY_URL=javascript:alert(1)\n" >> "$ENV_FILE"; load_config >/dev/null 2>&1; [[ -z "$NTFY_URL" ]]'
 t "watch is a valid command"                'out=$(bash "$SCRIPT" watch --frob 2>&1); [[ "$out" != *"Unknown command"* ]]'
+
+# --- update --check (digest compare, report only)
+UC='app_containers() { echo "patfixit_ntfy|binwiederhier/ntfy:latest|sha256:img"; }; deploy_many ntfy >/dev/null 2>&1; : > "$FAKE_LOG"'
+t "update --check exits 0 when current"    "$UC"'; FAKE_REMOTE_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1'
+t "update --check exits 10 when newer"     "$UC"'; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1; [[ $? -eq 10 ]]'
+t "update --check treats no answer as unknown, not an update" "$UC"'; out=$(FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check 2>&1); rc=$?; [[ $rc -eq 0 && "$out" == *"registry didn"* ]]'
+t "update --check needs buildx"            "$UC"'; ! FAKE_NOBUILDX=1 update_check >/dev/null 2>&1'
+t "update --check pulls and restarts nothing" "$UC"'; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check >/dev/null 2>&1; ! grep -qE "docker (pull|rm|stop|kill|restart|start|run|tag|image prune|compose)" "$FAKE_LOG"'
+t "update --check --notify posts to ntfy"  "$UC"'; export CURL_LOG="$TMP/curl.log" PATH="$TMP/cbin:$PATH"; : > "$CURL_LOG"; NTFY_URL=http://192.0.2.5:8080/p; FAKE_REMOTE_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb FAKE_LOCAL_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa update_check --notify >/dev/null 2>&1; grep -q "patfixit_ntfy" "$CURL_LOG"'
+t "update --check rejects an unknown option" "$UC"'; ! update_check --frob >/dev/null 2>&1'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -64,6 +64,7 @@ sudo ./patfixit.sh proxmox guests          # Proxmox VE host only, read-only: in
 sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
+sudo ./patfixit.sh update --check      # report newer images only (exit 10 = updates available); --notify sends the ntfy alert
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
 sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove

@@ -1033,6 +1033,41 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     rollback_app_images "$name" "${saved[@]}"
 }
 
+update_check() {  # update_check [--notify] -> 0 all current, 10 updates available, 1 can't check. Pulls and restarts nothing
+    local notify=false name s cname ref img ld rd line avail=() unknown=() cur=0 saved
+    case "${1:-}" in "") ;; --notify) notify=true ;; *) error "❌ Unknown option '$1' (try: update --check [--notify])"; return 1 ;; esac
+    docker buildx version >/dev/null 2>&1 || { error "❌ 'docker buildx' is needed to read registry digests (apt install docker-buildx-plugin)"; return 1; }
+    echo "Update check — $(hostname) — $(date '+%F %T')   (nothing is pulled or restarted)"
+    for name in $(deployed_apps); do
+        mapfile -t saved < <(app_containers "$name")
+        for s in "${saved[@]}"; do
+            [[ -n "$s" ]] || continue
+            IFS='|' read -r cname ref img <<< "$s"
+            ld=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img" 2>/dev/null)
+            rd=$(timeout 30 docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$ref" 2>/dev/null | head -n1)
+            if [[ ! "$rd" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                printf '  ?  %-26s %s (registry didn'"'"'t answer)\n' "$cname" "$ref"; unknown+=("$cname"); continue
+            fi
+            if [[ -z "$ld" ]]; then
+                printf '  ?  %-26s %s (no registry digest locally: built here?)\n' "$cname" "$ref"; unknown+=("$cname"); continue
+            fi
+            if grep -q "@$rd\$" <<< "$ld"; then
+                printf '  =  %-26s %s\n' "$cname" "$ref"; cur=$((cur + 1))
+            else
+                printf '  ↑  %-26s %s (newer image available)\n' "$cname" "$ref"; avail+=("$cname")
+            fi
+        done
+    done
+    echo
+    echo "$cur up to date, ${#avail[@]} with updates, ${#unknown[@]} unknown. To update: sudo $0 update"
+    if [[ "$notify" == true && ${#avail[@]} -gt 0 ]]; then
+        notify_send "PatFixIt $(hostname -s) updates" 3 "Newer images available for: ${avail[*]}" || line=failed
+        [[ "${line:-}" != failed ]] || warn "⚠️ Could not send the update notice (is NTFY_URL set?)"
+    fi
+    (( ${#avail[@]} == 0 )) || return 10
+    return 0
+}
+
 update_containers() {  # one app at a time: pull, recreate, watch, roll back on failure
     local name rc ok=0 rolled=() still_down=() skipped=()
     log "🔄 Updating apps one at a time. A failed update is rolled back to the previous image."
@@ -2306,7 +2341,7 @@ Commands:
                        Check a backup: checksum, contents, database dumps (default: newest);
                        --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
-  update               Update apps one at a time; a failing update is rolled back
+  update [--check]     Update apps one at a time (a failing update is rolled back); --check only reports newer images (exit 10 = updates available; --notify sends ntfy)
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health               Run a health check (exit code 1 = app down or disk low)
@@ -2372,7 +2407,8 @@ main() {
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;
-        update)     need_docker; update_containers ;;
+        update)     need_docker
+                    if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else update_containers; fi ;;
         health)     need_docker; health_report ;;
         inventory)  need_docker; inventory_report "$@" ;;
         diagnose)   diagnose_report ;;
