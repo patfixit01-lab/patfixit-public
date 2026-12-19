@@ -208,6 +208,12 @@ jobs:
           $PF PATFIXIT_CONFIRM=DELETE ./patfixit.sh migrate-store --cleanup
           after=$(sudo du -sk /var/lib/containerd | cut -f1)
           echo "/var/lib/containerd: $((before / 1024))MB -> $((after / 1024))MB"
+          echo "--- what is left in /var/lib/containerd"
+          sudo du -sh /var/lib/containerd/* 2>/dev/null | sort -rh | head
+          sudo du -sh /var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/* 2>/dev/null | sort -rh | head -5
+          for ns in $(sudo ctr namespaces ls -q); do
+            echo "ns $ns: images=$(sudo ctr -n "$ns" images ls -q | wc -l) snapshots=$(sudo ctr -n "$ns" snapshots ls | tail -n +2 | wc -l) content=$(sudo ctr -n "$ns" content ls -q | wc -l) leases=$(sudo ctr -n "$ns" leases ls -q | wc -l) containers=$(sudo ctr -n "$ns" containers ls -q | wc -l)"
+          done
           [[ $after -lt $before ]]
           [[ -z "$(sudo ctr -n moby images ls -q)" ]]
           $PF tools/release.sh verify
