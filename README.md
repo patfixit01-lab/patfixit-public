@@ -39,7 +39,7 @@
 | Complete | every core app | ~32 GB | 40 GB+ | 8 GB |
 
 - Deploys stop before any app when less than **10 GB** is free, so a run never fills the disk. See [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space).
-- On Docker 29+ installs, PatFixIt uses the classic image store on a new host (`DOCKER_STORE=classic`). Docker's default containerd store keeps an extra compressed copy of every image and needs noticeably more disk than the table shows.
+- On Docker 29+ installs, PatFixIt uses the classic image store on a new host (`DOCKER_STORE=classic`). Docker's default containerd store keeps an extra compressed copy of every image and needs noticeably more disk than the table shows. A host that already has apps can move with `sudo ./patfixit.sh migrate-store` ([how it works](docs/TROUBLESHOOTING.md#disk-space)).
 - Under 8 GB of RAM, skip what you don't use rather than running everything: Immich's ML, Paperless, Home Assistant, Activepieces and Nextcloud are the largest. With less RAM, keep swap enabled.
 - MongoDB 5+ needs AVX (x86) or ARMv8.2; without it PatFixIt falls back to `mongo:4.4` ([details](#apps-that-need-extra-setup)).
 
@@ -75,6 +75,7 @@ sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, u
 sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
 sudo ./patfixit.sh proxmox guests          # Proxmox VE host only, read-only: info | guests | storage | snapshots | backups
 sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
+sudo ./patfixit.sh migrate-store        # move Docker to the classic image store (less disk); --cleanup deletes the old copies
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail

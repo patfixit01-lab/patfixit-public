@@ -335,5 +335,38 @@ t "classic host changes nothing"           "$S"'docker_store_type() { echo class
 t "store type: containerd snapshotter"     'docker() { echo "overlayfs [[\"driver-type\",\"io.containerd.snapshotter.v1\"]]"; }; [[ $(docker_store_type) == containerd ]]'
 t "store type: overlay2 is classic"        'docker() { echo "overlay2 [[\"Backing Filesystem\",\"extfs\"]]"; }; [[ $(docker_store_type) == classic ]]'
 
+# --- 19.7.4: migrate-store (containerd -> classic image store on a host that already has apps)
+# M: a fake host on the containerd store. Restarting Docker flips the store when daemon.json turns it off.
+M='DOCKER_DAEMON_JSON="$BASE/daemon.json"; export STORE="$BASE/store"; echo containerd > "$STORE"
+   docker_store_type() { cat "$STORE"; }
+   restart_docker() { echo r >> "$BASE/restarts"; if grep -q "\"containerd-snapshotter\": *false" "$DOCKER_DAEMON_JSON" 2>/dev/null; then echo classic > "$STORE"; else echo containerd > "$STORE"; fi; }
+   foreign_containers() { :; }; docker_has_content() { return 1; }; migrate_need_gb() { echo 12; }; free_gb_at() { echo 50; }
+   backup_now() { echo b >> "$BASE/backups.log"; }; deploy_many() { echo "$*" >> "$BASE/deployed"; }; drop_classic_content() { echo d >> "$BASE/dropped"; }
+   echo "ntfy 8087" > "$APPS_FILE"; echo "dozzle 8888" >> "$APPS_FILE"; export PATFIXIT_CONFIRM=MIGRATE; '
+t "migrate: classic store has nothing to do" "$M"'echo classic > "$STORE"; out=$(migrate_store 2>&1) && [[ "$out" == *"already uses the classic"* && ! -e "$BASE/backups.log" ]]'
+t "migrate: unknown store fails"           "$M"'echo unknown > "$STORE"; ! migrate_store >/dev/null 2>&1 && [[ ! -e "$BASE/backups.log" ]]'
+t "migrate: refuses with foreign containers" "$M"'foreign_containers() { echo gitlab; }; ! out=$(migrate_store 2>&1) && [[ "$out" == *gitlab* && ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/backups.log" ]]'
+t "migrate: refuses without the space"     "$M"'free_gb_at() { echo 8; }; ! out=$(migrate_store 2>&1) && [[ "$out" == *"12GB"* && ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/backups.log" ]]'
+t "migrate: needs the typed confirmation"  "$M"'PATFIXIT_CONFIRM=yes; ! out=$(migrate_store 2>&1) && [[ "$out" == *"PATFIXIT_CONFIRM=MIGRATE"* && ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/backups.log" ]]'
+t "migrate: failed backup changes nothing" "$M"'backup_now() { return 1; }; ! migrate_store >/dev/null 2>&1 && [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/restarts" ]]'
+t "migrate: switches and redeploys every app" "$M"'migrate_store >/dev/null 2>&1 && [[ $(cat "$STORE") == classic && "$(cat "$BASE/deployed")" == "ntfy dozzle" && -f "$CFG/store-migrated" && -s "$BASE/backups.log" ]]'
+t "migrate: failed redeploy switches back" "$M"'deploy_many() { return 1; }; ! out=$(migrate_store 2>&1) && [[ $(cat "$STORE") == containerd && ! -e "$DOCKER_DAEMON_JSON" && -s "$BASE/dropped" && ! -e "$CFG/store-migrated" && "$out" == *"switched back"* ]]'
+t "migrate: switch that does not take is undone" "$M"'restart_docker() { echo r >> "$BASE/restarts"; }; ! migrate_store >/dev/null 2>&1 && [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/deployed" && $(cat "$STORE") == containerd ]]'
+t "migrate: old classic images -> no mixing" "$M"'docker_has_content() { [[ $(cat "$STORE") == classic ]]; }; ! migrate_store >/dev/null 2>&1 && [[ ! -e "$DOCKER_DAEMON_JSON" && ! -e "$BASE/deployed" && $(cat "$STORE") == containerd ]]'
+t "migrate: keeps other daemon.json settings" "$M"'command -v jq >/dev/null || exit 0; echo "{\"log-driver\": \"local\"}" > "$DOCKER_DAEMON_JSON"
+                                            migrate_store >/dev/null 2>&1 && jq -e ".\"log-driver\" == \"local\" and .features.\"containerd-snapshotter\" == false" "$DOCKER_DAEMON_JSON" >/dev/null && [[ "$(cat "$DOCKER_DAEMON_JSON.before-migrate-store")" == "{\"log-driver\": \"local\"}" ]]'
+t "migrate: rollback restores daemon.json" "$M"'command -v jq >/dev/null || exit 0; echo "{\"log-driver\": \"local\"}" > "$DOCKER_DAEMON_JSON"; deploy_many() { return 1; }
+                                            ! migrate_store >/dev/null 2>&1 && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "{\"log-driver\": \"local\"}" ]]'
+t "migrate: settings without jq -> refuses" "$M"'have_jq() { return 1; }; echo "{\"log-driver\": \"local\"}" > "$DOCKER_DAEMON_JSON"; ! out=$(migrate_store 2>&1) && [[ "$out" == *jq* && ! -e "$BASE/backups.log" ]]'
+# C: the old containerd copies after a migration. ctr is a stub that logs its calls.
+C='mkdir -p "$BASE/bin"; printf "#!/bin/sh\necho \"ctr \$*\" >> \"$BASE/ctr.log\"\ncase \"\$*\" in *\"images ls -q\"*) [ -e \"$BASE/gone\" ] || echo docker.io/library/a:1 ;; *\"images rm\"*) touch \"$BASE/gone\" ;; esac\nexit 0\n" > "$BASE/bin/ctr"; chmod +x "$BASE/bin/ctr"
+   PATH="$BASE/bin:$PATH"; docker_store_type() { echo classic; }; store_sizes_kb() { echo "1048576 524288"; }; touch "$CFG/store-migrated"; export PATFIXIT_CONFIRM=DELETE; '
+t "cleanup: needs a finished migration"    "$C"'rm -f "$CFG/store-migrated"; ! migrate_cleanup >/dev/null 2>&1 && [[ ! -e "$BASE/ctr.log" ]]'
+t "cleanup: refuses on the containerd store" "$C"'docker_store_type() { echo containerd; }; ! migrate_cleanup >/dev/null 2>&1 && [[ ! -e "$BASE/ctr.log" ]]'
+t "cleanup: needs the typed confirmation"  "$C"'PATFIXIT_CONFIRM=MIGRATE; ! migrate_cleanup >/dev/null 2>&1 && ! grep -q " rm" "$BASE/ctr.log"'
+t "cleanup: removes only the old copies"   "$C"'migrate_cleanup >/dev/null 2>&1 && grep -q "ctr -n moby images rm docker.io/library/a:1" "$BASE/ctr.log" && ! grep -v -- "-n moby" "$BASE/ctr.log" | grep -q . && [[ ! -e "$CFG/store-migrated" ]]'
+t "typed confirmation: wrong word refuses" 'NON_INTERACTIVE=true; PATFIXIT_CONFIRM=migrate; ! ask_word MIGRATE "Go?" >/dev/null 2>&1'
+t "migrate-store is a known command"       'out=$(bash "$SCRIPT" migrate-stor 2>&1); [[ "$out" == *"Unknown command"* ]] && bash "$SCRIPT" help | grep -q "migrate-store"'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
