@@ -183,7 +183,7 @@ jobs:
           sudo cat /etc/docker/daemon.json 2>/dev/null || echo "(no daemon.json)"
           df -h /var/lib
           $PF ./patfixit.sh deploy it-tools uptime-kuma
-          if ! sudo docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; then
+          if ! grep -q io.containerd.snapshotter <<< "$(sudo docker info --format '{{json .DriverStatus}}')"; then
             echo "::notice::This runner isn't on the containerd image store; migrate-store has nothing to do"
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
@@ -191,7 +191,7 @@ jobs:
         if: env.SKIP != '1'
         run: |
           if $PF ./patfixit.sh migrate-store; then echo "should have refused"; exit 1; fi
-          sudo docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter
+          grep -q io.containerd.snapshotter <<< "$(sudo docker info --format '{{json .DriverStatus}}')"
       - name: Migrate to the classic store
         if: env.SKIP != '1'
         run: |
@@ -252,10 +252,108 @@ jobs:
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 40 "$c" 2>&1; done
 
+  deploy-security:
+    # Wazuh, Watchtower and cAdvisor (changed in 19.8.0) and alerts through a real ntfy, on a real Docker runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [lint-and-test, compose-validate]
+    env:
+      PF: sudo env PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=60 NON_INTERACTIVE=true VERIFY_TIMEOUT=240
+      CFG: /opt/patfixit-ci/config
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Deploy Wazuh, Watchtower, cAdvisor and ntfy
+        run: $PF ./patfixit.sh deploy wazuh watchtower cadvisor ntfy
+      - name: Wazuh manager daemons are running
+        run: |
+          for _ in $(seq 1 36); do
+            out=$(sudo docker exec patfixit_wazuh /var/ossec/bin/wazuh-control status 2>/dev/null || true)
+            if grep -q "wazuh-remoted is running" <<< "$out" && grep -q "wazuh-authd is running" <<< "$out"; then echo "$out"; exit 0; fi
+            sleep 5
+          done
+          echo "$out"; exit 1
+      - name: Agent ports are published on the host
+        run: |
+          sudo ss -ltn | grep -E ':1514 |:1515 '
+          [[ $(sudo ss -ltn | grep -cE ':(1514|1515) ') -ge 2 ]]
+          sudo ss -ltn | grep -E '127\.0\.0\.1:55000 '
+      - name: A real agent enrolls (1515) and reports (1514) through the published ports
+        run: |
+          tag=$(grep -oE 'wazuh/wazuh-manager:[0-9.]+' patfixit.sh | cut -d: -f2)
+          sudo docker run -d --name ci-wazuh-agent --network host \
+            -e WAZUH_MANAGER_SERVER=127.0.0.1 -e WAZUH_AGENT_NAME=ci-agent "wazuh/wazuh-agent:$tag"
+          for _ in $(seq 1 36); do
+            out=$(sudo docker exec patfixit_wazuh /var/ossec/bin/agent_control -l 2>/dev/null || true)
+            if grep -q "ci-agent.*Active" <<< "$out"; then echo "$out"; exit 0; fi
+            sleep 5
+          done
+          echo "$out"; sudo docker logs --tail 40 ci-wazuh-agent; exit 1
+      - name: Agent keys survive a remove and redeploy
+        run: |
+          $PF ./patfixit.sh remove wazuh
+          sudo test -s /opt/patfixit-ci/data/wazuh/etc/client.keys
+          $PF ./patfixit.sh deploy wazuh
+          for _ in $(seq 1 36); do
+            out=$(sudo docker exec patfixit_wazuh /var/ossec/bin/agent_control -l 2>/dev/null || true)
+            if grep -q "ci-agent.*Active" <<< "$out"; then echo "$out"; exit 0; fi
+            sleep 5
+          done
+          echo "$out"; exit 1
+      - name: Wazuh API accepts the generated password (default one replaced)
+        run: |
+          pw=$(sudo grep -m1 '^WAZUH_API_PASSWORD=' /opt/patfixit-ci/secrets/credentials.env | cut -d= -f2-)
+          for _ in $(seq 1 24); do
+            resp=$(curl -fsSk -u "wazuh-wui:$pw" -X POST https://127.0.0.1:55000/security/user/authenticate || true)
+            if grep -q '"token"' <<< "$resp"; then
+              code=$(curl -sk -o /dev/null -w '%{http_code}' -u 'wazuh-wui:MyS3cr37P450r.*-' -X POST https://127.0.0.1:55000/security/user/authenticate)
+              [[ "$code" == 401 ]] && { echo "API ok, default password refused"; exit 0; }
+              echo "Default password still works (HTTP $code)"; exit 1
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Watchtower runs on this Docker (no API version error)
+        run: |
+          sleep 10
+          [[ "$(sudo docker inspect -f '{{.State.Status}}' patfixit_watchtower)" == running ]]
+          logs=$(sudo docker logs patfixit_watchtower 2>&1)
+          if grep -qi "too old" <<< "$logs"; then echo "$logs"; exit 1; fi
+      - name: cAdvisor answers
+        run: |
+          port=$(awk '$1 == "cadvisor" {print $2}' "$CFG/apps.map")
+          curl -fsS --retry 12 --retry-delay 5 --retry-connrefused "http://127.0.0.1:$port/healthz"
+      - name: Alerts reach ntfy (notify-test, health --notify, all clear)
+        run: |
+          port=$(awk '$1 == "ntfy" {print $2}' "$CFG/apps.map")
+          echo "NOTIFY_URL=http://127.0.0.1:$port/patfixit-ci" | sudo tee -a "$CFG/patfixit.env"
+          sleep 5
+          $PF ./patfixit.sh notify-test
+          $PF ./patfixit.sh health --notify
+          sudo docker stop patfixit_cadvisor
+          if $PF ./patfixit.sh health --notify; then echo "health --notify should report the stopped app"; exit 1; fi
+          sudo docker start patfixit_cadvisor; sleep 5
+          $PF ./patfixit.sh health --notify
+          got=$(curl -fsS "http://127.0.0.1:$port/patfixit-ci/json?poll=1")
+          echo "$got"
+          grep -q '"title":"PatFixIt [^"]*: test"' <<< "$got"
+          grep -q 'cadvisor is exited' <<< "$got"
+          grep -q '"title":"PatFixIt [^"]*: all clear"' <<< "$got"
+          [[ $(grep -c '"event":"message"' <<< "$got") -eq 3 ]]
+      - name: Scheduled health check installs and runs
+        run: |
+          $PF ./patfixit.sh health --schedule 15
+          grep -q '^\*/15 ' /etc/cron.d/patfixit-health
+          sudo /usr/local/bin/patfixit-health
+          $PF ./patfixit.sh health --schedule off
+          [[ ! -e /etc/cron.d/patfixit-health ]]
+      - name: Logs on failure
+        if: failure()
+        run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_) ci-wazuh-agent; do echo "=== $c"; sudo docker logs --tail 60 "$c" 2>&1; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media, deploy-security]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

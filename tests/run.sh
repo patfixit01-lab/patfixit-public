@@ -64,8 +64,6 @@ t "hand edits survive a redeploy"          'deploy_many scrutiny; echo "# c" >> 
                                             deploy_many scrutiny; grep -q SYS_ADMIN $DATA/scrutiny/docker-compose.yml.bak-*'
 t "unchanged redeploy leaves no backup"    'deploy_many ntfy; deploy_many ntfy; [[ $(ls $DATA/ntfy | wc -l) -eq 1 ]]'
 t "port stays the same on redeploy"        'deploy_many ntfy; a=$(app_port_of ntfy); deploy_many ntfy; [[ $a == "$(app_port_of ntfy)" ]]'
-t "watchtower: API version on Docker 29"   'FAKE_MINAPI=1.44 app_env watchtower - | grep -q "DOCKER_API_VERSION: \"1.44\""'
-t "watchtower: untouched on older Docker"  '! app_env watchtower - | grep -q DOCKER_API_VERSION'
 
 t "activepieces runs without Redis/Postgres" 'mkdir -p $DATA/activepieces; write_compose activepieces 0.0.0.0 8032 $DATA/activepieces
                                             grep -q "AP_DB_TYPE: \"PGLITE\"" $DATA/activepieces/docker-compose.yml && grep -q "AP_REDIS_TYPE: \"MEMORY\"" $DATA/activepieces/docker-compose.yml'
@@ -367,6 +365,62 @@ t "cleanup: needs the typed confirmation"  "$C"'PATFIXIT_CONFIRM=MIGRATE; ! migr
 t "cleanup: removes only the old copies"   "$C"'migrate_cleanup >/dev/null 2>&1 && grep -q "ctr -n moby images rm docker.io/library/a:1" "$BASE/ctr.log" && ! grep -v -- "-n moby" "$BASE/ctr.log" | grep -q . && [[ ! -e "$CFG/store-migrated" ]]'
 t "typed confirmation: wrong word refuses" 'NON_INTERACTIVE=true; PATFIXIT_CONFIRM=migrate; ! ask_word MIGRATE "Go?" >/dev/null 2>&1'
 t "migrate-store is a known command"       'out=$(bash "$SCRIPT" migrate-stor 2>&1); [[ "$out" == *"Unknown command"* ]] && bash "$SCRIPT" help | grep -q "migrate-store"'
+
+# --- 19.8.0: catalog fixes (Watchtower fork, cAdvisor on ghcr, Wazuh), alerts and scheduled health checks
+t "watchtower uses the maintained fork"     '[[ "${APP_IMAGE[watchtower]}" == nickfedor/watchtower:* ]]'
+t "watchtower: no API pin (fork negotiates)" '! FAKE_MINAPI=1.44 app_env watchtower - | grep -q DOCKER_API_VERSION'
+t "cadvisor comes from ghcr.io/google"      '[[ "${APP_IMAGE[cadvisor]}" == ghcr.io/google/cadvisor:* ]]'
+t "wazuh is on 4.14.12 or a later 4.x"      '[[ "${APP_IMAGE[wazuh]}" =~ ^wazuh/wazuh-manager:4\.1[4-9]\.[0-9]+$ ]] && [[ "${APP_IMAGE[wazuh]}" != *:4.14.[0-9] && "${APP_IMAGE[wazuh]}" != *:4.14.1[01] ]]'
+W='ADMIN_BIND=127.0.0.1; mkdir -p $DATA/wazuh; write_compose wazuh 0.0.0.0 1515 $DATA/wazuh; f=$DATA/wazuh/docker-compose.yml; '
+t "wazuh publishes 1514 for agent events"   "$W"'grep -q "\"0.0.0.0:1514:1514\"" "$f" && grep -q "\"0.0.0.0:1515:1515\"" "$f"'
+t "wazuh API only on ADMIN_BIND"            "$W"'grep -q "\"127.0.0.1:55000:55000\"" "$f" && ! grep -q "0.0.0.0:55000" "$f"'
+t "wazuh keeps every data folder"           "$W"'for w in "${WAZUH_DIRS[@]}"; do grep -qF -- "- $DATA/wazuh/${w%%:*}:${w#*:}" "$f" || exit 1; done; [[ ${#WAZUH_DIRS[@]} -eq 11 ]]'
+t "wazuh compose is valid YAML with ulimits" "$W"'python3 -c "import yaml,sys; s=yaml.safe_load(open(sys.argv[1]))[\"services\"][\"wazuh\"]; assert s[\"ulimits\"][\"nofile\"][\"soft\"]==655360; assert len(s[\"volumes\"])==11" "$f"'
+t "wazuh API password meets Wazuh rules"    "$W"'p=$(grep -m1 "^WAZUH_API_PASSWORD=" "$CREDS_FILE" | cut -d= -f2-); [[ ${#p} -ge 8 && "$p" =~ [A-Z] && "$p" =~ [a-z] && "$p" =~ [0-9] && "$p" =~ [^A-Za-z0-9] ]] && grep -q "API_PASSWORD: \"$p\"" "$f"'
+t "wazuh API password is stable"            "$W"'a=$(wazuh_api_password); write_compose wazuh 0.0.0.0 1515 $DATA/wazuh; [[ "$a" == "$(wazuh_api_password)" && $(grep -c "^WAZUH_API_PASSWORD=" "$CREDS_FILE") -eq 1 ]]'
+t "wazuh deploy creates its folders"        'deploy_many wazuh >/dev/null 2>&1; [[ -d $DATA/wazuh/etc && -d $DATA/wazuh/api/configuration && -d $DATA/wazuh/filebeat-var ]]'
+t "wazuh deploy explains the agent ports"   'out=$(deploy_many wazuh 2>&1); [[ "$out" == *"ports 1514 and 1515"* && "$out" == *"logs/alerts"* ]]'
+t "yacht deploy warns it is abandoned"      'out=$(deploy_many yacht 2>&1); [[ "$out" == *"abandoned upstream"* ]]'
+S='diag_warn() { echo "WARN $1"; }; '
+t "diagnose: old watchtower image flagged"  "$S"'docker() { echo containrrr/watchtower:latest; }; [[ "$(stale_image_note watchtower)" == *"maintained fork"* ]]'
+t "diagnose: new watchtower image is fine"  "$S"'docker() { echo nickfedor/watchtower:latest; }; [[ -z "$(stale_image_note watchtower)" ]]'
+t "diagnose: cadvisor on gcr.io flagged"    "$S"'docker() { echo gcr.io/cadvisor/cadvisor:latest; }; [[ "$(stale_image_note cadvisor)" == *ghcr.io* ]]'
+t "diagnose: wazuh without data folders"    "$S"'docker() { echo wazuh/wazuh-manager:4.14.6; }; [[ "$(stale_image_note wazuh)" == *re-enroll* ]] && mkdir -p $DATA/wazuh/etc && [[ -z "$(stale_image_note wazuh)" ]]'
+
+# A fake curl: logs its arguments and its stdin (where the token goes); FAKE_CURL_RC makes it fail
+cat > "$TMP/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+{ echo "ARGS $*"; echo "STDIN $(cat)"; } >> "$TMP/curl.log"
+exit "${FAKE_CURL_RC:-0}"
+STUB
+chmod +x "$TMP/bin/curl"
+N='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; '
+t "notify: off without NOTIFY_URL"          'rm -f "$TMP/curl.log"; NOTIFY_URL=""; notify a b && [[ ! -e "$TMP/curl.log" ]]'
+t "notify: sends title, priority, message"  "$N"'notify "backup" "it broke" high && grep -q "Title: PatFixIt .*: backup" "$TMP/curl.log" && grep -q "Priority: high" "$TMP/curl.log" && grep -q "it broke https://ntfy.example/topic" "$TMP/curl.log"'
+t "notify: token never on the command line" "$N"'NOTIFY_TOKEN=tk_secret123; notify a b && grep -q "^STDIN header = \"Authorization: Bearer tk_secret123\"" "$TMP/curl.log" && ! grep "^ARGS" "$TMP/curl.log" | grep -q tk_secret123'
+t "notify: reports a failed send"           "$N"'export FAKE_CURL_RC=22; ! notify a b'
+t "notify-test needs NOTIFY_URL"            'NOTIFY_URL=""; ! notify_test 2>/dev/null'
+t "notify-test sends"                       "$N"'notify_test 2>/dev/null && grep -q ": test" "$TMP/curl.log"'
+t "bad NOTIFY_URL turns alerts off"         'echo "NOTIFY_URL=ftp://x y" >> "$ENV_FILE"; load_config 2>/dev/null; [[ -z "$NOTIFY_URL" ]]'
+t "good NOTIFY_URL is kept"                 'echo "NOTIFY_URL=http://192.0.2.5:8087/patfixit" >> "$ENV_FILE"; load_config 2>/dev/null; [[ "$NOTIFY_URL" == http://192.0.2.5:8087/patfixit ]]'
+H="$N"'echo "ntfy 8087" > "$APPS_FILE"; df() { printf "x\nx 0 0 99999999 0 /\n"; }; '
+t "health: first problem alerts once"       "$H"'export FAKE_STATE_ntfy=exited; ! health_notify >/dev/null; ! health_notify >/dev/null; [[ $(grep -c "^ARGS" "$TMP/curl.log") -eq 1 ]] && grep -q "ntfy is exited" "$TMP/curl.log"'
+t "health: recovery sends all clear"        "$H"'export FAKE_STATE_ntfy=exited; health_notify >/dev/null; export FAKE_STATE_ntfy=running; health_notify >/dev/null && grep -q "all clear" "$TMP/curl.log" && [[ $(grep -c "^ARGS" "$TMP/curl.log") -eq 2 ]]'
+t "health: quiet while all is well"         "$H"'health_notify >/dev/null && health_notify >/dev/null && [[ ! -e "$TMP/curl.log" ]]'
+t "health: low disk is a problem"           "$H"'df() { printf "x\nx 0 0 1048576 0 /\n"; }; ! health_notify >/dev/null && grep -q "10GB or less" "$TMP/curl.log"'
+t "health: failed send is logged, no crash" "$H"'export FAKE_STATE_ntfy=exited FAKE_CURL_RC=7; out=$(health_notify); [[ "$out" == *"could not be sent"* ]]'
+C='export PATFIXIT_HEALTH_CRON="$BASE/cron" PATFIXIT_HEALTH_BIN="$BASE/hbin"; HEALTH_CRON=$PATFIXIT_HEALTH_CRON; HEALTH_BIN=$PATFIXIT_HEALTH_BIN; '
+t "health --schedule rejects odd minutes"   "$C"'! health_schedule 7 2>/dev/null && [[ ! -e $HEALTH_CRON ]]'
+t "health --schedule 15 writes cron + script" "$C"'health_schedule 15 2>/dev/null && grep -q "^\*/15 \* \* \* \* root $HEALTH_BIN" $HEALTH_CRON && [[ $(stat -c %a $HEALTH_BIN) == 700 ]] && bash -n $HEALTH_BIN'
+t "health --schedule 60 runs hourly"        "$C"'health_schedule 60 2>/dev/null && grep -q "^0 \* \* \* \* root" $HEALTH_CRON'
+t "health --schedule off removes it"        "$C"'health_schedule 15 2>/dev/null; health_schedule off 2>/dev/null && [[ ! -e $HEALTH_CRON && ! -e $HEALTH_BIN ]]'
+t "scheduled health script runs on its own" "$C$N"'echo "ntfy 8087" > "$APPS_FILE"; health_schedule 15 2>/dev/null; export FAKE_STATE_ntfy=exited; ! env -i PATH="$PATH" TMP="$TMP" FAKE_LOG="$FAKE_LOG" FAKE_STATE_ntfy=exited bash $HEALTH_BIN >/dev/null && grep -q "ntfy is exited" "$TMP/curl.log"'
+t "installed scripts follow setting changes" "$C"'health_schedule 15 2>/dev/null; a=$(md5sum < $HEALTH_BIN); refresh_health_script 2>/dev/null; [[ "$a" == "$(md5sum < $HEALTH_BIN)" ]] && NOTIFY_URL=https://ntfy.example/new; refresh_health_script 2>/dev/null; grep -q ntfy.example/new $HEALTH_BIN && [[ $(stat -c %a $HEALTH_BIN) == 700 ]]'
+t "nightly backup failure sends an alert"   "$N"'nightly_backup_script > "$TMP/nightly"; rm -rf "$SECRETS"; ! bash "$TMP/nightly" >/dev/null && grep -q "nightly backup FAILED" "$TMP/curl.log"'
+t "nightly backup success stays quiet"      "$N"'nightly_backup_script > "$TMP/nightly"; bash "$TMP/nightly" >/dev/null && [[ ! -e "$TMP/curl.log" ]]'
+t "rolled-back update sends an alert"       "$N"'deployed_apps() { echo ntfy; }; update_app() { return 1; }; ! update_containers 2>/dev/null && grep -q "Rolled back: ntfy" "$TMP/curl.log"'
+t "clean update stays quiet"                "$N"'deployed_apps() { echo ntfy; }; update_app() { return 0; }; update_containers 2>/dev/null && [[ ! -e "$TMP/curl.log" ]]'
+t "notify-test and health options in help"  'bash "$SCRIPT" help | grep -q "notify-test" && bash "$SCRIPT" help | grep -q -- "--schedule MIN|off"'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

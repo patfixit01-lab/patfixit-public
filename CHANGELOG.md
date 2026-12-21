@@ -1,5 +1,30 @@
 # Changelog
 
+## 19.8.0
+
+### Fixed
+- **Wazuh agents couldn't send events.** Only the enrollment port (1515) was published, so agents enrolled but never reported on 1514. Both are published now.
+- **Wazuh lost its agent keys, rules and alerts on every redeploy or update**: nothing was mounted. The manager now keeps the same folders as Wazuh's own single-node setup in `data/wazuh/` (so they're in backups too). Installs from before 19.8.0: redeploy once and re-enroll your agents; `diagnose` reminds you.
+- **The Wazuh API used the image's published default password.** It now gets a generated one (in `secrets/credentials.env`) and listens on `ADMIN_BIND` (`127.0.0.1`) only.
+- **Watchtower moves to the maintained fork `nickfedor/watchtower`.** `containrrr/watchtower` was archived on 2025-12-17 and fails on Docker 29 ("client version 1.25 is too old"). The fork negotiates the API version itself, so the `DOCKER_API_VERSION` workaround is gone. Existing installs: `sudo ./patfixit.sh deploy watchtower`.
+- **cAdvisor moves to `ghcr.io/google/cadvisor`.** cAdvisor publishes v0.53.0 and later there only; `gcr.io/cadvisor/cadvisor` got no new releases.
+- CI: two `grep -q` checks fed by a pipe could fail at random under `pipefail` (ShellCheck SC2337); they read here-strings now.
+
+### Changed
+- **Wazuh manager 4.14.6 → 4.14.12** (latest 4.14 patch; 5.0 is a major upgrade and left for later). It also gets Wazuh's recommended open-files limit.
+- **Yacht is marked abandoned** (last release January 2023): deploying it shows a warning. Existing installs keep working; Dockhand or Portainer do the same job.
+- Generated cron scripts (`patfixit-backup`, `patfixit-health`) are rewritten whenever their content would change, not only on a new version, so changing `KEEP_BACKUPS`, `BACKUP_COPY_DIR` or the alert settings no longer needs *Set up nightly backups* again. They are `chmod 700` because they can hold `NOTIFY_TOKEN`.
+
+### Added
+- **Alerts** to an ntfy topic: set `NOTIFY_URL` (and `NOTIFY_TOKEN` if needed) in `config/patfixit.env`. Sent when a nightly backup or its copy fails, when `update` rolls an app back or leaves one down, and by the health check. `sudo ./patfixit.sh notify-test` sends a test.
+- **`health --notify`**: alerts only when the result changes (a new problem, or all clear again), so it can run often without repeating itself.
+- **`health --schedule 5|10|15|20|30|60`** installs `/usr/local/bin/patfixit-health` and `/etc/cron.d/patfixit-health` to run that check; changes are logged in `logs/health.log`. `health --schedule off` removes them. `health` shows whether it's on and where alerts go.
+- `diagnose` flags containers still on a replaced image (old Watchtower, cAdvisor on gcr.io, Wazuh without its data folders).
+- CI job **deploy-security**: deploys Wazuh, Watchtower, cAdvisor and ntfy on a real Docker runner; a real Wazuh agent enrolls and goes *Active* through the published ports, its key survives a remove and redeploy, the API accepts the generated password and refuses the default one, Watchtower runs without the API error, and alerts arrive in ntfy (test, problem, all clear).
+
+### Not tested here
+- These changes were written and unit-tested (225 tests) without access to Docker Hub, ghcr.io or gcr.io, so the new image tags were checked against the upstream repositories' release tags and publishing workflows, not pulled. The deploy-security CI job pulls and runs all of them before a release.
+
 ## 19.7.4
 
 ### Added
