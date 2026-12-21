@@ -1,3 +1,5 @@
 # Wazuh's published default API password (wazuh-docker single-node compose), not a secret.
-# deploy-security uses it to prove PatFixIt's generated password replaced it.
+# The #9 branch commit and its squash-merge put it in a CI check; later commits read it from
+# Wazuh's repository at run time instead, so these cover those two commits only.
 04fcc72f399eb88d4763760a74ccc891d945a96e:.github/workflows/shellcheck.yml:curl-auth-user:308
+c84eeda08f77d8994fca1c101dc8d27d2d276ad8:.github/workflows/shellcheck.yml:curl-auth-user:308
