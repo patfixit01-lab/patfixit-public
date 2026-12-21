@@ -16,7 +16,8 @@
 - 🐳 **Docker inventory** — every container on the host with its compose project, health and restarts (read-only)
 - 🚨 **Crash detection** — watches each new app for a few seconds and shows its log if it keeps crashing
 - 🔧 **App manager** — logs, restart, update, remove, per-app stats
-- 🩺 **Dashboard & health check** — disk, memory, containers, network
+- 🩺 **Dashboard & health check** — disk, memory, containers, network; optionally every few minutes from cron
+- 📣 **Alerts** — push to an ntfy topic when a nightly backup or its copy fails, an update is rolled back, or an app goes down (and again when it recovers)
 - 🖥️ **CLI mode** — everyday actions are scriptable (`deploy`, `status`, `backup`, `update`…)
 - 🌡️ **Raspberry Pi friendly** — pauses deployments when the CPU runs hot
 
@@ -70,6 +71,8 @@ sudo ./patfixit.sh backup               # back up now (+ .sha256 and .manifest)
 sudo ./patfixit.sh verify-backup        # check the newest backup: checksum, contents, DB dumps
 sudo ./patfixit.sh verify-backup --full # ...and test-restore it into a scratch folder
 sudo ./patfixit.sh health               # exit code 1 = app down or disk low
+sudo ./patfixit.sh health --schedule 15  # check every 15 min from cron, alert only when something changes (off = stop)
+sudo ./patfixit.sh notify-test          # send a test alert to NOTIFY_URL
 sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
 sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, uptime, load, memory, disk, network, ports, failed services
 sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
@@ -107,7 +110,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 |---|---|---|---|
 | `homarr` | Dashboards & Management | 8004 | Homelab start page |
 | `portainer` | Dashboards & Management | 9000 | Docker management UI |
-| `yacht` | Dashboards & Management | 8001 | Docker web UI |
+| `yacht` | Dashboards & Management | 8001 | Docker web UI (abandoned upstream; prefer Dockhand) |
 | `dockhand` | Dashboards & Management | 3010 | Docker web UI |
 | `homepage` | Dashboards & Management | 3003 | YAML-configured dashboard |
 | `dozzle` | Monitoring | 8888 | Live container logs |
@@ -116,7 +119,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 | `beszel` | Monitoring | 8090 | Lightweight server monitoring |
 | `scrutiny` | Monitoring | 8086 | Disk S.M.A.R.T. monitoring |
 | `vaultwarden` | Security apps (Vaultwarden, Wazuh) | 8012 | Password manager (needs HTTPS) |
-| `wazuh` | Security apps (Vaultwarden, Wazuh) | 1515 | Wazuh manager (agent enrollment) |
+| `wazuh` | Security apps (Vaultwarden, Wazuh) | 1515 | Wazuh manager (agents: 1514 events, 1515 enrollment) |
 | `filebrowser` | File Management | 8031 | Web file manager — archived upstream (2026-09-01), no security fixes; prefer `filerise` |
 | `filerise` | File Management | 3005 | File sharing |
 | `nextcloud` | File Management | 8006 | Cloud storage suite |
@@ -148,7 +151,9 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 - **Scrutiny** — edit `data/scrutiny/docker-compose.yml` to pass your disks in (`devices:`).
 - **RustDesk** — this is the ID server (`hbbs`) only; add a relay (`hbbr`) if your clients need one.
 - **Homarr** — new installs get Homarr 1.x. On first visit, set **Usual server address** to your server's IP, so apps imported from Docker don't get `http://localhost` URLs. Existing 0.x installs stay on 0.x, because 1.x can't read its data; the deploy output shows how to move to 1.x and import your old dashboards.
-- **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy it to install updates automatically. The project is archived; PatFixIt sets the API version it needs to work with Docker 29+.
+- **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy it to install updates automatically. Since 19.8.0 PatFixIt uses the maintained fork `nickfedor/watchtower`; the original `containrrr/watchtower` was archived in December 2025 and fails on Docker 29. Existing installs move with `sudo ./patfixit.sh deploy watchtower` (`diagnose` reminds you).
+- **Wazuh** — the manager only (no indexer or dashboard, which need far more RAM). Agents enroll on port 1515 and send events on 1514; point them at your server's IP. Alerts are kept in `data/wazuh/logs/alerts/`. The API listens on `127.0.0.1:55000` only, as user `wazuh-wui` with a generated password in `secrets/credentials.env` (the image's published default is replaced). Filebeat inside the container logs connection errors because there is no indexer; that is expected. Installs from before 19.8.0 kept agent keys inside the container: redeploy once and re-enroll your agents.
+- **Yacht** — abandoned upstream (last release January 2023). Existing installs keep working; Dockhand or Portainer do the same job.
 - **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
 - **MongoDB** — version 5 and later needs a CPU with AVX (x86) or ARMv8.2 (ARM). Without it PatFixIt installs `mongo:4.4` (`4.4.18` on a Raspberry Pi 4), which no longer gets updates. On a Proxmox VM, set the CPU type to `host` instead.
 - **Nextcloud / Home Assistant** — finish setup in the web UI on first visit.
@@ -158,7 +163,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 ```
 ~/patfixit/
 ├── data/<app>/            # each app's docker-compose.yml + persistent data
-├── config/patfixit.env    # your settings (timezone, bind address, memory limit, DOCKER_STORE, JOURNAL_MAX…)
+├── config/patfixit.env    # your settings (timezone, bind address, memory limit, DOCKER_STORE, JOURNAL_MAX, NOTIFY_URL…)
 ├── config/apps.map        # deployed apps and their ports
 ├── secrets/credentials.env# generated passwords (root-only)
 ├── backups/               # backup archives (root-only)
@@ -196,6 +201,8 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 - **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
 - **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
 
+- **Alerts:** set `NOTIFY_URL` in `config/patfixit.env` to an ntfy topic (`https://ntfy.sh/<a-long-random-topic>`, or your own `ntfy` app, e.g. `http://192.168.1.10:8087/patfixit`) and `NOTIFY_TOKEN` if the topic needs one. The nightly backup then pushes an alert when it or its `BACKUP_COPY_DIR` copy fails; successful nights stay quiet. Check with `sudo ./patfixit.sh notify-test`.
+
 Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
 
 Backups include `secrets/`, so treat the archives as sensitive.
@@ -209,7 +216,7 @@ Backups include `secrets/`, so treat the archives as sensitive.
 3. The app is recreated and watched like a new deploy (crash loops, restarts, failing healthchecks).
 4. If it fails, the previous image is put back and the app recreated from it.
 
-The exit code is 1 if any app was rolled back, couldn't be pulled, or is still down, so it's safe to run from cron. This updates app images only. `update` doesn't regenerate compose files; to apply new PatFixIt settings, redeploy (`sudo ./patfixit.sh deploy <app>`) or use `tools/release.sh deploy`.
+The exit code is 1 if any app was rolled back, couldn't be pulled, or is still down, so it's safe to run from cron. With `NOTIFY_URL` set, a rollback or an app left down also sends an alert. This updates app images only. `update` doesn't regenerate compose files; to apply new PatFixIt settings, redeploy (`sudo ./patfixit.sh deploy <app>`) or use `tools/release.sh deploy`.
 
 `sudo ./patfixit.sh cleanup` removes images that no container uses, running or stopped, and clears Docker's build cache. It keeps `patfixit-previous/*` and `patfixit-rollback/*` images, and never removes containers, volumes or networks. Run `cleanup --dry-run` to see the list first.
 
@@ -246,6 +253,9 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | "Only N GB free" / "Stopped before …" | Deploying needs 10 GB free, checked before every app. The menu still opens: Maintenance & Updates → Clean up Docker, or `sudo ./patfixit.sh cleanup`. More in [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space) |
 | `verify-backup`: "Checksum MISMATCH" | The archive changed after it was made (disk error, partial copy, tampering). Use another backup; don't restore this one |
 | `update` says an app was rolled back | The new upstream image failed to start. The app runs its previous image. See `sudo docker logs patfixit_<app>` and try again later |
+| Wazuh agents enroll but show "Never connected" / "Disconnected" | Before 19.8.0 only port 1515 was published, so agents couldn't send events on 1514. Redeploy: `sudo ./patfixit.sh deploy wazuh`, then re-enroll the agents once |
+| Watchtower: "client version 1.25 is too old" | It's still on the archived `containrrr/watchtower`. Redeploy to move to the maintained fork: `sudo ./patfixit.sh deploy watchtower` |
+| No alerts arrive | `sudo ./patfixit.sh notify-test` shows whether ntfy is reachable. The health check only alerts when the result changes, so a problem that was already there when you turned it on is reported once |
 | Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
 | An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
 | Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>`. Move them to `docker-compose.override.yml` |

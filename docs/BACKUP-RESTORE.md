@@ -29,7 +29,8 @@ After every backup (manual and nightly) PatFixIt copies the archive, its `.sha25
 - A missing, unwritable or full destination fails the run with a non-zero exit code. The local backup is kept.
 - If the destination is not a mount point you get a warning: an unmounted share would otherwise fill the local disk.
 - PatFixIt never deletes anything in `BACKUP_COPY_DIR`; prune it yourself.
-- The nightly script is generated: after changing `BACKUP_COPY_DIR`, re-run *Set up nightly backups* so `/usr/local/bin/patfixit-backup` picks it up.
+- The nightly script is generated. Since 19.8.0 PatFixIt rewrites it the next time it runs whenever its settings changed (`KEEP_BACKUPS`, `BACKUP_COPY_DIR`, `NOTIFY_URL`, `NOTIFY_TOKEN`), so there's no need to set it up again. It is `chmod 700` because it can hold `NOTIFY_TOKEN`.
+- With `NOTIFY_URL` set, a failed nightly backup or a failed copy sends an alert; successful nights stay quiet.
 
 Check the copy the same way as a local backup: `sudo ./patfixit.sh verify-backup /mnt/nas/patfixit/patfixit_<date>.tar.gz --full`.
 

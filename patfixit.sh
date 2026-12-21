@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.7.4"
+readonly VERSION="19.8.0"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -54,12 +54,14 @@ SERVER_IP=""; NETWORK_TYPE=""
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
 AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
-DOCKER_STORE="classic"; JOURNAL_MAX="500M"
+DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
 DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 JOURNALD_DROPIN="${PATFIXIT_JOURNALD_DROPIN:-/etc/systemd/journald.conf.d/patfixit.conf}"
 DOCKER_ROOT="${PATFIXIT_DOCKER_ROOT:-/var/lib/docker}"
 CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
+HEALTH_CRON="${PATFIXIT_HEALTH_CRON:-/etc/cron.d/patfixit-health}"
+HEALTH_BIN="${PATFIXIT_HEALTH_BIN:-/usr/local/bin/patfixit-health}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
 ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
 
@@ -123,7 +125,7 @@ app() {
 # Dashboards & management
 app homarr        ghcr.io/homarr-labs/homarr:latest                 8004  7575  dashboards    "Homelab start page"
 app portainer     portainer/portainer-ce:latest                     9000  9000  dashboards    "Docker management UI"
-app yacht         selfhostedpro/yacht:latest                        8001  8000  dashboards    "Docker web UI"
+app yacht         selfhostedpro/yacht:latest                        8001  8000  dashboards    "Docker web UI (abandoned upstream — prefer Dockhand)"
 app dockhand      fnsys/dockhand:latest                             3010  3000  dashboards    "Docker web UI"
 app homepage      ghcr.io/gethomepage/homepage:latest               3003  3000  dashboards    "YAML-configured dashboard"
 # Monitoring
@@ -134,7 +136,7 @@ app beszel        henrygd/beszel:latest                             8090  8090  
 app scrutiny      ghcr.io/analogj/scrutiny:master-omnibus           8086  8080  monitoring    "Disk S.M.A.R.T. monitoring"
 # Security apps
 app vaultwarden   vaultwarden/server:latest                         8012  80    security      "Password manager (needs HTTPS)"
-app wazuh         wazuh/wazuh-manager:4.14.6                        1515  1515  security      "Wazuh manager (agent enrollment)"
+app wazuh         wazuh/wazuh-manager:4.14.12                       1515  1515  security      "Wazuh manager (agents: 1514 events, 1515 enrollment)"
 # Files
 app filebrowser   filebrowser/filebrowser:latest                    8031  80    files         "Web file manager (archived upstream — prefer FileRise)"
 app filerise      error311/filerise-docker:latest                   3005  80    files         "File sharing"
@@ -155,10 +157,10 @@ app activepieces  activepieces/activepieces:latest                  8032  80    
 app ntfy          binwiederhier/ntfy:latest                         8087  80    communication "Push notifications"
 app rustdesk      rustdesk/rustdesk-server:latest                   21116 21116 communication "Remote desktop ID server (hbbs)"
 # Maintenance
-app watchtower    containrrr/watchtower:latest                      -     -     maintenance   "Nightly automatic image updates"
+app watchtower    nickfedor/watchtower:latest                       -     -     maintenance   "Nightly automatic image updates"
 # Metrics (optional extras)
 app grafana       grafana/grafana:latest                            3000  3000  metrics       "Dashboards & graphs"
-app cadvisor      gcr.io/cadvisor/cadvisor:latest                   8080  8080  metrics       "Per-container resource usage"
+app cadvisor      ghcr.io/google/cadvisor:latest                    8080  8080  metrics       "Per-container resource usage"
 # Databases (bound to 127.0.0.1 by default)
 app postgres      postgres:16-alpine                                5432  5432  databases     "PostgreSQL"
 app mariadb       mariadb:lts                                       3306  3306  databases     "MariaDB"
@@ -176,6 +178,13 @@ IMMICH_ML_IMAGE="ghcr.io/immich-app/immich-machine-learning:release"
 IMMICH_REDIS_IMAGE="docker.io/valkey/valkey:9"
 IMMICH_DB_IMAGE="ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
 HOMARR_LEGACY=false   # set by write_compose for the homarr app
+# Wazuh keeps agent keys, rules and alerts in these folders (wazuh-docker single-node list).
+# Empty folders are filled from the image on first start.
+WAZUH_DIRS=(api/configuration:/var/ossec/api/configuration etc:/var/ossec/etc logs:/var/ossec/logs
+    queue:/var/ossec/queue var-multigroups:/var/ossec/var/multigroups integrations:/var/ossec/integrations
+    active-response:/var/ossec/active-response/bin agentless:/var/ossec/agentless wodles:/var/ossec/wodles
+    filebeat-etc:/etc/filebeat filebeat-var:/var/lib/filebeat)
+WAZUH_API_PORT=55000
 
 host_arch() { uname -m; }
 cpu_flags() { awk -F: '/^(flags|Features)/ {print $2; exit}' /proc/cpuinfo 2>/dev/null; }
@@ -284,13 +293,12 @@ app_env() {
             env_line AP_JWT_SECRET "$(get_secret AP_JWT_SECRET 32)"
             env_line AP_FRONTEND_URL "http://$SERVER_IP:$port" ;;
         watchtower)
+            # nickfedor/watchtower negotiates the Docker API version itself (the archived
+            # containrrr image asked for 1.25, which Docker 29 rejects), so no DOCKER_API_VERSION
             env_line WATCHTOWER_CLEANUP "true"
             # Report new images only, unless AUTO_UPDATE=true: unreviewed :latest images shouldn't go live overnight
             [[ "$AUTO_UPDATE" == true ]] || env_line WATCHTOWER_MONITOR_ONLY "true"
-            env_line WATCHTOWER_SCHEDULE "0 0 4 * * *"
-            # Watchtower asks for API 1.25, which Docker 29+ rejects. Use the oldest it accepts.
-            local api; api=$(docker version --format '{{.Server.MinAPIVersion}}' 2>/dev/null)
-            if [[ "$api" =~ ^1\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > 25 )); then env_line DOCKER_API_VERSION "$api"; fi ;;
+            env_line WATCHTOWER_SCHEDULE "0 0 4 * * *" ;;
         grafana)      env_line GF_SECURITY_ADMIN_PASSWORD "$(get_secret GRAFANA_ADMIN_PASSWORD)" ;;
         postgres)
             env_line POSTGRES_PASSWORD "$(get_secret POSTGRES_PASSWORD)"
@@ -302,7 +310,18 @@ app_env() {
             env_line MONGO_INITDB_ROOT_USERNAME "admin"
             env_line MONGO_INITDB_ROOT_PASSWORD "$(get_secret MONGODB_ROOT_PASSWORD)" ;;
         duplicati)    env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)" ;;
+        wazuh)
+            # Replaces the image's published default API password. The API listens on ADMIN_BIND only.
+            env_line API_USERNAME "wazuh-wui"
+            env_line API_PASSWORD "$(wazuh_api_password)" ;;
     esac
+}
+
+wazuh_api_password() {  # stored like other secrets; the Wz/.9 wrapper meets Wazuh's password rules
+    local val
+    val=$(grep -m1 "^WAZUH_API_PASSWORD=" "$CREDS_FILE" 2>/dev/null | cut -d= -f2-)
+    [[ -n "$val" ]] || { val="Wz$(gen_secret 12).9"; echo "WAZUH_API_PASSWORD=$val" >> "$CREDS_FILE"; }
+    printf '%s' "$val"
 }
 
 # Volumes, commands and other service options. Every app keeps its data in
@@ -328,6 +347,11 @@ app_opts() {
             echo "    cap_add: [SYS_RAWIO]"
             vols "/run/udev:/run/udev:ro" "$d/config:/opt/scrutiny/config" "$d/influxdb:/opt/scrutiny/influxdb" ;;
         vaultwarden)  vols "$d/data:/data" ;;
+        wazuh)
+            printf '    ulimits:\n      nofile: {soft: 655360, hard: 655360}\n'
+            local w wv=()
+            for w in "${WAZUH_DIRS[@]}"; do wv+=("$d/${w%%:*}:${w#*:}"); done
+            vols "${wv[@]}" ;;
         filebrowser)  echo "    user: \"$PUID:$PGID\""; vols "$d/srv:/srv" "$d/database:/database" "$d/config:/config" ;;
         filerise)     vols "$d/uploads:/var/www/uploads" "$d/users:/var/www/users" "$d/metadata:/var/www/metadata" ;;
         nextcloud)    vols "$d/html:/var/www/html" ;;
@@ -355,6 +379,7 @@ app_prepare_dirs() {  # fix ownership for images that don't run as root
     local name=$1 d=$2
     case "$name" in
         grafana) mkdir -p "$d/data"; chown -R "$PUID:$PGID" "$d/data" ;;
+        wazuh)   local w; for w in "${WAZUH_DIRS[@]}"; do mkdir -p "$d/${w%%:*}"; done ;;
         # Filebrowser 2.33+ runs as a normal user and copies settings.json into /config on start
         filebrowser) mkdir -p "$d/srv" "$d/database" "$d/config"
                      chown -R "$PUID:$PGID" "$d/database" "$d/config"; chown "$PUID:$PGID" "$d/srv" ;;
@@ -438,7 +463,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -483,6 +508,11 @@ SERVER_IP_OVERRIDE=
 DOCKER_STORE=classic
 # Cap for the system journal, e.g. 500M (empty = leave journald alone)
 JOURNAL_MAX=500M
+# Push alerts (failed nightly backup or copy, failed update, health changes) to an ntfy
+# topic, e.g. https://ntfy.sh/your-secret-topic or http://192.168.1.10:8087/patfixit.
+# Empty = no alerts. NOTIFY_TOKEN = ntfy access token, if the topic needs one.
+NOTIFY_URL=
+NOTIFY_TOKEN=
 EOF
         chmod 600 "$ENV_FILE"
         log "📝 Created $ENV_FILE"
@@ -503,6 +533,10 @@ EOF
     fi
     [[ "$DOCKER_STORE" == classic || "$DOCKER_STORE" == default ]] || { warn "⚠️ DOCKER_STORE='$DOCKER_STORE' must be classic or default — using classic"; DOCKER_STORE=classic; }
     [[ -z "$JOURNAL_MAX" || "$JOURNAL_MAX" =~ ^[1-9][0-9]*[KMG]$ ]] || { warn "⚠️ JOURNAL_MAX='$JOURNAL_MAX' isn't a size like 500M or 1G — using 500M"; JOURNAL_MAX=500M; }
+    if [[ -n "$NOTIFY_URL" ]] && ! [[ "$NOTIFY_URL" =~ ^https?://[A-Za-z0-9._~:/?#@!\$\&()*+,\;=%-]+$ ]]; then
+        warn "⚠️ NOTIFY_URL='$NOTIFY_URL' must be an http(s) URL without spaces or quotes — alerts disabled"; NOTIFY_URL=""
+    fi
+    [[ "$NOTIFY_TOKEN" =~ ^[A-Za-z0-9_.-]*$ ]] || { warn "⚠️ NOTIFY_TOKEN has characters a token can't have — alerts sent without it"; NOTIFY_TOKEN=""; }
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
     if ! [[ "$PUID" =~ ^[1-9][0-9]*$ && "$PGID" =~ ^[1-9][0-9]*$ ]]; then
         read -r -a ids < <(default_ids)
@@ -513,6 +547,7 @@ EOF
     [[ -n "${PATFIXIT_BIND:-}" ]] && BIND_ADDR=$PATFIXIT_BIND
     [[ -n "${SERVER_IP_OVERRIDE:-}" ]] && SERVER_IP=$SERVER_IP_OVERRIDE
     refresh_nightly_script
+    refresh_health_script
     return 0
 }
 
@@ -520,12 +555,23 @@ refresh_nightly_script() {  # keeps an installed nightly backup script in step w
     local f=/usr/local/bin/patfixit-backup
     [[ -f "$f" && -w "$f" ]] || return 0
     grep -qxF "BASE=\"$BASE\"" "$f" || return 0          # belongs to another PATFIXIT_HOME
-    grep -qF "PatFixIt $VERSION —" "$f" && return 0
-    if nightly_backup_script > "$f.new" && chmod 755 "$f.new" && mv "$f.new" "$f"; then
-        log "🔄 Updated the nightly backup script to $VERSION"
-    else
-        rm -f "$f.new"
-    fi
+    refresh_installed_script "$f" nightly_backup_script "nightly backup script"
+}
+
+refresh_health_script() {  # same for the scheduled health check
+    local f=$HEALTH_BIN
+    [[ -f "$f" && -w "$f" ]] || return 0
+    grep -qxF "BASE=\"$BASE\"" "$f" || return 0
+    refresh_installed_script "$f" health_check_script "health check script"
+}
+
+refresh_installed_script() {  # refresh_installed_script FILE GENERATOR LABEL -> rewrites FILE only if its content changed
+    local f=$1 gen=$2 label=$3
+    if ! "$gen" > "$f.new"; then rm -f "$f.new"; return 0; fi
+    if cmp -s "$f" "$f.new"; then rm -f "$f.new"; return 0; fi
+    # 700: the script can hold NOTIFY_TOKEN, and only root's cron runs it
+    if chmod 700 "$f.new" && mv "$f.new" "$f"; then log "🔄 Updated the $label ($VERSION, current settings)"
+    else rm -f "$f.new"; fi
 }
 
 # ========================= HOST SETUP =========================
@@ -1084,6 +1130,10 @@ write_compose() {
                     echo "    ports:"
                     echo "      - \"$bind:$port:$internal\""
                     # RustDesk clients also need the NAT-test and websocket ports
+                    if [[ "$name" == "wazuh" ]]; then
+                        echo "      - \"$bind:1514:1514\""
+                        echo "      - \"$ADMIN_BIND:$WAZUH_API_PORT:55000\""
+                    fi
                     if [[ "$name" == "rustdesk" ]]; then
                         echo "      - \"$bind:21115:21115\""
                         echo "      - \"$bind:21116:21116/udp\""
@@ -1152,6 +1202,13 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
         filebrowser)
             warn "   ⚠️ File Browser was archived upstream on 2026-09-01: no more releases or security fixes."
             warn "      Keep it off the internet, or move to FileRise (files category): $0 deploy filerise" ;;
+        yacht)
+            warn "   ⚠️ Yacht is abandoned upstream (last release January 2023). Dockhand does the same job: $0 deploy dockhand" ;;
+        wazuh)
+            info "   ℹ️ Point agents at $SERVER_IP (ports 1514 and 1515). This is the manager only, without the"
+            info "      indexer and dashboard, so alerts are kept in $DATA/wazuh/logs/alerts/. Filebeat inside"
+            info "      the container logs connection errors because there is no indexer; that is expected."
+            info "      API (this machine only): https://127.0.0.1:$WAZUH_API_PORT, user wazuh-wui, password in $CREDS_FILE" ;;
         homarr)
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
@@ -1347,6 +1404,10 @@ update_containers() {  # one app at a time: pull, recreate, watch, roll back on 
     [[ ${#rolled[@]} -eq 0 ]]  || warn "⏪ Rolled back (new image failed): ${rolled[*]}"
     [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed): ${skipped[*]}"
     [[ ${#still_down[@]} -eq 0 ]]  || error "❌ Not running after update and rollback: ${still_down[*]} — see $LOG_FILE"
+    if [[ ${#rolled[@]} -gt 0 || ${#still_down[@]} -gt 0 ]]; then
+        notify "update needs attention" "Rolled back: ${rolled[*]:-none}. Down after rollback: ${still_down[*]:-none}. Log: $LOG_FILE" high \
+            || warn "⚠️ The alert could not be sent to NOTIFY_URL"
+    fi
     [[ ${#rolled[@]} -eq 0 && ${#skipped[@]} -eq 0 && ${#still_down[@]} -eq 0 ]]
 }
 
@@ -1605,7 +1666,10 @@ KEEP=$KEEP_BACKUPS
 ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
 LISTING=\$(mktemp) || exit 1
 trap 'rm -f "\$LISTING"' EXIT
-fail() { rm -f "\$ARCHIVE.partial"; echo "\$(date '+%F %T') backup FAILED: \$1 (older backups kept)"; exit 1; }
+NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
+NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
+$(declare -f notify)
+fail() { rm -f "\$ARCHIVE.partial"; echo "\$(date '+%F %T') backup FAILED: \$1 (older backups kept)"; notify "nightly backup FAILED" "\$1. Older backups were kept." high; exit 1; }
 $(declare -f dump_databases)
 $(declare -f backup_listing_ok)
 $(declare -f write_backup_sidecars)
@@ -1623,14 +1687,14 @@ write_backup_sidecars "\$ARCHIVE" "\$LISTING" "\$BASE" "$VERSION" || echo "\$(da
 find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn \\
     | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | remove_backup_files
 echo "\$(date '+%F %T') backup OK: \$ARCHIVE"
-copy_backup_offsite "\$ARCHIVE" || { echo "\$(date '+%F %T') backup copy to \$BACKUP_COPY_DIR FAILED (local backup kept)"; exit 1; }
+copy_backup_offsite "\$ARCHIVE" || { echo "\$(date '+%F %T') backup copy to \$BACKUP_COPY_DIR FAILED (local backup kept)"; notify "backup copy FAILED" "The local backup is fine, but copying it to \$BACKUP_COPY_DIR failed." high; exit 1; }
 EOF
 }
 
 setup_automated_backups() {
     log "💾 Setting up nightly backups..."
-    nightly_backup_script > /usr/local/bin/patfixit-backup || { error "❌ Could not write /usr/local/bin/patfixit-backup"; return 1; }
-    chmod 755 /usr/local/bin/patfixit-backup
+    (umask 077; nightly_backup_script > /usr/local/bin/patfixit-backup) || { error "❌ Could not write /usr/local/bin/patfixit-backup"; return 1; }
+    chmod 700 /usr/local/bin/patfixit-backup   # can hold NOTIFY_TOKEN
 
     # /etc/cron.d is idempotent — re-running this never adds duplicate jobs
     echo "0 2 * * * root /usr/local/bin/patfixit-backup >> $LOG_DIR/backup.log 2>&1" > /etc/cron.d/patfixit
@@ -1793,6 +1857,84 @@ system_overview() {
     echo "Data folder   : $BASE"
 }
 
+# ========================= ALERTS =========================
+notify() {  # notify TITLE MESSAGE [PRIORITY] -> push to NOTIFY_URL (ntfy). 0 = sent or alerts off, 1 = sending failed
+    [[ -n "${NOTIFY_URL:-}" ]] || return 0
+    local host; host=$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9.-')
+    # The token goes through curl's config on stdin, so it never shows up in the process list
+    printf '%s\n' ${NOTIFY_TOKEN:+"header = \"Authorization: Bearer $NOTIFY_TOKEN\""} \
+        | curl -fsS -m 15 -o /dev/null -K - \
+            -H "Title: PatFixIt ${host:-server}: $1" -H "Priority: ${3:-high}" -H "Tags: patfixit" \
+            --data-binary "$2" "$NOTIFY_URL"
+}
+
+health_problems() {  # one line per problem (app not running, disk low). Lines stay the same while nothing changes
+    local name state disk
+    for name in $(deployed_apps); do
+        state=$(app_state "$name")
+        case "$state" in running|starting) ;; *) echo "$name is $state" ;; esac
+    done
+    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')
+    (( ${disk:-0} > 10 )) || echo "disk: 10GB or less free in $BASE"
+}
+
+health_notify() {  # alerts only when the set of problems changes. Exit 1 while there are problems
+    local now prev state="$CFG/health.state"
+    now=$(health_problems)
+    prev=$(cat "$state" 2>/dev/null || true)
+    if [[ "$now" != "$prev" ]]; then
+        printf '%s' "$now" > "$state.new" && mv "$state.new" "$state"
+        if [[ -n "$now" ]]; then
+            echo "$(date '+%F %T') PROBLEM: ${now//$'\n'/; }"
+            notify "health problem" "$now" high || echo "$(date '+%F %T') alert could not be sent to NOTIFY_URL"
+        else
+            echo "$(date '+%F %T') all clear"
+            notify "all clear" "Every app is running again and the disk has room." default \
+                || echo "$(date '+%F %T') alert could not be sent to NOTIFY_URL"
+        fi
+    fi
+    [[ -z "$now" ]]
+}
+
+health_check_script() {
+    cat <<EOF
+#!/usr/bin/env bash
+# Installed by PatFixIt $VERSION — scheduled health check of $BASE. Logs and alerts only when something changes.
+set -uo pipefail
+BASE="$BASE"
+CFG="$CFG"
+APPS_FILE="$APPS_FILE"
+NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
+NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
+$(declare -f deployed_apps app_state notify health_problems health_notify)
+health_notify
+EOF
+}
+
+health_schedule() {  # health_schedule MINUTES|off
+    local every=${1:-} cron=$HEALTH_CRON bin=$HEALTH_BIN spec
+    case "$every" in
+        off) rm -f "$cron" "$bin" "$CFG/health.state"; log "✅ Scheduled health checks turned off"; return 0 ;;
+        5|10|15|20|30) spec="*/$every * * * *" ;;
+        60) spec="0 * * * *" ;;
+        *) error "❌ Use: health --schedule 5|10|15|20|30|60 (minutes) or health --schedule off"; return 1 ;;
+    esac
+    (umask 077; health_check_script > "$bin") || { error "❌ Could not write $bin"; return 1; }
+    chmod 700 "$bin"   # can hold NOTIFY_TOKEN
+    echo "$spec root $bin >> $LOG_DIR/health.log 2>&1" > "$cron"
+    chmod 644 "$cron"
+    command -v crontab >/dev/null 2>&1 || warn "⚠️ cron doesn't seem to be installed — install it so the checks run"
+    log "✅ Health check every $every minutes. Changes are logged in $LOG_DIR/health.log"
+    if [[ -n "$NOTIFY_URL" ]]; then log "   Alerts go to $NOTIFY_URL (try: sudo $0 notify-test)"
+    else warn "⚠️ NOTIFY_URL is empty in $ENV_FILE, so problems are only logged, not pushed"; fi
+}
+
+notify_test() {
+    [[ -n "$NOTIFY_URL" ]] || { error "❌ NOTIFY_URL is empty — set it in $ENV_FILE (e.g. https://ntfy.sh/your-secret-topic)"; return 1; }
+    if notify "test" "Alerts from PatFixIt $VERSION reach this topic." default; then log "✅ Test alert sent to $NOTIFY_URL"
+    else error "❌ Could not send to $NOTIFY_URL — check the URL, the token and that ntfy is reachable"; return 1; fi
+}
+
 health_report() {  # returns 1 if an app is down or the disk is nearly full (useful for monitoring)
     local name state total=0 bad=() disk mem rc=0
     for name in $(deployed_apps); do
@@ -1811,6 +1953,8 @@ health_report() {  # returns 1 if an app is down or the disk is nearly full (use
     if (( mem > 1024 )); then echo "✅ Memory: ${mem}MB available"; else echo "⚠️ Memory: only ${mem}MB available"; fi
     if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then echo "✅ Internet reachable"; else echo "⚠️ Internet not reachable"; fi
     if [[ -f /etc/cron.d/patfixit ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
+    if [[ -f "$HEALTH_CRON" ]]; then echo "✅ Scheduled health checks enabled"; else echo "ℹ️ Scheduled health checks not set up (sudo $0 health --schedule 15)"; fi
+    if [[ -n "$NOTIFY_URL" ]]; then echo "✅ Alerts go to $NOTIFY_URL"; else echo "ℹ️ No alerts (set NOTIFY_URL in $ENV_FILE)"; fi
     return "$rc"
 }
 
@@ -1868,6 +2012,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
                 unhealthy) diag_fail "$name: unhealthy (see: $0 logs $name)" ;;
                 *)         diag_fail "$name: $state (see: $0 logs $name)" ;;
             esac
+            stale_image_note "$name"
         done
     else
         diag_fail "Docker isn't installed or its daemon isn't reachable (try: sudo systemctl start docker)"
@@ -1908,6 +2053,19 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
     echo
     echo "Summary: $DIAG_PASS ok, $DIAG_WARN warnings, $DIAG_FAIL failed"
     (( DIAG_FAIL == 0 ))
+}
+
+stale_image_note() {  # stale_image_note APP -> a warning when the running container predates a catalog fix
+    local img
+    img=$(docker inspect -f '{{.Config.Image}}' "patfixit_$1" 2>/dev/null) || return 0
+    case "$1:$img" in
+        watchtower:containrrr/watchtower*)
+            diag_warn "watchtower: still on containrrr/watchtower (archived, fails on Docker 29). Move to the maintained fork: sudo $0 deploy watchtower" ;;
+        cadvisor:gcr.io/cadvisor/*)
+            diag_warn "cadvisor: still on gcr.io, which gets no new releases. Move to ghcr.io/google/cadvisor: sudo $0 deploy cadvisor" ;;
+        wazuh:*)
+            [[ -d "$DATA/wazuh/etc" ]] || diag_warn "wazuh: deployed before 19.8.0, so agent keys live only inside the container and agents can't send events (port 1514). Redeploy: sudo $0 deploy wazuh, then re-enroll agents once" ;;
+    esac
 }
 
 # ========================= UI HELPERS (whiptail) =========================
@@ -2257,7 +2415,7 @@ uninstall() {
     compose_each down
     docker ps -aq --filter "name=patfixit_" | xargs -r docker rm -f >/dev/null
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
-    rm -f /etc/cron.d/patfixit /usr/local/bin/patfixit-backup
+    rm -f /etc/cron.d/patfixit /usr/local/bin/patfixit-backup "$HEALTH_CRON" "$HEALTH_BIN"
     if [[ "$wipe" == true ]]; then
         rm -rf "${BASE:?}"
         echo "💥 PatFixIt removed and $BASE deleted."
@@ -2505,7 +2663,10 @@ Commands:
   update               Update apps one at a time; a failing update is rolled back
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
-  health               Run a health check (exit code 1 = app down or disk low)
+  health [--notify | --schedule MIN|off]
+                       Run a health check (exit code 1 = app down or disk low); --notify alerts
+                       NOTIFY_URL only when the result changes; --schedule runs that from cron
+  notify-test          Send a test alert to NOTIFY_URL (ntfy)
   diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
   sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
   nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
@@ -2526,6 +2687,8 @@ Environment variables:
   PATFIXIT_STARTUP_WAIT  Seconds to watch a new app for crashes (default: 15, x4 with a healthcheck, 0 = off)
   NON_INTERACTIVE      true = never prompt
   NO_COLOR             any value = no colors
+
+Settings live in $ENV_FILE (alerts: NOTIFY_URL, NOTIFY_TOKEN).
 EOF
 }
 
@@ -2540,7 +2703,7 @@ main() {
 
     # Catch typos before installing or changing anything
     case "$cmd" in
-        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|migrate-store) ;;
+        menu|install|deploy-all|status|urls|backup|verify-backup|update|health|inventory|cleanup|diagnose|sysinfo|proxmox|unused|migrate-store|notify-test) ;;
         deploy|remove|purge|restore|logs|nettest) [[ $# -gt 0 ]] || { usage >&2; die "'$cmd' needs a name after it"; } ;;
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
@@ -2572,7 +2735,13 @@ main() {
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;
         update)     need_docker; update_containers ;;
-        health)     need_docker; health_report ;;
+        health)     case "${1:-}" in
+                        "")         need_docker; health_report ;;
+                        --notify)   need_docker; health_notify ;;
+                        --schedule) health_schedule "${2:-}" ;;
+                        *)          die "Unknown option '$1' — use: health [--notify | --schedule MIN|off]" ;;
+                    esac ;;
+        notify-test) notify_test ;;
         inventory)  need_docker; inventory_report "$@" ;;
         diagnose)   diagnose_report ;;
         logs)       need_docker; app_logs "$@" ;;
