@@ -305,7 +305,12 @@ jobs:
           for _ in $(seq 1 24); do
             resp=$(curl -fsSk -u "wazuh-wui:$pw" -X POST https://127.0.0.1:55000/security/user/authenticate || true)
             if grep -q '"token"' <<< "$resp"; then
-              code=$(curl -sk -o /dev/null -w '%{http_code}' -u 'wazuh-wui:MyS3cr37P450r.*-' -X POST https://127.0.0.1:55000/security/user/authenticate)
+              # The image's published default, read from Wazuh's own compose file for this version (not stored here)
+              tag=$(grep -oE 'wazuh/wazuh-manager:[0-9.]+' patfixit.sh | cut -d: -f2)
+              upstream=$(curl -fsS "https://raw.githubusercontent.com/wazuh/wazuh-docker/v$tag/single-node/docker-compose.yml")
+              def=$(grep -m1 -oP 'API_PASSWORD=\K\S+' <<< "$upstream")
+              [[ -n "$def" ]] || { echo "Could not read Wazuh's default API password"; exit 1; }
+              code=$(curl -sk -o /dev/null -w '%{http_code}' -u "wazuh-wui:$def" -X POST https://127.0.0.1:55000/security/user/authenticate)
               [[ "$code" == 401 ]] && { echo "API ok, default password refused"; exit 0; }
               echo "Default password still works (HTTP $code)"; exit 1
             fi
