@@ -31,12 +31,15 @@ ready() {  # ready APP -> waits until the app answers
 
 # --- one pair per app: put_APP TAG writes something named TAG, has_APP TAG reads it back
 VW_HASH=$(openssl rand -base64 32)
-put_vaultwarden() {
-    local enc body
+put_vaultwarden() {  # registers TAG@example.com the way the web vault does: ask for a token, then finish
+    local enc body token out u; u="$(url vaultwarden)/identity/accounts/register"
     enc="2.$(openssl rand -base64 16)|$(openssl rand -base64 32)|$(openssl rand -base64 32)"
-    body=$(jq -n --arg e "$1@example.com" --arg h "$VW_HASH" --arg k "$enc" \
-        '{email: $e, name: "ci", masterPasswordHash: $h, key: $k, kdf: 0, kdfIterations: 600000, keys: {publicKey: "cHVi", encryptedPrivateKey: $k}}')
-    post "$(url vaultwarden)/identity/accounts/register" "$body" -f > /dev/null
+    token=$(post "$u/send-verification-email" "{\"email\": \"$1@example.com\", \"name\": \"ci\", \"receiveMarketingEmails\": false}" -f -H 'Accept: application/json' | jq -r .)
+    body=$(jq -n --arg e "$1@example.com" --arg h "$VW_HASH" --arg k "$enc" --arg t "$token" \
+        '{email: $e, name: "ci", masterPasswordHash: $h, userSymmetricKey: $k, kdf: 0, kdfIterations: 600000,
+          userAsymmetricKeys: {publicKey: "cHVi", encryptedPrivateKey: $k}, emailVerificationToken: $t}')
+    out=$(post "$u/finish" "$body" -w '\n%{http_code}')
+    [[ "${out##*$'\n'}" == 200 ]] || { echo "vaultwarden registration: $out"; return 1; }
 }
 has_vaultwarden() {
     curl -fsS -m 30 -o /dev/null "$(url vaultwarden)/identity/connect/token" --data-urlencode grant_type=password --data-urlencode "username=$1@example.com" \

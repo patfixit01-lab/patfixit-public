@@ -1306,8 +1306,9 @@ app_helpers() {  # app_helpers NAME LIST -> the app's other containers in LIST (
 }
 
 down_containers() {  # -> "NAME STATE" for each deployed app, and each of its helper containers, that isn't up
-    local name c state all; all=$(container_names)
+    local name c state all paused; all=$(container_names); paused=$(paused_apps)
     for name in $(deployed_apps); do
+        [[ $'\n'"$paused"$'\n' == *$'\n'"$name"$'\n'* ]] && continue   # a running backup starts it again in a moment
         for c in "$name" $(app_helpers "$name" "$all"); do
             state=$(app_state "$c")
             case "$state" in running|starting) ;; *) echo "$c $state" ;; esac
@@ -1660,8 +1661,8 @@ backup_checksum() {  # backup_checksum FILE -> 0 matches FILE.sha256, 1 doesn't,
 
 # Checksum and manifest written next to each archive. Copied into the nightly script, so it
 # uses nothing but its arguments.
-write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT_HOME VERSION
-    local archive=$1 listing=$2 base=$3 version=$4 name dir
+write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT_HOME VERSION [NOTES]
+    local archive=$1 listing=$2 base=$3 version=$4 notes=${5:-} name dir
     name=$(basename "$archive"); dir=$(dirname "$archive")
     (cd "$dir" && sha256sum "$name" > "$name.sha256.partial" && mv "$name.sha256.partial" "$name.sha256") || return 1
     {
@@ -1675,8 +1676,20 @@ write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT
         echo "entries=$(wc -l < "$listing")"
         awk 'NF {print "app=" $1 " port=" $2}' "$base/config/apps.map" 2>/dev/null
         awk -F/ '$1 == "data" && $3 == "dumps" && $4 != "" {print "dump=" $0}' "$listing"
+        [[ -z "$notes" ]] || printf '%s\n' "$notes"
         docker ps -a --filter name=patfixit_ --format 'container={{.Names}} image={{.Image}} state={{.State}}' 2>/dev/null || true  # informational: Docker being down must not drop the manifest
     } > "$archive.manifest.partial" && mv "$archive.manifest.partial" "$archive.manifest"
+}
+
+backup_warnings() {  # backup_warnings ARCHIVE -> warns about what went wrong while it was made; 1 if nothing did
+    local line found=1
+    while IFS= read -r line; do
+        case "$line" in
+            dump_failed=*) warn "⚠️ The dump of ${line#*=} failed when this backup was made; a dump in it is older"; found=0 ;;
+            live=*)        warn "⚠️ ${line#*=} was copied while it was running, so its database may be inconsistent"; found=0 ;;
+        esac
+    done < <(cat "$1.manifest" 2>/dev/null)
+    return "$found"
 }
 
 find_backup() {  # find_backup FILE_OR_NAME -> full path
@@ -1748,7 +1761,9 @@ verify_backup() {  # verify_backup [FILE] [--full] -> newest backup by default; 
     fi
     rm -rf "${tmp:?}"; rm -f "$listing"
 
-    if (( rc == 0 )); then log "✅ Backup is readable and complete: $(basename "$file") ($n entries)"
+    if (( rc == 0 )) && backup_warnings "$file"; then
+        warn "⚠️ Backup is readable, but see the warning(s) above: $(basename "$file") ($n entries)"
+    elif (( rc == 0 )); then log "✅ Backup is readable and complete: $(basename "$file") ($n entries)"
     else error "❌ Backup has problems: $file"; fi
     return "$rc"
 }
@@ -1756,8 +1771,9 @@ verify_backup() {  # verify_backup [FILE] [--full] -> newest backup by default; 
 # Database dumps, written next to each database's files before every backup, so a backup
 # can be restored even if the live files were mid-write. Copied into the nightly script.
 # shellcheck disable=SC2016  # the commands are expanded inside the database container, on purpose
-dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database failed to dump
+dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database failed to dump (names in DUMPS_FAILED)
     local data=$1 rc=0 c out
+    DUMPS_FAILED=()
     running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
     dump() {  # dump CONTAINER FILE COMMAND
         local c=$1 file=$2; shift 2
@@ -1765,7 +1781,7 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
         if ( umask 077; docker exec "$c" sh -c "$*" | gzip > "$file.partial" ) && [[ -s "$file.partial" ]]; then
             mv "$file.partial" "$file"
         else
-            rm -f "$file.partial"; echo "database dump FAILED: $c" >&2; return 1
+            rm -f "$file.partial"; echo "database dump FAILED: $c" >&2; DUMPS_FAILED+=("$c"); return 1
         fi
     }
     for c in postgres immich_db guacamole_db; do
@@ -1784,9 +1800,153 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
     return $rc
 }
 
+# ------------------------- consistent copies -------------------------
+# These apps keep a database inside their own folder, and copying that while it is being written can give
+# a copy that doesn't open. Vaultwarden has a backup command and Nextcloud a maintenance mode; the others
+# are stopped for as long as their copy takes. One app at a time. All of this goes into the nightly script
+# too, so it uses only $BASE, $DATA, $BACKUP and the log functions.
+#
+# $BASE/.backup.paused lists the apps that are offline right now ("NAME METHOD"). If a backup is killed or
+# the power fails, Docker doesn't start a stopped container again, so the next backup or health check does.
+consistent_apps() { echo "vaultwarden nextcloud uptime-kuma homeassistant activepieces nginx-proxy-manager paperless homarr"; }
+APP_SETTLE=5          # seconds to let Nextcloud finish requests that were under way
+STAGE_DIR=""          # copies made while an app was offline; tar takes them instead of the live files
+STAGE_EXCLUDES=(); STAGE_MEMBERS=(); BACKUP_NOTES=(); COPIED_LIVE=(); NOT_RESTARTED=(); DUMPS_FAILED=()
+
+container_up() { [[ "$(docker inspect -f '{{.State.Running}}' "patfixit_$1" 2>/dev/null)" == true ]]; }
+nextcloud_maintenance() { docker exec -u www-data patfixit_nextcloud php occ maintenance:mode "$@" 2>/dev/null; }
+
+pause_app() {  # pause_app NAME METHOD -> takes the app offline; written down first, so it is never forgotten
+    echo "$1 $2" >> "$BASE/.backup.paused" || return 1
+    case "$2" in
+        maintenance) nextcloud_maintenance --on >/dev/null && sleep "$APP_SETTLE" ;;
+        stop)        docker stop -t 60 "patfixit_$1" >/dev/null 2>&1 && ! container_up "$1" ;;
+    esac
+}
+
+resume_app() {  # resume_app NAME METHOD -> back online; 1 if it didn't come back
+    case "$2" in
+        maintenance) nextcloud_maintenance --off >/dev/null ;;
+        stop)        docker start "patfixit_$1" >/dev/null 2>&1; container_up "$1" ;;
+    esac || { error "❌ $1 did not start again after its backup copy. Check: docker logs patfixit_$1"; return 1; }
+    sed -i "/^$1 /d" "$BASE/.backup.paused"
+}
+
+resume_all() {  # every app that is still written down as offline
+    local name method list=()
+    [[ -s "$BASE/.backup.paused" ]] || return 0
+    mapfile -t list < "$BASE/.backup.paused"
+    while read -r name method; do
+        [[ "$name" =~ ^[a-z0-9-]+$ ]] || continue
+        # An interrupted "docker stop" goes on in the background: let it finish, or it would undo the start
+        if [[ "$method" == stop ]]; then docker stop -t 60 "patfixit_$name" >/dev/null 2>&1; fi
+        if resume_app "$name" "$method"; then log "✅ $name is online again (an earlier backup was interrupted)"; fi
+    done < <(printf '%s\n' "${list[@]}")
+}
+
+recover_paused() {  # outside a backup: brings back what an interrupted one left offline
+    [[ -s "$BASE/.backup.paused" ]] && command -v flock >/dev/null 2>&1 || return 0
+    ( flock -n 9 || exit 0; resume_all ) 9>> "$BASE/.backup.lock"
+}
+
+paused_apps() {  # apps that a backup, running right now, has taken offline
+    [[ -s "$BASE/.backup.paused" ]] && command -v flock >/dev/null 2>&1 || return 0
+    if ! ( flock -n 9 ) 9>> "$BASE/.backup.lock"; then cut -d' ' -f1 "$BASE/.backup.paused"; fi
+}
+
+backup_interrupted() {  # signal handler while a backup runs
+    trap '' INT TERM HUP
+    error "❌ Backup interrupted. Starting apps again..."
+    resume_all
+    drop_stage
+    rm -f "$BACKUP"/patfixit_*.tar.gz.partial
+    exit 130
+}
+
+drop_stage() { [[ "$STAGE_DIR" == "$BACKUP"/.stage.* ]] && rm -rf -- "${STAGE_DIR:?}"; STAGE_DIR=""; }
+
+stage_kb() {  # extra space the copies of offline apps need
+    local name kb total=0
+    for name in $(consistent_apps); do
+        container_up "$name" || continue
+        kb=$(du -sk "$DATA/$name" 2>/dev/null | cut -f1); total=$((total + ${kb:-0}))
+    done
+    echo "$total"
+}
+
+stage_vaultwarden() {  # its backup command writes a new database file next to the live one; no downtime
+    local dir="$DATA/vaultwarden/data" to="$STAGE_DIR/.stage/data/vaultwarden/data" before f new=""
+    [[ -f "$dir/db.sqlite3" ]] || return 1
+    before=$(find "$dir" -maxdepth 1 -name 'db_*.sqlite3')
+    docker exec patfixit_vaultwarden /vaultwarden backup >/dev/null 2>&1 || return 1
+    for f in "$dir"/db_*.sqlite3; do
+        [[ -f "$f" && $'\n'"$before"$'\n' != *$'\n'"$f"$'\n'* ]] && new=$f
+    done
+    [[ -n "$new" && "$(head -c 15 "$new" | tr -d '\0')" == "SQLite format 3" ]] || return 1
+    mkdir -p "$to" && chown --reference="$dir/db.sqlite3" "$new" && chmod --reference="$dir/db.sqlite3" "$new" \
+        && mv -- "$new" "$to/db.sqlite3" || return 1
+    for f in "" -wal -shm -journal; do STAGE_EXCLUDES+=("--exclude=data/vaultwarden/data/db.sqlite3$f"); done
+    STAGE_MEMBERS+=(".stage/data/vaultwarden/data/db.sqlite3")
+}
+
+stage_app() {  # stage_app NAME METHOD -> offline, copy, online. 1 if the copy failed; the app is started either way
+    local name=$1 method=$2 rc=0 t=$SECONDS conf="$STAGE_DIR/.stage/data/$1/html/config/config.php"
+    if pause_app "$name" "$method"; then
+        mkdir -p "$STAGE_DIR/.stage/data" && cp -a --reflink=auto "$DATA/$name" "$STAGE_DIR/.stage/data/" || rc=1
+    else rc=1; fi
+    resume_app "$name" "$method" || NOT_RESTARTED+=("$name")
+    # The copied settings say "in maintenance mode"; restored like that, Nextcloud would stay closed
+    if [[ "$method" == maintenance && $rc -eq 0 ]]; then sed -i "s/'maintenance' => true/'maintenance' => false/" "$conf" || rc=1; fi
+    if (( rc != 0 )); then rm -rf -- "${STAGE_DIR:?}/.stage/data/$name"; return 1; fi
+    STAGE_EXCLUDES+=("--exclude=data/$name"); STAGE_MEMBERS+=(".stage/data/$name")
+    t=$((SECONDS - t))
+    BACKUP_NOTES+=("consistent=$name method=$method downtime_s=$t")
+    log "   $name: consistent copy, offline ${t}s"
+}
+
+stage_apps() {  # consistent copies of every running app in consistent_apps
+    local name ok
+    STAGE_EXCLUDES=(); STAGE_MEMBERS=(); BACKUP_NOTES=(); COPIED_LIVE=(); NOT_RESTARTED=()
+    find "$BACKUP" -maxdepth 1 -type d -name '.stage.*' -mmin +60 -exec rm -rf {} + 2>/dev/null   # left by a killed backup
+    STAGE_DIR=$(mktemp -d "$BACKUP/.stage.XXXXXX") || return 1
+    for name in $(consistent_apps); do
+        container_up "$name" || continue   # not running: nothing writes to its files
+        ok=true
+        case "$name" in
+            vaultwarden)
+                if stage_vaultwarden; then
+                    BACKUP_NOTES+=("consistent=$name method=own-command downtime_s=0")
+                    log "   $name: consistent copy by its own backup command, no downtime"
+                else stage_app "$name" stop || ok=false; fi ;;
+            nextcloud)
+                case "$(nextcloud_maintenance)" in
+                    *"currently enabled"*)  BACKUP_NOTES+=("consistent=$name method=already-in-maintenance downtime_s=0") ;;
+                    *"currently disabled"*) stage_app "$name" maintenance || ok=false ;;
+                    *)                      stage_app "$name" stop || ok=false ;;   # not set up yet, or occ doesn't work
+                esac ;;
+            *) stage_app "$name" stop || ok=false ;;
+        esac
+        [[ "$ok" == true ]] && continue
+        warn "⚠️ $name: no consistent copy could be made, so it is copied while it runs"
+        COPIED_LIVE+=("$name"); BACKUP_NOTES+=("live=$name")
+    done
+}
+
+write_archive() {  # write_archive FILE -> tar's exit code; 1 = some files changed while being read (normal for running apps)
+    local staged=()
+    if (( ${#STAGE_MEMBERS[@]} > 0 )); then staged=(-C "$STAGE_DIR" "${STAGE_MEMBERS[@]}"); fi
+    tar -czf "$1" --anchored --no-wildcards ${STAGE_EXCLUDES[@]+"${STAGE_EXCLUDES[@]}"} --transform 's,^\.stage/,,' \
+        -C "$BASE" data config secrets ${staged[@]+"${staged[@]}"}
+}
+
+backup_notes() {  # the manifest lines about how this backup was made
+    printf '%s\n' ${BACKUP_NOTES[@]+"${BACKUP_NOTES[@]}"} ${DUMPS_FAILED[@]+"${DUMPS_FAILED[@]/#/dump_failed=}"} | sed '/^$/d'
+}
+
 backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of data+config+secrets?
     local need avail
     need=$(du -sk "$BASE/data" "$BASE/config" "$BASE/secrets" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    need=$((need + $(stage_kb)))
     avail=$(free_kb "$BACKUP")
     [[ "$avail" =~ ^[0-9]+$ ]] || return 0   # can't tell: don't block the backup
     if (( avail < need + 102400 )); then
@@ -1832,7 +1992,17 @@ with_backup_lock() {  # with_backup_lock CMD... -> one backup or restore at a ti
     ) 9> "$BASE/.backup.lock"
 }
 
-backup_now() { with_backup_lock backup_run; }
+backup_now() { with_backup_lock backup_guarded; }
+
+backup_guarded() {  # an interrupted backup must not leave apps offline
+    local rc
+    trap backup_interrupted INT TERM HUP
+    resume_all   # from an earlier backup that was killed
+    backup_run; rc=$?
+    drop_stage
+    trap - INT TERM HUP
+    return "$rc"
+}
 
 backup_run() {
     local archive rc listing copy_rc=0 part
@@ -1842,11 +2012,14 @@ backup_run() {
     backup_space_ok || return 1
     log "🗄️ Dumping databases..."
     dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup has its raw files, and maybe an older dump. See $LOG_FILE"
+    log "📸 Copying apps that keep their own database..."
+    stage_apps || { error "❌ Can't write to $BACKUP"; return 1; }
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
     log "💾 Creating backup (data, config, secrets)..."
     # Written as .partial and renamed once checked, so a bad backup never replaces a good one
-    (umask 077; tar -czf "$archive.partial" -C "$BASE" data config secrets 2>> "$LOG_FILE")
+    (umask 077; write_archive "$archive.partial" 2>> "$LOG_FILE")
     rc=$?
+    drop_stage
     listing=$(mktemp) || return 1
     # tar exit code 1 = some files changed while being read (normal for running apps)
     if (( rc > 1 )) || ! tar -tzf "$archive.partial" > "$listing" 2>> "$LOG_FILE" \
@@ -1855,15 +2028,17 @@ backup_run() {
         error "❌ Backup failed, older backups were kept — see $LOG_FILE"
         return 1
     fi
-    (umask 077; write_backup_sidecars "$archive" "$listing" "$BASE" "$VERSION") 2>> "$LOG_FILE" \
+    (umask 077; write_backup_sidecars "$archive" "$listing" "$BASE" "$VERSION" "$(backup_notes)") 2>> "$LOG_FILE" \
         || warn "⚠️ Backup is fine, but its checksum/manifest couldn't be written — see $LOG_FILE"
     rm -f "$listing"
-    (( rc == 1 )) && info "ℹ️ Some files changed while being read (normal for running apps); databases are covered by their dumps in data/<app>/dumps/."
+    (( rc == 1 )) && info "ℹ️ Some files changed while being read (normal for running apps); databases are covered by their dumps or consistent copies."
     prune_backups "$KEEP_BACKUPS"
     log "✅ Backup created and checked: $archive ($(du -h "$archive" | cut -f1))"
     log "   Checksum: $archive.sha256   Manifest: $archive.manifest"
     copy_backup_offsite "$archive" || copy_rc=1
-    (( copy_rc == 0 )) || { error "❌ The local backup is fine, but copying it to $BACKUP_COPY_DIR failed"; return 1; }
+    (( ${#NOT_RESTARTED[@]} == 0 )) || error "❌ The backup is fine, but still offline: ${NOT_RESTARTED[*]}"
+    (( copy_rc == 0 )) || error "❌ The local backup is fine, but copying it to $BACKUP_COPY_DIR failed"
+    (( copy_rc == 0 && ${#NOT_RESTARTED[@]} == 0 ))
 }
 
 remove_backup_files() {  # remove_backup_files -> reads archive paths on stdin; deletes each with its checksum and manifest
@@ -1899,11 +2074,12 @@ set -uo pipefail
 umask 077
 $(cron_path_line)
 BASE="$BASE"
+DATA="$DATA"
 BACKUP="$BACKUP"
 KEEP=$KEEP_BACKUPS
 ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
 LISTING=\$(mktemp) || exit 1
-trap 'rm -f "\$LISTING"' EXIT
+trap 'rm -f "\$LISTING"; drop_stage' EXIT
 NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
 NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
 $(declare -f notify)
@@ -1912,6 +2088,9 @@ $(declare -f dump_databases)
 $(declare -f backup_listing_ok)
 $(declare -f write_backup_sidecars)
 $(declare -f remove_backup_files)
+$(declare -f consistent_apps container_up nextcloud_maintenance pause_app resume_app resume_all backup_interrupted drop_stage stage_kb stage_vaultwarden stage_app stage_apps write_archive backup_notes)
+APP_SETTLE=$APP_SETTLE; STAGE_DIR=""
+STAGE_EXCLUDES=(); STAGE_MEMBERS=(); BACKUP_NOTES=(); COPIED_LIVE=(); NOT_RESTARTED=(); DUMPS_FAILED=()
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
 $(declare -f free_kb copy_backup_offsite)
@@ -1919,26 +2098,37 @@ if command -v flock >/dev/null 2>&1; then
     exec 9> "\$BASE/.backup.lock"
     flock -w 3600 9 || fail "another backup or restore was still running after an hour"
 fi
-# About as much room as the newest backup took; a full disk would stop the databases too
+trap backup_interrupted INT TERM HUP
+resume_all   # from an earlier backup that was killed
+# About as much room as the newest backup took, plus the copies of offline apps; a full disk would stop the databases too
 last=\$(find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %s\n' | sort -rn | awk 'NR == 1 {print int(\$2 / 1024)}')
-avail=\$(free_kb "\$BACKUP")
-if [[ -n "\$last" && "\$avail" =~ ^[0-9]+\$ ]] && (( avail < last + last / 10 + 1024 )); then
-    fail "not enough free space in \$BACKUP: \$((avail / 1024)) MiB free, the newest backup is \$((last / 1024)) MiB"
+avail=\$(free_kb "\$BACKUP"); stage=\$(stage_kb)
+if [[ -n "\$last" && "\$avail" =~ ^[0-9]+\$ ]] && (( avail < last + last / 10 + 1024 + stage )); then
+    fail "not enough free space in \$BACKUP: \$((avail / 1024)) MiB free, the newest backup is \$((last / 1024)) MiB, and copies of apps with their own database need \$((stage / 1024)) MiB"
 fi
 if ! dump_databases "\$BASE/data"; then
     echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up, maybe with an older dump"
     notify "database dump FAILED" "The nightly backup has the raw database files, and maybe an older dump. See $LOG_DIR/backup.log" high
 fi
-tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
+stage_apps || fail "can't write to \$BACKUP"
+write_archive "\$ARCHIVE.partial"
 rc=\$?
+drop_stage
+if (( \${#COPIED_LIVE[@]} > 0 )); then
+    notify "backup copy may be inconsistent" "Copied while running: \${COPIED_LIVE[*]}. See $LOG_DIR/backup.log" high
+fi
+if (( \${#NOT_RESTARTED[@]} > 0 )); then
+    notify "app still offline after the backup" "\${NOT_RESTARTED[*]}. Check: docker logs patfixit_\${NOT_RESTARTED[0]}" high
+fi
 (( rc > 1 )) && fail "tar exit \$rc"
 tar -tzf "\$ARCHIVE.partial" > "\$LISTING" && backup_listing_ok "\$LISTING" || fail "archive check"
 mv "\$ARCHIVE.partial" "\$ARCHIVE" || fail "rename"
-write_backup_sidecars "\$ARCHIVE" "\$LISTING" "\$BASE" "$VERSION" || echo "\$(date '+%F %T') WARNING: checksum/manifest not written"
+write_backup_sidecars "\$ARCHIVE" "\$LISTING" "\$BASE" "$VERSION" "\$(backup_notes)" || echo "\$(date '+%F %T') WARNING: checksum/manifest not written"
 find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn \\
     | tail -n +\$((KEEP + 1)) | cut -d' ' -f2- | remove_backup_files
 echo "\$(date '+%F %T') backup OK: \$ARCHIVE"
 copy_backup_offsite "\$ARCHIVE" || { echo "\$(date '+%F %T') backup copy to \$BACKUP_COPY_DIR FAILED (local backup kept)"; notify "backup copy FAILED" "The local backup is fine, but copying it to \$BACKUP_COPY_DIR failed." high; exit 1; }
+(( \${#NOT_RESTARTED[@]} == 0 ))
 EOF
 }
 
@@ -2180,6 +2370,7 @@ health_problems() {  # one line per problem (container not running, disk low). L
 
 health_notify() {  # alerts only when the set of problems changes. Exit 1 while there are problems
     local now prev sent=true state="$CFG/health.state"
+    recover_paused
     now=$(health_problems)
     prev=$(cat "$state" 2>/dev/null || true)
     if [[ "$now" != "$prev" ]]; then
@@ -2208,7 +2399,9 @@ CFG="$CFG"
 APPS_FILE="$APPS_FILE"
 NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
 NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
+log() { echo "\$(date '+%F %T') \$*"; }; error() { log "\$@"; }
 $(declare -f deployed_apps app_state container_names app_helpers down_containers free_kb free_gb notify health_problems health_notify)
+$(declare -f container_up nextcloud_maintenance resume_app resume_all recover_paused paused_apps)
 health_notify
 EOF
 }
@@ -2239,6 +2432,7 @@ notify_test() {
 
 health_report() {  # returns 1 if an app is down or the disk is nearly full (useful for monitoring)
     local name state total bad=() bad_helpers=() disk mem rc=0
+    recover_paused
     total=$(deployed_apps | wc -l)
     while read -r name state; do   # only helper containers have a "_" in their name
         if [[ "$name" == *_* ]]; then bad_helpers+=("$name: $state"); else bad+=("$name: $state"); fi
@@ -2354,6 +2548,9 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
             *) diag_warn "Newest backup $newest has no checksum file (made before 19.4.0)" ;;
         esac
         if [[ -n "$(find "$BACKUP/$newest" -mmin +2880 2>/dev/null)" ]]; then diag_warn "Newest backup is more than 2 days old"; fi
+    fi
+    if [[ -s "$BASE/.backup.paused" && -z "$(paused_apps)" ]]; then
+        diag_warn "An interrupted backup left these offline: $(cut -d' ' -f1 "$BASE/.backup.paused" | xargs). Bring them back: sudo $0 health"
     fi
     if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
     for name in "$SECRETS:700" "$CREDS_FILE:600"; do
