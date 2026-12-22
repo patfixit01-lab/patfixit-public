@@ -309,7 +309,10 @@ app_env() {
         mongodb)
             env_line MONGO_INITDB_ROOT_USERNAME "admin"
             env_line MONGO_INITDB_ROOT_PASSWORD "$(get_secret MONGODB_ROOT_PASSWORD)" ;;
-        duplicati)    env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)" ;;
+        duplicati)
+            env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)"
+            # Without this a new install gets the image's published password, "changeme"
+            env_line DUPLICATI__WEBSERVICE_PASSWORD "$(get_secret DUPLICATI_PASSWORD)" ;;
         wazuh)
             # Replaces the image's published default API password. The API listens on ADMIN_BIND only.
             env_line API_USERNAME "wazuh-wui"
@@ -1213,6 +1216,9 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
             info "      The full list of your app addresses: $0 urls" ;;
+        duplicati)
+            info "   ℹ️ Password: DUPLICATI_PASSWORD in $CREDS_FILE. It is set again on every start, so"
+            info "      one changed in Duplicati's own settings doesn't last." ;;
     esac
 }
 
@@ -2113,6 +2119,10 @@ stale_image_note() {  # stale_image_note APP -> a warning when the running conta
             diag_warn "watchtower: still on containrrr/watchtower (archived, fails on Docker 29). Move to the maintained fork: sudo $0 deploy watchtower" ;;
         cadvisor:gcr.io/cadvisor/*)
             diag_warn "cadvisor: still on gcr.io, which gets no new releases. Move to ghcr.io/google/cadvisor: sudo $0 deploy cadvisor" ;;
+        duplicati:*)
+            img=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' patfixit_duplicati 2>/dev/null) || return 0
+            grep -q '^DUPLICATI__WEBSERVICE_PASSWORD=.' <<< "$img" \
+                || diag_warn "duplicati: deployed before 19.8.2, so its password is the published default (changeme) unless you changed it. Fix: sudo $0 deploy duplicati" ;;
         wazuh:*)
             [[ -d "$DATA/wazuh/etc" ]] || diag_warn "wazuh: deployed before 19.8.0, so agent keys live only inside the container and agents can't send events (port 1514). Redeploy: sudo $0 deploy wazuh, then re-enroll agents once" ;;
     esac

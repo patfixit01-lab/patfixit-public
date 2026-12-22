@@ -445,5 +445,13 @@ t "fitting image deploys"                   "$D"'free_gb() { echo 16; }; free_gb
 t "image just too big is skipped"           "$D"'free_gb() { echo 14; }; free_gb_at() { echo 999; }; ! deploy_many ntfy >/dev/null 2>&1 && [[ ! -d $DATA/ntfy ]]'
 t "replaced images freed after each app"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; before=$(grep -c "image prune -f" "$FAKE_LOG"); deploy_many ntfy dozzle >/dev/null 2>&1; [[ $(( $(grep -c "image prune -f" "$FAKE_LOG") - before )) -eq 2 ]]'
 
+# --- 19.8.2: restore safety, backup gaps, lost alerts, ignored arguments, Duplicati's default password
+t "duplicati gets a generated password"     'mkdir -p $DATA/duplicati; write_compose duplicati 0.0.0.0 8200 $DATA/duplicati; p=$(grep -m1 "^DUPLICATI_PASSWORD=" "$CREDS_FILE" | cut -d= -f2-)
+                                            [[ ${#p} -ge 32 ]] && grep -q "DUPLICATI__WEBSERVICE_PASSWORD: \"$p\"" $DATA/duplicati/docker-compose.yml'
+t "duplicati deploy says where the password is" 'out=$(deploy_many duplicati 2>&1); [[ "$out" == *"DUPLICATI_PASSWORD"* ]]'
+S='diag_warn() { echo "WARN $1"; }; '
+t "diagnose: duplicati without our password" "$S"'docker() { echo PATH=/bin; }; [[ "$(stale_image_note duplicati)" == *changeme* ]]'
+t "diagnose: duplicati with our password"   "$S"'docker() { echo DUPLICATI__WEBSERVICE_PASSWORD=x; }; [[ -z "$(stale_image_note duplicati)" ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
