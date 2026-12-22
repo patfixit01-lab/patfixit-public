@@ -1482,8 +1482,8 @@ update_os() {
 }
 
 # ========================= BACKUPS =========================
-backup_listing_ok() {  # backup_listing_ok [LISTING_FILE] -> a backup's file list has data/, config/ and secrets/
-    awk -F/ '{seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' "$@"
+backup_listing_ok() {  # backup_listing_ok [LISTING_FILE] -> a backup's file list has the folders data/, config/ and secrets/ (not just a link by that name)
+    awk -F/ 'NF > 1 {seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' "$@"
 }
 
 backup_is_valid() {  # backup_is_valid FILE -> reads the whole archive, checks all three folders are in it
@@ -1661,11 +1661,24 @@ copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BA
     log "📤 Copied and verified: $dest/$base"
 }
 
-backup_now() {
-    local archive rc listing copy_rc=0
+with_backup_lock() {  # with_backup_lock CMD... -> one backup or restore at a time: two would write the same dump files
+    if ! have flock; then "$@"; return; fi
+    (
+        flock -n 9 || { error "❌ Another backup or restore is running. Try again when it has finished."; exit 1; }
+        "$@"
+    ) 9> "$BASE/.backup.lock"
+}
+
+backup_now() { with_backup_lock backup_run; }
+
+backup_run() {
+    local archive rc listing copy_rc=0 part
+    for part in data config secrets; do
+        [[ ! -L "$BASE/$part" ]] || { error "❌ $BASE/$part is a symbolic link, so a backup would hold only the link, not your files. Move the whole folder with PATFIXIT_HOME, or use a mount."; return 1; }
+    done
     backup_space_ok || return 1
     log "🗄️ Dumping databases..."
-    dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup still has its raw files. See $LOG_FILE"
+    dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup has its raw files, and maybe an older dump. See $LOG_FILE"
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
     log "💾 Creating backup (data, config, secrets)..."
     # Written as .partial and renamed once checked, so a bad backup never replaces a good one
@@ -1710,12 +1723,18 @@ list_backups() {
         | sort -rn | cut -d' ' -f2-
 }
 
+cron_path_line() {  # cron's PATH is only /usr/bin:/bin: a docker elsewhere would look like "no databases running"
+    # shellcheck disable=SC2016  # expanded by the generated script, not here
+    printf '%s\n' 'PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"'
+}
+
 nightly_backup_script() {
     cat <<EOF
 #!/usr/bin/env bash
 # Installed by PatFixIt $VERSION — nightly backup of $BASE
 set -uo pipefail
 umask 077
+$(cron_path_line)
 BASE="$BASE"
 BACKUP="$BACKUP"
 KEEP=$KEEP_BACKUPS
@@ -1733,7 +1752,20 @@ $(declare -f remove_backup_files)
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
 $(declare -f copy_backup_offsite)
-dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
+if command -v flock >/dev/null 2>&1; then
+    exec 9> "\$BASE/.backup.lock"
+    flock -w 3600 9 || fail "another backup or restore was still running after an hour"
+fi
+# About as much room as the newest backup took; a full disk would stop the databases too
+last=\$(find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %s\n' | sort -rn | awk 'NR == 1 {print int(\$2 / 1024)}')
+avail=\$(df -Pk "\$BACKUP" 2>/dev/null | awk 'NR == 2 {print \$4}')
+if [[ -n "\$last" && "\$avail" =~ ^[0-9]+\$ ]] && (( avail < last + last / 10 + 1024 )); then
+    fail "not enough free space in \$BACKUP: \$((avail / 1024)) MiB free, the newest backup is \$((last / 1024)) MiB"
+fi
+if ! dump_databases "\$BASE/data"; then
+    echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up, maybe with an older dump"
+    notify "database dump FAILED" "The nightly backup has the raw database files, and maybe an older dump. See $LOG_DIR/backup.log" high
+fi
 tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
 rc=\$?
 (( rc > 1 )) && fail "tar exit \$rc"
@@ -1761,35 +1793,83 @@ setup_automated_backups() {
     deploy_app duplicati || true
 }
 
-restore_backup() {  # restore_backup FILE
-    local file stamp
+restore_backup() { with_backup_lock restore_run "$1"; }   # restore_backup FILE
+
+restore_undo() {  # restore_undo DIR -> puts the folders that were moved to DIR back in place
+    local part rc=0
+    for part in data config secrets; do
+        [[ -e "$1/$part" ]] || continue   # was never moved: don't touch the live one
+        if ! { rm -rf "${BASE:?}/$part" && mv "$1/$part" "$BASE/$part"; }; then error "❌ Could not put $part back — it is in $1"; rc=1; fi
+    done
+    rmdir "$1" 2>/dev/null
+    return "$rc"
+}
+
+rebase_compose_paths() {  # a backup from another PATFIXIT_HOME: its compose files would mount folders that aren't here
+    local f app old text n=0
+    for f in "$DATA"/*/docker-compose.yml; do
+        [[ -f "$f" ]] || continue
+        app=$(basename "$(dirname "$f")")
+        old=$(sed -nE "s|^ *- (/[^:]*)/data/$app/[^:]*:.*|\1|p" "$f" | sort -u)
+        [[ -n "$old" && "$old" != *$'\n'* && "$old" != "$BASE" ]] || continue
+        text=$(<"$f"); text=${text//"- $old/"/"- $BASE/"}
+        printf '%s\n' "$text" > "$f" || { error "❌ Could not update the paths in $f"; return 1; }
+        n=$((n + 1))
+        if grep -qF "$old/" "${f%.yml}.override.yml" 2>/dev/null; then warn "⚠️ ${f%.yml}.override.yml still points to $old — edit it yourself"; fi
+    done
+    (( n == 0 )) || info "ℹ️ This backup comes from another folder: updated the paths of $n app(s) to $BASE"
+}
+
+restore_run() {
+    local file old need avail running part
     file=$(find_backup "$1") || return 1
     file=$(realpath -- "$file")
     verify_backup "$file" || { error "Nothing was changed."; return 1; }
-    stamp=$(date +%F_%H%M%S)
+    old="$BASE/pre-restore_$(date +%F_%H%M%S)"
+
+    # The current data stays next to the restored data, so both have to fit
+    need=$(tar --numeric-owner -tvzf "$file" 2>/dev/null | awk '{s += $3} END {printf "%d", s / 1024}')
+    avail=$(df -Pk "$BASE" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need + 102400 )); then
+        error "❌ Not enough free space in $BASE: the backup unpacks to $((need / 1024)) MiB (+100 MiB spare), $((avail / 1024)) MiB free. Nothing was changed."
+        return 1
+    fi
 
     log "🛑 Stopping apps..."
     compose_each stop
-    log "📦 Moving current data to $BASE/pre-restore_$stamp ..."
-    mkdir -p "$BASE/pre-restore_$stamp"
-    local part
+    # A container that keeps running would go on using the old folder after the move
+    running=$(docker ps --filter name=^patfixit_ --format '{{.Names}}' 2>/dev/null) || running="(can't list containers)"
+    if [[ -n "$running" ]]; then
+        error "❌ Some containers are still running: $(xargs <<< "$running"). No data was changed; starting the apps again."
+        compose_each start
+        return 1
+    fi
+    log "📦 Moving current data to $old ..."
+    mkdir -p "$old" || { compose_each start; return 1; }
     for part in data config secrets; do
-        [[ -e "$BASE/$part" ]] && mv "$BASE/$part" "$BASE/pre-restore_$stamp/"
+        [[ -e "$BASE/$part" ]] || continue
+        if ! mv "$BASE/$part" "$old/"; then
+            error "❌ Could not move $BASE/$part (is it a mount point?) — putting everything back"
+            restore_undo "$old"; compose_each start
+            return 1
+        fi
     done
     if ! tar --numeric-owner -xzf "$file" -C "$BASE"; then
         error "❌ Restore failed — putting the previous data back"
-        rm -rf "${BASE:?}/data" "${BASE:?}/config" "${BASE:?}/secrets"
-        mv "$BASE/pre-restore_$stamp/"* "$BASE/"
+        for part in data config secrets; do rm -rf "${BASE:?}/$part"; done
+        restore_undo "$old"
         compose_each up -d
         return 1
     fi
+    rebase_compose_paths || return 1
+    ensure_network || warn "⚠️ Could not create the Docker network $NETWORK"
     log "🚀 Starting apps..."
     if ! compose_each up -d; then
         warn "⚠️ Data was restored, but some apps didn't start — check: sudo $0 status"
-        warn "   Previous data is in $BASE/pre-restore_$stamp"
+        warn "   Previous data is in $old"
         return 1
     fi
-    log "✅ Restored $(basename "$file"). Previous data kept in $BASE/pre-restore_$stamp"
+    log "✅ Restored $(basename "$file"). Previous data kept in $old"
 }
 
 # ========================= REPORTS =========================
@@ -1957,6 +2037,7 @@ health_check_script() {
 #!/usr/bin/env bash
 # Installed by PatFixIt $VERSION — scheduled health check of $BASE. Logs and alerts only when something changes.
 set -uo pipefail
+$(cron_path_line)
 BASE="$BASE"
 CFG="$CFG"
 APPS_FILE="$APPS_FILE"
