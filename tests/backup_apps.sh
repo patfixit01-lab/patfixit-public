@@ -32,7 +32,8 @@ ready() {  # ready APP -> waits until the app answers
 # --- one pair per app: put_APP TAG writes something named TAG, has_APP TAG reads it back
 VW_HASH=$(openssl rand -base64 32)
 put_vaultwarden() {
-    local enc="2.$(openssl rand -base64 16)|$(openssl rand -base64 32)|$(openssl rand -base64 32)" body
+    local enc body
+    enc="2.$(openssl rand -base64 16)|$(openssl rand -base64 32)|$(openssl rand -base64 32)"
     body=$(jq -n --arg e "$1@example.com" --arg h "$VW_HASH" --arg k "$enc" \
         '{email: $e, name: "ci", masterPasswordHash: $h, key: $k, kdf: 0, kdfIterations: 600000, keys: {publicKey: "cHVi", encryptedPrivateKey: $k}}')
     post "$(url vaultwarden)/identity/accounts/register" "$body" -f > /dev/null
