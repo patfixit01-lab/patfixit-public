@@ -453,6 +453,20 @@ S='diag_warn() { echo "WARN $1"; }; '
 t "diagnose: duplicati without our password" "$S"'docker() { echo PATH=/bin; }; [[ "$(stale_image_note duplicati)" == *changeme* ]]'
 t "diagnose: duplicati with our password"   "$S"'docker() { echo DUPLICATI__WEBSERVICE_PASSWORD=x; }; [[ -z "$(stale_image_note duplicati)" ]]'
 
+t "update APP only updates that app"        'record_app ntfy 1; record_app dozzle 2; update_app() { echo "$1" >> "$BASE/updated"; }; update_containers ntfy 2>/dev/null && [[ "$(cat "$BASE/updated")" == ntfy ]]'
+t "update of an app that isn't deployed fails" 'record_app ntfy 1; update_app() { echo "$1" >> "$BASE/updated"; }; ! update_containers ntfy nope 2>/dev/null && [[ ! -e "$BASE/updated" ]]'
+t "cleanup typo removes nothing"            ': > "$FAKE_LOG"; ! out=$(bash "$SCRIPT" cleanup --dryrun 2>&1) && [[ "$out" == *"--dryrun"* ]] && ! grep -qE "rmi|prune" "$FAKE_LOG"'
+t "commands without options refuse extras"  '! bash "$SCRIPT" backup now 2>/dev/null && [[ -z "$(list_backups)" ]] && ! bash "$SCRIPT" inventory --tvs 2>/dev/null'
+
+H='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; echo "immich 2283" > "$APPS_FILE"; df() { printf "x\nx 0 0 99999999 0 /\n"; }; '
+t "health: an alert that failed is sent later" "$H"'export FAKE_STATE_immich=exited FAKE_CURL_RC=7; health_notify >/dev/null; export FAKE_CURL_RC=0; : > "$TMP/curl.log"; health_notify >/dev/null; grep -q "immich is exited" "$TMP/curl.log" || exit 1
+                                            : > "$TMP/curl.log"; health_notify >/dev/null; [[ ! -s "$TMP/curl.log" ]]'
+I='docker() { case "$*" in "ps -a --format"*) printf "patfixit_immich\npatfixit_immich_db\npatfixit_ntfy\n" ;; *RestartCount*) echo 0 ;; *patfixit_immich_db) echo exited ;; inspect*) echo running ;; esac; }; '
+t "health sees a stopped helper container"  "$H$I"'! out=$(health_report) && [[ "$out" == *"immich_db: exited"* ]] && ! health_notify >/dev/null && grep -q "immich_db is exited" "$TMP/curl.log"'
+t "diagnose sees a stopped helper container" "$H$I"'dns_ok() { return 0; }; ! out=$(diagnose_report) && [[ "$out" == *"immich_db: exited"* ]]'
+t "scheduled health script sees helpers"    "$H"'HEALTH_CRON="$BASE/cron"; HEALTH_BIN="$BASE/hbin"; health_schedule 15 2>/dev/null; grep -q "^app_helpers ()" "$HEALTH_BIN" && grep -q "/usr/local/bin" "$HEALTH_BIN"'
+t "alert topic is not written to the log"   "$H"'notify_test 2>/dev/null; HEALTH_CRON="$BASE/cron"; HEALTH_BIN="$BASE/hbin"; health_schedule 15 2>/dev/null; grep -q "ntfy.example" "$LOG_FILE" && ! grep -q "ntfy.example/topic" "$LOG_FILE"'
+
 N='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; nightly_backup_script > "$BASE/nightly"; '
 t "nightly: a failed database dump alerts"  "$N"'mkdir -p "$BASE/b"; printf "#!/bin/sh\ncase \$1 in inspect) echo true ;; exec) exit 1 ;; esac\n" > "$BASE/b/docker"; chmod +x "$BASE/b/docker"
                                             PATH="$BASE/b:$PATH" bash "$BASE/nightly" >/dev/null 2>&1; grep -q "database dump FAILED" "$TMP/curl.log" && [[ -n "$(list_backups)" ]]'
@@ -472,6 +486,20 @@ t "restore into another folder fixes paths" 'deploy_many ntfy duplicati it-tools
                                             PATFIXIT_HOME="$new" bash -c "source \"$SCRIPT\"; ensure_layout; load_config; detect_compose; restore_backup \"$b\"" >/dev/null 2>&1
                                             f="$new/data/ntfy/docker-compose.yml"; d="$new/data/duplicati/docker-compose.yml"
                                             [[ $(cat "$new/data/ntfy/f") == one && $(stat -c %a "$f") == 600 ]] && grep -qF -- "- $new/data/ntfy/cache:" "$f" && grep -qF -- "- $new/backups:/backups" "$d" && grep -qF -- "- $new/data:/source:ro" "$d" && ! grep -rqF -- "- $BASE/" "$new/data"'
+
+# A certificate for "localhost" served on port 18767; the clock is moved past its end instead of making an expired one
+L='openssl req -x509 -newkey rsa:2048 -nodes -keyout "$BASE/k.pem" -out "$BASE/c.pem" -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
+   openssl s_server -accept 18767 -cert "$BASE/c.pem" -key "$BASE/k.pem" -quiet >/dev/null 2>&1 & p=$!; sleep 1; '
+t "nettest tls: expired an hour ago fails"  "$L"'date() { if [[ "$*" == +%s ]]; then echo $(( $(command date +%s) + 30 * 86400 + 3600 )); else command date "$@"; fi; }
+                                            out=$(nettest_run tls localhost 18767 2>&1); rc=$?; kill $p; [[ $rc -eq 1 && "$out" == *EXPIRED* ]]'
+t "nettest tls: self-signed isn't trusted"  "$L"'out=$(nettest_run tls localhost 18767 2>&1); rc=$?; kill $p; [[ $rc -eq 0 && "$out" == *"Not trusted"*self*signed* ]]'
+t "nettest tls: trusted and right name"     "$L"'export SSL_CERT_FILE="$BASE/c.pem"; out=$(nettest_run tls localhost 18767 2>&1); kill $p; [[ "$out" == *"Trusted"* && "$out" != *"Not trusted"* ]]'
+t "nettest tls: wrong host name is reported" "$L"'export SSL_CERT_FILE="$BASE/c.pem"; out=$(nettest_run tls 127.0.0.1 18767 2>&1); kill $p; [[ "$out" == *"Not trusted"*mismatch* ]]'
+
+t "proxmox storage flags full and offline"  'mkdir -p "$TMP/p2"; printf "#!/bin/sh\nhostname\n" > "$TMP/p2/pvesh"
+                                            printf "#!/bin/sh\nprintf \"Name Type Status Total Used Available %%%%\\nlocal dir active 100 91 9 91.20%%%%\\nnas nfs inactive 0 0 0 0.00%%%%\\nok dir active 100 20 80 20.00%%%%\\noff dir disabled 0 0 0 N/A\\n\"\n" > "$TMP/p2/pvesm"
+                                            printf "#!/bin/sh\necho \"  pve data 100.00g 88.10 12.00\"\n" > "$TMP/p2/lvs"; chmod +x "$TMP/p2/"*
+                                            out=$(PATH="$TMP/p2:$PATH" proxmox_report storage 2>&1); [[ "$out" == *"local is 91.20% full"* && "$out" == *"nas is inactive"* && "$out" == *"pve/data"*88.10* && "$out" != *"ok is"* && "$out" != *"off is"* ]]'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
