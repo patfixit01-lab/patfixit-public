@@ -445,5 +445,25 @@ t "fitting image deploys"                   "$D"'free_gb() { echo 16; }; free_gb
 t "image just too big is skipped"           "$D"'free_gb() { echo 14; }; free_gb_at() { echo 999; }; ! deploy_many ntfy >/dev/null 2>&1 && [[ ! -d $DATA/ntfy ]]'
 t "replaced images freed after each app"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; before=$(grep -c "image prune -f" "$FAKE_LOG"); deploy_many ntfy dozzle >/dev/null 2>&1; [[ $(( $(grep -c "image prune -f" "$FAKE_LOG") - before )) -eq 2 ]]'
 
+# --- 19.9.0: port conflicts. L sets the fake listeners ("proto address:port"), OWN the container publishing them.
+P='L="tcp 0.0.0.0:1"; OWN=""; ss() { while read -r a b; do echo "$a LISTEN 0 128 $b 0.0.0.0:*"; done <<< "$L"; }
+   docker() { case "$*" in "ps --filter publish="*) echo "$OWN" ;; *) command docker "$@" ;; esac; }; '
+t "port: taken default moves to the next free" "$P"'L="tcp 0.0.0.0:8087"; deploy_many ntfy >/dev/null 2>&1; [[ $(app_port_of ntfy) == 8088 ]] && [[ $(saved_port ntfy) == "$(app_port_of ntfy)" ]]'
+t "port: own running container keeps its port" "$P"'deploy_many ntfy >/dev/null 2>&1; L="tcp 0.0.0.0:8087"; OWN=patfixit_ntfy; deploy_many ntfy >/dev/null 2>&1; [[ $(app_port_of ntfy) == 8087 ]]'
+t "port: saved port taken later moves and warns" "$P"'deploy_many ntfy >/dev/null 2>&1; L="tcp 0.0.0.0:8087"; OWN=other; out=$(deploy_many ntfy 2>&1)
+                                            [[ $(app_port_of ntfy) == 8088 && $(grep -c "^ntfy:" "$PORTS_FILE") == 1 && "$out" == *"8087 is now used by container other"*"moved to 8088"* ]]'
+t "port: similar container name isn't the owner" "$P"'L="tcp 0.0.0.0:8087"; OWN=patfixit_ntfy2; ! app_holds_port ntfy 8087 tcp'
+t "port: Docker error never moves a saved port" "$P"'echo ntfy:8087 >> "$PORTS_FILE"; L="tcp 0.0.0.0:8087"; docker() { return 1; }; [[ $(get_port ntfy 8087) == 8087 ]]'
+t "port: other address isn't a conflict for a saved port" "$P"'echo dozzle:8888 >> "$PORTS_FILE"; ADMIN_BIND=127.0.0.1; L="tcp 192.0.2.10:8888"; [[ $(get_port dozzle 8888) == 8888 ]]'
+t "port: two apps never get the same one"  "$P"'a=$(get_port one 9100); b=$(get_port two 9100); [[ $a == 9100 && $b == 9101 ]]'
+t "port: listener forms are understood"    "$P"'L="tcp [::]:81"; port_in_use 81 tcp 127.0.0.1 && ! port_in_use 81 udp && ! port_in_use 8 && L="udp 127.0.0.53%lo:53" && port_in_use 53 udp && ! port_in_use 53 tcp'
+t "port: no free port left is an error"    "$P"'port_in_use() { return 0; }; ! get_port demo 65530 2>/dev/null && [[ ! -s "$PORTS_FILE" ]]'
+t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 21115) == 21117 ]]'
+t "port: taken fixed port stops the deploy" "$P"'L="tcp 0.0.0.0:1514"; OWN=siem; ! out=$(deploy_many wazuh 2>&1) && [[ "$out" == *"needs port 1514/tcp"*"container siem"* && ! -d $DATA/wazuh && ! -s "$PORTS_FILE" ]]'
+t "port: rustdesk checks UDP separately"   "$P"'L="udp 0.0.0.0:21116"; ! check_fixed_ports rustdesk 2>/dev/null && L="udp 0.0.0.0:21115" && check_fixed_ports rustdesk'
+t "port: redeploy with fixed ports works"  "$P"'deploy_many wazuh >/dev/null 2>&1; L="tcp 0.0.0.0:1514
+tcp 0.0.0.0:1515
+tcp 127.0.0.1:55000"; OWN=patfixit_wazuh; deploy_many wazuh >/dev/null 2>&1 && [[ $(app_port_of wazuh) == 1515 ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

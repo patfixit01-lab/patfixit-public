@@ -172,6 +172,14 @@ app duplicati     lscr.io/linuxserver/duplicati:latest              8200  8200  
 # Apps that can't work without another app. Added automatically on deploy.
 declare -A APP_NEEDS=([paperless]="redis")
 
+# Extra host ports an app publishes besides its main one. Clients expect exactly these numbers, so they
+# are never moved: a deploy stops when one is taken, and no other app is ever given one.
+declare -A APP_FIXED_PORTS=(
+    [wazuh]="1514/tcp 55000/tcp"
+    [rustdesk]="21115/tcp 21116/udp 21118/tcp"
+)
+FIXED_MAIN_APPS=" wazuh rustdesk "   # the main port of these can't move either
+
 # Images that change with the host or with what's already installed
 HOMARR_LEGACY_IMAGE="ghcr.io/ajnart/homarr:latest"   # 0.x, archived; kept only for existing installs
 IMMICH_ML_IMAGE="ghcr.io/immich-app/immich-machine-learning:release"
@@ -985,15 +993,86 @@ thermal_guard() {  # pause on hot single-board computers (e.g. Raspberry Pi)
 }
 
 # ========================= PORTS =========================
-port_in_use() { grep -Eq "[:.]$1\$" <<< "$(ss -Htuln 2>/dev/null | awk '{print $5}')"; }
+port_in_use() {  # port_in_use PORT [tcp|udp] [BIND] -> does a listener on this host clash with BIND:PORT? (default: any protocol and address)
+    ss -Htuln 2>/dev/null | awk -v p="$1" -v proto="${2:-}" -v bind="${3:-0.0.0.0}" '
+        { addr = port = $5; sub(/.*:/, "", port); sub(/:[^:]*$/, "", addr); sub(/%.*/, "", addr) }
+        port != p || (proto != "" && $1 != proto) { next }
+        bind == "0.0.0.0" || addr == bind || addr == "0.0.0.0" || addr == "*" || addr == "[::]" { found = 1 }
+        END { exit !found }'
+}
 port_reserved() { awk -F: -v p="$1" '$2 == p {found = 1} END {exit !found}' "$PORTS_FILE"; }
 
-get_port() {  # get_port NAME BASE_PORT -> stable host port for this app
+saved_port() { awk -F: -v n="$1" '$1 == n {print $2; exit}' "$PORTS_FILE"; }
+
+app_holds_port() {  # app_holds_port NAME PORT PROTO -> is it the app's own running container that uses the port?
+    local names
+    names=$(docker ps --filter "publish=$2/$3" --format '{{.Names}}' 2>/dev/null) || return 0   # can't tell: leave the port alone
+    grep -qxF "patfixit_$1" <<< "$names"
+}
+
+port_holder() {  # port_holder PORT PROTO -> who uses the port, for messages
+    local who
+    who=$(docker ps --filter "publish=$1/$2" --format '{{.Names}}' 2>/dev/null | xargs)
+    [[ -n "$who" ]] && { echo "container $who"; return; }
+    who=$(ss -Htulnp 2>/dev/null | awk -v p="$1" -v proto="$2" '
+        $1 == proto && $5 ~ (":" p "$") && match($0, /\(\("[^"]+"/) { print substr($0, RSTART + 3, RLENGTH - 4); exit }')
+    echo "${who:-another program}"
+}
+
+is_fixed_port() {  # is_fixed_port PORT -> kept free for the app that can only use this number
+    local name
+    [[ " ${APP_FIXED_PORTS[*]} " == *" $1/"* ]] && return 0
+    for name in $FIXED_MAIN_APPS; do [[ "${APP_PORT[$name]}" == "$1" ]] && return 0; done
+    return 1
+}
+
+fixed_port_bind() {  # fixed_port_bind NAME PORT -> address that fixed port listens on
+    case "$1:$2" in
+        "wazuh:$WAZUH_API_PORT") echo "$ADMIN_BIND" ;;
+        *)                       app_bind "$1" ;;
+    esac
+}
+
+check_fixed_ports() {  # check_fixed_ports NAME -> 1 if a port that can't move is used by something else
+    local name=$1 spec port proto main rc=0 specs=()
+    read -r -a specs <<< "${APP_FIXED_PORTS[$name]:-}"
+    if [[ "$FIXED_MAIN_APPS" == *" $name "* ]]; then
+        main=$(saved_port "$name"); specs+=("${main:-${APP_PORT[$name]}}/tcp")
+    fi
+    for spec in "${specs[@]}"; do
+        port=${spec%/*}; proto=${spec#*/}
+        port_in_use "$port" "$proto" "$(fixed_port_bind "$name" "$port")" || continue
+        app_holds_port "$name" "$port" "$proto" && continue
+        error "❌ $name needs port $port/$proto, which is used by $(port_holder "$port" "$proto")"
+        rc=1
+    done
+    (( rc == 0 )) || error "   $name can't use another port, so nothing was changed. Free the port, then deploy again."
+    return "$rc"
+}
+
+get_port() {  # get_port NAME BASE_PORT -> stable host port for this app; moves only when something else took it
     local name=$1 p=$2 existing
-    existing=$(awk -F: -v n="$name" '$1 == n {print $2; exit}' "$PORTS_FILE")
-    if [[ -n "$existing" ]]; then echo "$existing"; return; fi
-    while port_in_use "$p" || port_reserved "$p"; do p=$((p + 1)); done
-    echo "$name:$p" >> "$PORTS_FILE"
+    existing=$(saved_port "$name")
+    if [[ "$FIXED_MAIN_APPS" == *" $name "* ]]; then   # already checked by check_fixed_ports
+        [[ -n "$existing" ]] || { existing=$p; echo "$name:$p" >> "$PORTS_FILE"; }
+        echo "$existing"; return
+    fi
+    if [[ -n "$existing" ]]; then
+        if ! port_in_use "$existing" tcp "$(app_bind "$name")" || app_holds_port "$name" "$existing" tcp; then
+            echo "$existing"; return
+        fi
+    fi
+    while port_in_use "$p" || port_reserved "$p" || is_fixed_port "$p"; do
+        p=$((p + 1))
+        (( p <= 65535 )) || { error "❌ No free port for $name (searched from $2)"; return 1; }
+    done
+    if [[ -n "$existing" ]]; then
+        warn "⚠️ $name: port $existing is now used by $(port_holder "$existing" tcp) — moved to $p."
+        warn "   Update bookmarks, dashboards and proxy hosts that use the old port."
+        sed -i "s/^$name:.*/$name:$p/" "$PORTS_FILE"
+    else
+        echo "$name:$p" >> "$PORTS_FILE"
+    fi
     echo "$p"
 }
 
@@ -1220,10 +1299,13 @@ deploy_app() {
     local name=$1
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
     thermal_guard
+    check_fixed_ports "$name" || return 1
 
     local dir="$DATA/$name" port="-" bind
     bind=$(app_bind "$name")
-    [[ "${APP_INTERNAL[$name]}" != "-" ]] && port=$(get_port "$name" "${APP_PORT[$name]}")
+    if [[ "${APP_INTERNAL[$name]}" != "-" ]]; then
+        port=$(get_port "$name" "${APP_PORT[$name]}") || return 1
+    fi
 
     mkdir -p "$dir"
     app_prepare_dirs "$name" "$dir"
