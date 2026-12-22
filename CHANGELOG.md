@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Apps with their own database were copied while it was being written**, so a backup could hold a copy that doesn't open. Before the archive is made, PatFixIt now takes a consistent copy of Vaultwarden, Nextcloud, Uptime Kuma, Home Assistant, Activepieces, Nginx Proxy Manager, Paperless and Homarr, one at a time, in manual and nightly backups:
+  - Vaultwarden with its own backup command, without downtime;
+  - Nextcloud in maintenance mode, for as long as all its files take to copy;
+  - the others stopped while their folder is copied, then started again.
+- The app is started again when its copy fails or the backup is interrupted. If the backup is killed or the server loses power, the next backup, `health` or scheduled health check starts it.
+- **A failed database dump passed `verify-backup` as "readable and complete"**, with an older dump inside. The manifest now records it, and `verify-backup` warns.
+- The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
+
+### Added
+- Each app's downtime is printed, and recorded in the manifest (`consistent=APP method=… downtime_s=…`). An app that could only be copied live is recorded as `live=APP`; the nightly backup sends an alert for it.
+- `diagnose` points out apps that an interrupted backup left offline.
+- CI writes data through all eight apps, backs up, restores and reads it back, checks every SQLite database in the archive, and interrupts a backup halfway (SIGTERM and SIGKILL).
+
+### Upgrading
+- Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
+- Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
+- Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
+
+### Not tested
+- A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
+
 ## 19.9.0
 
 ### Added

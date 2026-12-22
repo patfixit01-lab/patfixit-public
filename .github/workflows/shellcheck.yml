@@ -466,10 +466,41 @@ jobs:
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 60 "$c" 2>&1; done
 
+  backup-apps:
+    # Writes data through real apps, backs up, restores and reads it back. Also interrupts a backup halfway
+    name: backup-apps (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [compose-validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: a
+            apps: vaultwarden uptime-kuma homeassistant nginx-proxy-manager
+          - group: b
+            apps: nextcloud paperless homarr activepieces
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Use one address if the runner itself holds port 443   # see deploy-access
+        run: |
+          if sudo ss -Hltnp | grep -E ':443 '; then
+            sudo env PATFIXIT_HOME=/opt/patfixit-ci bash -c 'source ./patfixit.sh; ensure_layout; load_config; set_config PROXY_BIND 127.0.0.1'
+          fi
+      - name: Write, back up, restore, read back
+        env:
+          APPS: ${{ matrix.apps }}
+        run: |
+          # shellcheck disable=SC2086  # one app per word
+          sudo env CI=true PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=30 NON_INTERACTIVE=true bash tests/backup_apps.sh $APPS
+      - name: Logs on failure
+        if: failure()
+        run: df -h /; sudo docker ps -a; sudo tail -n 40 /opt/patfixit-ci/logs/patfixit.log; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 40 "$c" 2>&1; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access, backup-apps]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

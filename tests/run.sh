@@ -588,5 +588,81 @@ t "release: guacamole needs guacd and its database" "$R"'; record_app guacamole 
                                             curl() { echo "$C"; }; docker() { echo "$RUN"; }; functional_check guacamole && DB=unhealthy && ! functional_check guacamole \
                                               && DB=running && RUN=false && ! functional_check guacamole && RUN=true && C=404 && ! functional_check guacamole'
 
+# --- consistent backups: apps with their own database are copied while nothing writes to them.
+# Fake Docker with a state file per app in $CT. An app writes "flushed" to its data when it stops and
+# "after" when it starts again, so a copy made at the wrong moment shows.
+mkdir -p "$TMP/cbin"
+cat > "$TMP/cbin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$CT/calls"
+c="${*: -1}"; app="${c#patfixit_}"
+case "$*" in
+    "compose version"*) exit 0 ;;
+    "inspect -f {{.State.Running}} "*) if [[ -f "$CT/$app" ]]; then cat "$CT/$app"; else exit 1; fi ;;
+    "stop "*)  [[ ! -e "$CT/nostop" ]] || exit 1; echo false > "$CT/$app"; echo flushed > "$CDATA/$app/f" ;;
+    "start "*) [[ ! -e "$CT/nostart" ]] || exit 1; echo true > "$CT/$app"; echo after > "$CDATA/$app/f" ;;
+    "exec patfixit_vaultwarden /vaultwarden backup")
+        [[ ! -e "$CT/oldvw" ]] || exit 1
+        printf 'SQLite format 3 snapshot' > "$CDATA/vaultwarden/data/db_20260101_020000.sqlite3" ;;
+    *"occ maintenance:mode --on")  echo true > "$CT/maint"; sed -i "s/=> false/=> true/" "$CDATA/nextcloud/html/config/config.php"; echo flushed > "$CDATA/nextcloud/f" ;;
+    *"occ maintenance:mode --off") echo false > "$CT/maint"; sed -i "s/=> true/=> false/" "$CDATA/nextcloud/html/config/config.php"; echo after > "$CDATA/nextcloud/f" ;;
+    *"occ maintenance:mode") if [[ "$(cat "$CT/maint")" == true ]]; then echo "Maintenance mode is currently enabled"; else echo "Maintenance mode is currently disabled"; fi ;;
+esac
+STUB
+chmod +x "$TMP/cbin/docker"
+Q='export CT="$BASE/ct" CDATA="$DATA" PATH="$TMP/cbin:$PATH"; mkdir -p "$CT"; : > "$CT/calls"; hash -r; APP_SETTLE=0
+   up() { local a; for a in "$@"; do mkdir -p "$DATA/$a"; echo live > "$DATA/$a/f"; echo true > "$CT/$a"; echo "services: {}" > "$DATA/$a/docker-compose.yml"; record_app "$a" 1; done; }
+   newest() { echo "$BACKUP/$(list_backups | head -n 1)"; }
+   inside() { tar -xzOf "$(newest)" "$1"; }
+   stages() { find "$BACKUP" -name ".stage.*"; }
+   '
+for a in uptime-kuma homeassistant activepieces nginx-proxy-manager paperless homarr; do
+    t "consistent: $a is copied while stopped" "$Q"'up '"$a"'; backup_now && [[ $(inside data/'"$a"'/f) == flushed && $(cat "$CT/'"$a"'") == true && -z "$(stages)" ]]'
+done
+t "consistent: app folders with a similar name stay in the backup" "$Q"'up homarr; mkdir -p "$DATA/homarr-0.x"; echo old > "$DATA/homarr-0.x/f"; backup_now && [[ $(inside data/homarr-0.x/f) == old && $(inside data/homarr/f) == flushed ]]'
+t "consistent: each file is in the archive once" "$Q"'up uptime-kuma homarr; backup_now && [[ $(tar -tzf "$(newest)" | grep -v "/$" | sort | uniq -d | wc -l) -eq 0 && $(tar -tzf "$(newest)" | grep -c stage) -eq 0 ]]'
+t "consistent: one app is offline at a time"   "$Q"'up uptime-kuma homarr; backup_now; [[ $(grep -E "docker (stop|start)" "$CT/calls" | awk "{print \$2}" | xargs) == "stop start stop start" ]]'
+t "consistent: an app you stopped stays stopped" "$Q"'up uptime-kuma; echo false > "$CT/uptime-kuma"; backup_now && [[ $(cat "$CT/uptime-kuma") == false && $(inside data/uptime-kuma/f) == live ]]'
+t "consistent: other apps are never stopped"   "$Q"'up ntfy jellyfin; backup_now && ! grep -qE "docker (stop|start)" "$CT/calls"'
+V='up vaultwarden; mkdir -p "$DATA/vaultwarden/data"; for x in db.sqlite3 db.sqlite3-wal db.sqlite3-shm; do echo live > "$DATA/vaultwarden/data/$x"; done; echo mine > "$DATA/vaultwarden/data/db_20250101_000000.sqlite3"; '
+t "consistent: vaultwarden uses its own backup command, without a stop" "$Q$V"'backup_now && [[ $(inside data/vaultwarden/data/db.sqlite3) == "SQLite format 3 snapshot" ]] && ! grep -q "docker stop" "$CT/calls" \
+                                            && ! tar -tzf "$(newest)" | grep -qE "db.sqlite3-(wal|shm)"'
+t "consistent: vaultwarden's own files are left alone" "$Q$V"'backup_now; [[ $(ls "$DATA/vaultwarden/data" | xargs) == "db.sqlite3 db.sqlite3-shm db.sqlite3-wal db_20250101_000000.sqlite3" && $(inside data/vaultwarden/data/db_20250101_000000.sqlite3) == mine ]]'
+t "consistent: vaultwarden without that command is stopped" "$Q$V"'touch "$CT/oldvw"; backup_now && [[ $(inside data/vaultwarden/f) == flushed && $(inside data/vaultwarden/data/db.sqlite3) == live && $(cat "$CT/vaultwarden") == true ]]'
+NC='up nextcloud; echo false > "$CT/maint"; mkdir -p "$DATA/nextcloud/html/config"; printf "  \x27maintenance\x27 => false,\n" > "$DATA/nextcloud/html/config/config.php"; '
+t "consistent: nextcloud is copied in maintenance mode" "$Q$NC"'backup_now && [[ $(inside data/nextcloud/f) == flushed && $(cat "$CT/maint") == false ]] && ! grep -q "docker stop" "$CT/calls"'
+t "consistent: a restored nextcloud isn't stuck in maintenance mode" "$Q$NC"'backup_now && inside data/nextcloud/html/config/config.php | grep -q "=> false"'
+t "consistent: nextcloud already in maintenance mode is left so" "$Q$NC"'echo true > "$CT/maint"; backup_now && [[ $(cat "$CT/maint") == true ]] && ! grep -qE "mode --o|docker stop" "$CT/calls"'
+t "consistent: downtime is reported and in the manifest" "$Q"'up uptime-kuma; out=$(backup_now 2>&1) && [[ "$out" == *"uptime-kuma"*"offline "*s* ]] && grep -qE "^consistent=uptime-kuma method=stop downtime_s=[0-9]+$" "$(newest).manifest"'
+t "consistent: a failed copy still starts the app" "$Q"'up uptime-kuma; cp() { [[ "$*" != *uptime-kuma* ]] && command cp "$@"; }; out=$(backup_now 2>&1); [[ $(cat "$CT/uptime-kuma") == true && "$out" == *"uptime-kuma"*"while it runs"* && -z "$(stages)" ]] \
+                                            && grep -q "^live=uptime-kuma" "$(newest).manifest" && [[ -n $(inside data/uptime-kuma/f) ]]'
+t "consistent: a failed archive still starts the app" "$Q"'up uptime-kuma; tar() { return 2; }; ! backup_now && [[ $(cat "$CT/uptime-kuma") == true && -z "$(stages)" && -z "$(list_backups)" ]] && grep -q "docker stop" "$CT/calls"'
+t "consistent: an app that won't stop is copied live and flagged" "$Q"'up uptime-kuma; touch "$CT/nostop"; backup_now; [[ $(cat "$CT/uptime-kuma") == true ]] && grep -q "^live=uptime-kuma" "$(newest).manifest"'
+t "consistent: an app that won't start again fails the backup run" "$Q"'up uptime-kuma; touch "$CT/nostart"; ! out=$(backup_now 2>&1) && [[ "$out" == *"uptime-kuma did not start again"* && -n "$(list_backups)" ]] && grep -q "^uptime-kuma " "$BASE/.backup.paused"'
+t "consistent: a terminated backup starts the app" "$Q"'up uptime-kuma; cp() { if [[ "$*" == *uptime-kuma* ]]; then touch "$CT/copying"; sleep 2; fi; command cp "$@"; }
+                                            backup_now & p=$!; for _ in $(seq 50); do [[ -e "$CT/copying" ]] && break; sleep 0.1; done; kill -TERM $p; wait $p; [[ $? -eq 130 ]] || exit 1
+                                            [[ $(cat "$CT/uptime-kuma") == true && -z "$(stages)" && ! -s "$BASE/.backup.paused" ]] && grep -q "docker stop" "$CT/calls"'
+K='up uptime-kuma nextcloud; mkdir -p "$DATA/nextcloud/html/config"; echo x > "$DATA/nextcloud/html/config/config.php"; echo false > "$CT/uptime-kuma"; echo true > "$CT/maint"; printf "uptime-kuma stop\nnextcloud maintenance\n" > "$BASE/.backup.paused"; '
+t "consistent: apps left down by a crash are started by the next backup" "$Q$K"'backup_now && [[ $(cat "$CT/uptime-kuma") == true && $(cat "$CT/maint") == false && ! -s "$BASE/.backup.paused" ]]'
+t "consistent: apps left down by a crash are started by the health check" "$Q$K"'health_notify; [[ $(cat "$CT/uptime-kuma") == true && $(cat "$CT/maint") == false && ! -s "$BASE/.backup.paused" ]]'
+t "consistent: recovery waits for a stop that is still under way" "$Q$K"'echo true > "$CT/uptime-kuma"; health_notify; [[ $(grep -E "docker (stop|start)" "$CT/calls" | awk "{print \$2}" | xargs) == "stop start" && $(cat "$CT/uptime-kuma") == true ]]'
+t "consistent: the installed health script does that too" "$Q$K"'HEALTH_CRON="$BASE/cron"; HEALTH_BIN="$BASE/hbin"; health_schedule 15; sed -i "/^PATH=/d" "$HEALTH_BIN"; bash "$HEALTH_BIN"; [[ $(cat "$CT/uptime-kuma") == true && ! -s "$BASE/.backup.paused" ]]'
+t "consistent: no health alert for an app the backup stopped" "$Q"'command -v flock >/dev/null || exit 0; up uptime-kuma ntfy; echo "uptime-kuma stop" > "$BASE/.backup.paused"; app_state() { echo exited; }
+                                            exec 8> "$BASE/.backup.lock"; flock 8; out=$(down_containers); [[ "$out" == "ntfy exited" ]]'
+t "consistent: that app is reported once no backup runs" "$Q"'up uptime-kuma; echo "uptime-kuma stop" > "$BASE/.backup.paused"; app_state() { echo exited; }; [[ "$(down_containers)" == "uptime-kuma exited" ]]'
+t "consistent: diagnose points out an interrupted backup" "$Q$K"'dns_ok() { return 0; }; out=$(diagnose_report); [[ "$out" == *"interrupted backup"*uptime-kuma* ]]'
+t "consistent: the space check counts the extra copy" "$Q"'up uptime-kuma; head -c 3000000 /dev/urandom > "$DATA/uptime-kuma/big"; df() { printf "x\nx 0 0 108000 0 /\n"; }; ! out=$(backup_now 2>&1) && [[ "$out" == *"Not enough free space"* ]] && ! grep -q "docker stop" "$CT/calls"'
+t "consistent: restore brings back the consistent copy" "$Q"'up uptime-kuma; backup_now; docker() { return 0; }; restore_backup "$(list_backups)" && [[ $(cat "$DATA/uptime-kuma/f") == flushed ]]'
+t "consistent: the nightly script does the same" "$Q$V$NC"'up uptime-kuma; nightly_backup_script > "$BASE/nightly"; sed -i "/^PATH=/d" "$BASE/nightly"; out=$(bash "$BASE/nightly" 2>&1) || { echo "$out"; exit 1; }
+                                            [[ $(inside data/uptime-kuma/f) == flushed && $(inside data/nextcloud/f) == flushed && $(inside data/vaultwarden/data/db.sqlite3) == "SQLite format 3 snapshot" && $(cat "$CT/uptime-kuma") == true && $(cat "$CT/maint") == false && -z "$(stages)" ]] \
+                                              && grep -q "^consistent=uptime-kuma " "$(newest).manifest" && [[ "$out" == *"offline "* ]]'
+t "consistent: a terminated nightly backup starts the app" "$Q"'up uptime-kuma; nightly_backup_script > "$BASE/nightly"; sed -i "/^PATH=/d" "$BASE/nightly"
+                                            mkdir -p "$BASE/b"; printf "#!/bin/sh\ntouch \"$CT/copying\"; sleep 2; exec /bin/cp \"\$@\"\n" > "$BASE/b/cp"; chmod +x "$BASE/b/cp"
+                                            PATH="$BASE/b:$PATH" bash "$BASE/nightly" & p=$!; for _ in $(seq 50); do [[ -e "$CT/copying" ]] && break; sleep 0.1; done; kill -TERM $p; wait $p
+                                            [[ $(cat "$CT/uptime-kuma") == true && -z "$(stages)" && ! -s "$BASE/.backup.paused" ]] && grep -q "docker stop" "$CT/calls"'
+t "a failed database dump is in the manifest, and verify says so" 'mkdir -p $DATA/postgres/dumps; echo old | gzip > $DATA/postgres/dumps/postgres.sql.gz
+                                            docker() { case "$1 $2" in "inspect -f") [[ "$4" == patfixit_postgres ]] && echo true ;; *) return 1 ;; esac; }
+                                            backup_now; out=$(verify_backup 2>&1); grep -q "^dump_failed=patfixit_postgres$" "$BACKUP/$(list_backups).manifest" && [[ "$out" == *"dump of patfixit_postgres failed"* && "$out" != *"readable and complete"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
