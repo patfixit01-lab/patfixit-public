@@ -409,14 +409,25 @@ jobs:
           sudo test ! -e /opt/patfixit-ci/data/nginx-proxy-manager
           curl -fsS -o /dev/null http://127.0.0.1:80/
           sudo docker rm -f ci-port80
+      - name: Use one address if the runner itself holds port 443
+        # Some GitHub runners have their own program on 127.0.0.2:443, which blocks 0.0.0.0:443 (actions/runner-images#15496)
+        run: |
+          addr=0.0.0.0
+          if sudo ss -Hltnp | grep -E ':443 '; then
+            echo "::notice::Port 443 is held by the runner; testing with PROXY_BIND=127.0.0.1"
+            addr=127.0.0.1
+            sudo sed -i 's/^PROXY_BIND=.*/PROXY_BIND=127.0.0.1/' "$CFG/patfixit.env"
+            sudo grep -qx 'PROXY_BIND=127.0.0.1' "$CFG/patfixit.env"
+          fi
+          echo "PROXY_ADDR=$addr" >> "$GITHUB_ENV"
       - name: Deploy Nginx Proxy Manager and Guacamole
         run: $PF ./patfixit.sh deploy nginx-proxy-manager guacamole
       - name: Functional checks (tools/release.sh verify)
         run: $PF tools/release.sh verify
-      - name: Admin pages are local only, the proxy is not
+      - name: Admin pages are local only, the proxy listens on PROXY_BIND
         run: |
           sudo docker port patfixit_nginx-proxy-manager | tee ports
-          grep -q '^81/tcp -> 127\.0\.0\.1:' ports; grep -q '^80/tcp -> 0\.0\.0\.0:80$' ports; grep -q '^443/tcp -> 0\.0\.0\.0:443$' ports
+          grep -q '^81/tcp -> 127\.0\.0\.1:' ports; grep -qxF "80/tcp -> $PROXY_ADDR:80" ports; grep -qxF "443/tcp -> $PROXY_ADDR:443" ports
           grep -q '^8080/tcp -> 127\.0\.0\.1:' <<< "$(sudo docker port patfixit_guacamole)"
       - name: Guacamole accepts the generated password and refuses the default one
         run: |
