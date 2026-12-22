@@ -355,10 +355,60 @@ jobs:
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_) ci-wazuh-agent; do echo "=== $c"; sudo docker logs --tail 60 "$c" 2>&1; done
 
+  deploy-access:
+    # Nginx Proxy Manager and Guacamole: port conflicts, first-time database setup, and the replaced default password
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [lint-and-test, compose-validate]
+    env:
+      PF: sudo env PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=60 NON_INTERACTIVE=true VERIFY_TIMEOUT=240
+      CFG: /opt/patfixit-ci/config
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: A taken port 80 stops Nginx Proxy Manager before anything changes
+        run: |
+          sudo docker run -d --name ci-port80 -p 80:80 nginx:alpine
+          if out=$($PF ./patfixit.sh deploy nginx-proxy-manager 2>&1); then echo "$out"; echo "should have stopped"; exit 1; fi
+          printf '%s\n' "$out"
+          grep -q "needs port 80/tcp.*ci-port80" <<< "$out"
+          sudo test ! -e /opt/patfixit-ci/data/nginx-proxy-manager
+          curl -fsS -o /dev/null http://127.0.0.1:80/
+          sudo docker rm -f ci-port80
+      - name: Deploy Nginx Proxy Manager and Guacamole
+        run: $PF ./patfixit.sh deploy nginx-proxy-manager guacamole
+      - name: Functional checks (tools/release.sh verify)
+        run: $PF tools/release.sh verify
+      - name: Admin pages are local only, the proxy is not
+        run: |
+          sudo docker port patfixit_nginx-proxy-manager | tee ports
+          grep -q '^81/tcp -> 127\.0\.0\.1:' ports; grep -q '^80/tcp -> 0\.0\.0\.0:80$' ports; grep -q '^443/tcp -> 0\.0\.0\.0:443$' ports
+          sudo docker port patfixit_guacamole | grep -q '^8080/tcp -> 127\.0\.0\.1:'
+      - name: Guacamole accepts the generated password and refuses the default one
+        run: |
+          port=$(awk '$1 == "guacamole" {print $2}' "$CFG/apps.map")
+          pw=$(sudo grep -m1 '^GUACAMOLE_ADMIN_PASSWORD=' /opt/patfixit-ci/secrets/credentials.env | cut -d= -f2-)
+          login() { curl -s -o /dev/null -w '%{http_code}' --data-urlencode username=guacadmin --data-urlencode "password=$1" "http://127.0.0.1:$port/api/tokens"; }
+          [[ "$(login "$pw")" == 200 ]]
+          [[ "$(login guacadmin)" == 403 ]]
+      - name: The proxy reaches Guacamole by container name
+        run: sudo docker exec patfixit_nginx-proxy-manager curl -fsS -o /dev/null http://patfixit_guacamole:8080/
+      - name: Redeploy keeps ports, password and data; the backup holds a dump
+        run: |
+          sudo cp /opt/patfixit-ci/secrets/credentials.env before.env; cp "$CFG/ports.map" before.map
+          $PF ./patfixit.sh deploy nginx-proxy-manager guacamole
+          sudo cmp before.env /opt/patfixit-ci/secrets/credentials.env; cmp before.map "$CFG/ports.map"
+          $PF tools/release.sh verify
+          $PF ./patfixit.sh backup
+          dump=$(sudo zcat /opt/patfixit-ci/data/guacamole/dumps/guacamole_db.sql.gz)
+          grep -q "CREATE TABLE public.guacamole_user " <<< "$dump"
+      - name: Logs on failure
+        if: failure()
+        run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 60 "$c" 2>&1; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media, deploy-security]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media, deploy-security, deploy-access]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

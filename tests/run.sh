@@ -508,5 +508,13 @@ t "guacamole: database is dumped in backups" 'docker() { case "$1 $2" in "inspec
                                             dump_databases $DATA && zcat $DATA/guacamole/dumps/guacamole_db.sql.gz | grep -q "^-- dump"'
 t "guacamole: local only, not in the complete stack" '[[ $(app_bind guacamole) == 127.0.0.1 && " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" guacamole "* ]]'
 
+# --- 19.9.0: release checks for the new apps
+t "release: npm needs its API and port 80"  "$R"'; record_app nginx-proxy-manager 81; app_state() { echo running; }
+                                            curl() { case "$*" in *http_code*) echo "$C" ;; *) echo "$B" ;; esac; }
+                                            B="{\"status\":\"OK\"}"; C=200; functional_check nginx-proxy-manager && C=000 && ! functional_check nginx-proxy-manager && C=200 && B=bad && ! functional_check nginx-proxy-manager'
+t "release: guacamole needs guacd and its database" "$R"'; record_app guacamole 8089; DB=running; RUN=true; C=200; app_state() { if [[ "$1" == guacamole_db ]]; then echo "$DB"; else echo running; fi; }
+                                            curl() { echo "$C"; }; docker() { echo "$RUN"; }; functional_check guacamole && DB=unhealthy && ! functional_check guacamole \
+                                              && DB=running && RUN=false && ! functional_check guacamole && RUN=true && C=404 && ! functional_check guacamole'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
