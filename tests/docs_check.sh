@@ -25,7 +25,7 @@ for a in "${APP_ORDER[@]}"; do
     grep -qF "| \`$a\` |" "$README" || problem "README.md app table is missing '$a'"
 done
 
-for d in SECURITY.md docs/BACKUP-RESTORE.md docs/DEPLOYMENT.md docs/TROUBLESHOOTING.md; do
+for d in SECURITY.md docs/BACKUP-RESTORE.md docs/DEPLOYMENT.md docs/MIGRATIONS.md docs/TROUBLESHOOTING.md; do
     [[ -s "$ROOT/$d" ]] || problem "$d is missing or empty"
     grep -qF "($d)" "$README" || problem "README.md doesn't link $d"
 done

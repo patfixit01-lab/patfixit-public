@@ -9,9 +9,16 @@
   - the others stopped while their folder is copied, then started again.
 - The app is started again when its copy fails or the backup is interrupted. If the backup is killed or the server loses power, the next backup, `health` or scheduled health check starts it.
 - **A failed database dump passed `verify-backup` as "readable and complete"**, with an older dump inside. The manifest now records it, and `verify-backup` warns.
+- **Second copies could be readable for everyone** when the folder has default rights of its own (for example an ACL). They are now always mode 600, where the share supports that.
+- **Watchtower with `AUTO_UPDATE=true` updated databases without a backup.** It now only reports new images of apps with a database, and still installs the others.
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
 
 ### Added
+- **`update --check`** shows what `update` would change, and whether a backup would be made first. It pulls and changes nothing.
+- **A verified backup before an update.** `update`, `deploy` and the menu only give an app with data another image when there is a backup of it from the last 24 hours that passes `verify-backup`. Otherwise one is made. Without one, the app stays as it is and you get an alert.
+- **Pinned versions:** `PIN_<APP>=tag` in `config/patfixit.env`, applied by the next `update` or `deploy`. A value that isn't a tag stops the update of that app, it never falls back to the newest version.
+- After a rolled back update, PatFixIt names the backup to restore if the new version already changed the database.
+- [Migration plans](docs/MIGRATIONS.md) for Uptime Kuma 2 and Wazuh 5. Plans only: PatFixIt keeps installing version 1 and 4.14.
 - **Encrypted second copy (optional).** `BACKUP_COPY_ENCRYPT=age` or `gpg` encrypts what goes to `BACKUP_COPY_DIR`, archive and manifest, to a public key (`BACKUP_COPY_RECIPIENT`). The private key never needs to be on the server. If encryption can't work, no copy is made, not even a plain one. The local backup doesn't change.
 - `verify-backup` and `restore` open encrypted copies: `--identity KEY_FILE` for age, root's keyring for gpg.
 - `BACKUP_COPY_KEEP` deletes older second copies, only after a new one has arrived and been checked. Off by default.
@@ -26,9 +33,13 @@
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
 - Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
+- **`AUTO_UPDATE=true`?** Redeploy your apps once (`sudo ./patfixit.sh deploy <app>`), so Watchtower sees that it may only report them. `diagnose` lists the ones that still need it. Update them with `sudo ./patfixit.sh update`.
+- The first `update` after this makes a new backup, because older backups don't say how each app was copied.
+- `update` can take longer and take apps offline for a moment, for the backup.
 - `restore` stops at an option it doesn't know. Before, extra words were ignored.
 
 ### Not tested
+- The migration plans, and Watchtower's nightly schedule (CI runs it once, by hand).
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
 - An encrypted copy on a real NAS or USB share (CI uses a local folder), keys on a hardware token, and gpg keys with a passphrase.
 

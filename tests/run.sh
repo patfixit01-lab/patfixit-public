@@ -719,5 +719,114 @@ t "copy retention: a bad number turns it off" 'for v in 0 -1 all; do echo "BACKU
 t "diagnose checks the second copy's folder" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=/nonexistent/share; ! out=$(diagnose_report) && [[ "$out" == *"❌"*"/nonexistent/share"* ]]'
 t "diagnose says the second copy isn't encrypted" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=$BASE; out=$(diagnose_report); [[ "$out" == *"not encrypted"* ]]'
 
+# --- safer updates. Fake Docker with a registry ($CT/reg.IMAGE), local tags ($CT/tag.IMAGE) and containers ($CT/run.NAME = "IMAGE ID")
+mkdir -p "$TMP/ubin"
+cat > "$TMP/ubin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$CT/calls"
+key() { echo "${1//\//_}"; }
+reg() { cat "$CT/reg.$(key "$1")" 2>/dev/null; }
+run() { cat "$CT/run.$1" 2>/dev/null; }
+services() { awk '$1 == "image:" {i = $2} $1 == "container_name:" {print $2, i}' docker-compose.yml; }
+last="${*: -1}"
+case "$*" in
+    "compose version"*|"buildx version") [[ ! -e "$CT/nobuildx" || "$1" != buildx ]] ;;
+    "compose ps -aq") while read -r c _; do if [[ -e "$CT/run.$c" ]]; then echo "$c"; fi; done < <(services) ;;
+    "compose pull -q") while read -r _ i; do reg "$i" > "$CT/pulling" || exit 1; cp "$CT/pulling" "$CT/tag.$(key "$i")"; done < <(services) ;;
+    "compose up -d"*) while read -r c i; do [[ -e "$CT/tag.$(key "$i")" ]] || exit 1; echo "$i $(cat "$CT/tag.$(key "$i")")" > "$CT/run.$c"; done < <(services) ;;
+    "compose down") while read -r c _; do rm -f "$CT/run.$c"; done < <(services) ;;
+    "tag "*) echo "$2" > "$CT/tag.$(key "$3")" ;;
+    "inspect -f {{.Name}} "*) echo "/$last" ;;
+    "inspect -f {{.Config.Image}} "*) run "$last" | cut -d' ' -f1 ;;
+    "inspect -f {{.Image}} "*) run "$last" | cut -d' ' -f2 ;;
+    "stop "*)  touch "$CT/off.$last" ;;
+    "start "*) rm -f "$CT/off.$last" ;;
+    "inspect -f {{.State.Running}} "*) [[ -e "$CT/run.$last" ]] || exit 1; if [[ -e "$CT/off.$last" ]]; then echo false; else echo true; fi ;;
+    *RestartCount*) if [[ -e "$CT/crash" && "$(run "$last")" == *"$(cat "$CT/crash")"* ]]; then date +%s%N; else echo 0; fi ;;
+    "inspect -f {{index .Config.Labels"*) echo "<no value>" ;;
+    "image inspect -f {{.Id}} "*) cat "$CT/tag.$(key "$last")" 2>/dev/null ;;
+    "image inspect -f {{range .RepoDigests}}"*) echo "repo@$last" ;;
+    "image inspect -f {{index .Config.Labels"*) echo 1.0.0 ;;
+    "buildx imagetools inspect --format {{.Manifest.Digest}} "*) reg "$last" ;;
+    "buildx imagetools inspect --format {{json .Image}} "*) echo '{"linux/amd64": {"config": {"Labels": {"org.opencontainers.image.version": "2.0.0"}}}, "linux/arm64": {"config": {"Labels": {"org.opencontainers.image.version": "2.0.0"}}}}' ;;
+    "inspect -f "*) if [[ -e "$CT/run.$last" ]]; then echo running; else exit 1; fi ;;
+esac
+STUB
+chmod +x "$TMP/ubin/docker"
+G='export CT="$BASE/ct" PATH="$TMP/ubin:$PATH"; mkdir -p "$CT"; : > "$CT/calls"; hash -r; APP_SETTLE=0; STARTUP_WAIT=0; free_gb() { echo 99; }; free_gb_at() { echo 99; }
+   id() { echo "sha256:$(printf %s "$1" | sha256sum | cut -c1-64)"; }
+   publish() { local i=$1; id "$1 $2" > "$CT/reg.${i//\//_}"; }                      # publish IMAGE VERSION
+   runs() { [[ "$(cat "$CT/run.patfixit_$1")" == "$2 $(id "$2 $3")" ]]; }            # runs CONTAINER IMAGE VERSION
+   backups() { list_backups | wc -l; }
+   ups() { grep -c "compose up" "$CT/calls"; }
+   K=louislam/uptime-kuma; publish $K:1 a; publish $K:1.23.0 old; I=corentinth/it-tools:latest; publish $I a
+   kuma() { deploy_many uptime-kuma 2>/dev/null; mkdir -p "$DATA/uptime-kuma/data"; echo x > "$DATA/uptime-kuma/data/kuma.db"; : > "$CT/calls"; }
+   '
+# update --check
+t "update --check: 0 when everything is current" "$G"'kuma; out=$(update_check) && [[ "$out" == *"1 up to date"* ]]'
+t "update --check: 10 and the versions when there is a newer image" "$G"'kuma; publish $K:1 b; out=$(update_check); [[ $? -eq 10 && "$out" == *"uptime-kuma"*"1.0.0 → 2.0.0"* ]]'
+t "update --check changes nothing"          "$G"'kuma; publish $K:1 b; before=$(find "$BASE" -type f ! -path "*/ct/*" ! -path "*/logs/*" -exec md5sum {} + | sort); update_check >/dev/null; [[ "$before" == "$(find "$BASE" -type f ! -path "*/ct/*" ! -path "*/logs/*" -exec md5sum {} + | sort)" ]] && ! grep -qE "docker (pull|rm|stop|start|restart|run|tag|image prune|compose (pull|up|down))" "$CT/calls"'
+t "update --check: a silent registry is not \"up to date\"" "$G"'kuma; rm "$CT/reg.${K//\//_}:1"; out=$(update_check); [[ $? -eq 1 && "$out" == *"registry didn"* ]]'
+t "update --check: needs buildx"            "$G"'kuma; touch "$CT/nobuildx"; ! out=$(update_check 2>&1) && [[ "$out" == *buildx* ]]'
+t "update --check: only the apps you name"  "$G"'kuma; deploy_many it-tools; publish $K:1 b; out=$(update_check it-tools) && [[ "$out" != *uptime-kuma* ]]'
+t "update --check: an app that isn't deployed fails" "$G"'kuma; ! update_check ntfy 2>/dev/null'
+t "update --check: shows a pin that would change the version" "$G"'kuma; APP_PINS[uptime-kuma]=1.23.0; out=$(update_check); [[ $? -eq 10 && "$out" == *":1 → "*"1.23.0"* ]]'
+t "update --check: says that a backup would be made" "$G"'kuma; publish $K:1 b; out=$(update_check); [[ "$out" == *"new backup"* ]] && [[ $(backups) -eq 0 ]]'
+t "update --check: names the backup that would be used" "$G"'kuma; backup_now; publish $K:1 b; out=$(update_check); [[ "$out" == *"$(list_backups)"* ]]'
+t "update --check works from the command line" '[[ $EUID -eq 0 ]] || exit 0; '"$G"'kuma; publish $K:1 b; out=$(bash "$SCRIPT" update --check uptime-kuma 2>&1); [[ $? -eq 10 ]] && runs uptime-kuma $K:1 a'
+t "update: a mistyped --check updates nothing" '[[ $EUID -eq 0 ]] || exit 0; '"$G"'kuma; publish $K:1 b; ! bash "$SCRIPT" update --chekc && runs uptime-kuma $K:1 a'
+# a verified backup before an app with a database changes version
+t "gate: update makes a backup first"       "$G"'kuma; publish $K:1 b; update_containers && runs uptime-kuma $K:1 b && [[ $(backups) -eq 1 ]] && [[ "$(grep -E "docker (stop|start)|compose up" "$CT/calls" | awk "{print \$2}" | xargs)" == "stop start compose" ]]'
+t "gate: no new image, no backup"           "$G"'kuma; update_containers && [[ $(backups) -eq 0 ]]'
+t "gate: a backup from today is used"       "$G"'kuma; backup_now; publish $K:1 b; out=$(update_containers 2>&1) && runs uptime-kuma $K:1 b && [[ $(backups) -eq 1 && "$out" == *"Using the backup"*"$(list_backups)"* ]]'
+t "gate: a backup older than 24 hours isn't enough" "$G"'kuma; backup_now; touch -d "25 hours ago" "$BACKUP/$(list_backups)"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a damaged backup isn't enough"     "$G"'kuma; backup_now; printf x >> "$BACKUP/$(list_backups)"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a backup with a live copy of the app isn't enough" "$G"'kuma; backup_now; sed -i "s/^consistent=uptime-kuma.*/live=uptime-kuma/" "$BACKUP/$(list_backups).manifest"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a backup from before consistent copies isn't enough" "$G"'kuma; backup_now; sed -i "/^consistent=/d" "$BACKUP/$(list_backups).manifest"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a backup of the app while it was stopped is enough" "$G"'kuma; touch "$CT/off.patfixit_uptime-kuma"; backup_now; publish $K:1 b; update_containers && [[ $(backups) -eq 1 ]]'
+t "gate: a backup without the app isn't enough" "$G"'backup_now; kuma; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a backup with a failed dump of the app isn't enough" "$G"'mkdir -p "$DATA/immich/postgres"; echo x > "$DATA/immich/postgres/f"; backup_now; f=$(list_backups); backup_covers "$BACKUP/$f" immich && echo dump_failed=patfixit_immich_db >> "$BACKUP/$f.manifest" && ! backup_covers "$BACKUP/$f" immich'
+t "gate: no backup, no update"              "$G"'kuma; publish $K:1 b; backup_run() { return 1; }; out=$(update_containers 2>&1); [[ $? -eq 1 && "$out" == *"without a verified backup"*uptime-kuma* ]] && runs uptime-kuma $K:1 a && [[ $(ups) -eq 0 && "$(cat "$CT/tag.${K//\//_}:1")" == "$(id "$K:1 a")" ]]'
+t "gate: a refused update sends an alert"   "$G"'kuma; publish $K:1 b; backup_run() { return 1; }; notify() { echo "$*" > "$BASE/alert"; }; update_containers; grep -q uptime-kuma "$BASE/alert"'
+t "gate: a failed second copy doesn't block the update" "$G"'kuma; publish $K:1 b; BACKUP_COPY_DIR=/nonexistent; update_containers && runs uptime-kuma $K:1 b'
+t "gate: one backup for all apps"           "$G"'publish vaultwarden/server:latest a; deploy_many vaultwarden; mkdir -p "$DATA/vaultwarden/data"; echo x > "$DATA/vaultwarden/data/f"; kuma; publish $K:1 b; publish vaultwarden/server:latest b; update_containers && runs uptime-kuma $K:1 b && runs vaultwarden vaultwarden/server:latest b && [[ $(backups) -eq 1 ]]'
+t "gate: a backup that keeps failing is tried once" "$G"'publish vaultwarden/server:latest a; deploy_many vaultwarden; mkdir -p "$DATA/vaultwarden/data"; echo x > "$DATA/vaultwarden/data/f"; kuma; publish $K:1 b; publish vaultwarden/server:latest b; backup_run() { echo x >> "$BASE/tries"; return 1; }; ! update_containers && [[ $(wc -l < "$BASE/tries") -eq 1 ]]'
+t "gate: apps without a database need none" "$G"'deploy_many it-tools; publish $I b; update_containers && runs it-tools $I b && [[ $(backups) -eq 0 ]]'
+t "gate: deploy of a newer image makes a backup" "$G"'kuma; publish $K:1 b; deploy_many uptime-kuma && runs uptime-kuma $K:1 b && [[ $(backups) -eq 1 ]]'
+t "gate: a first deploy needs none"         "$G"'deploy_many uptime-kuma && [[ $(backups) -eq 0 ]]'
+t "gate: a redeploy of the same image needs none" "$G"'kuma; deploy_many uptime-kuma && [[ $(backups) -eq 0 ]]'
+t "gate: a removed app with data needs one before it returns" "$G"'kuma; remove_app uptime-kuma; publish $K:1 b; deploy_many uptime-kuma && [[ $(backups) -eq 1 ]]'
+t "gate: deploy without a backup leaves the app alone" "$G"'kuma; publish $K:1 b; backup_run() { return 1; }; MEM_LIMIT=1g; ! deploy_many uptime-kuma && runs uptime-kuma $K:1 a && grep -q "memory: 2g" "$DATA/uptime-kuma/docker-compose.yml" && [[ $(ls "$DATA/uptime-kuma" | xargs) == "data docker-compose.yml" && $(ups) -eq 0 ]]'
+t "gate: a rolled back update names the backup" "$G"'kuma; publish $K:1 b; id "$K:1 b" > "$CT/crash"; STARTUP_WAIT=2; out=$(update_containers 2>&1); [[ $? -eq 1 && "$out" == *"restore $(list_backups)"* ]] && runs uptime-kuma $K:1 a'
+t "gate: new catalog apps are covered unless listed" 'needs_backup vaultwarden && needs_backup postgres && needs_backup jellyfin && needs_backup some-new-app && ! needs_backup it-tools && ! needs_backup dozzle'
+# pins
+t "pin: read from the settings"             'printf "PIN_UPTIME_KUMA=1.23.0\nPIN_NTFY=\n" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config; [[ "${APP_PINS[uptime-kuma]}" == 1.23.0 && -z "${APP_PINS[ntfy]:-}" && "$out" != *unknown* ]]'
+t "pin: gone from the settings, gone from memory" 'echo "PIN_NTFY=v2" >> "$ENV_FILE"; load_config; sed -i /PIN_NTFY/d "$ENV_FILE"; load_config; [[ -z "${APP_PINS[ntfy]:-}" ]]'
+t "pin: an unknown app is pointed out"      'echo "PIN_UPTIMEKUMA=1" >> "$ENV_FILE"; out=$(load_config 2>&1); [[ "$out" == *"PIN_UPTIMEKUMA"* ]]'
+t "pin: deploy uses it"                     "$G"'APP_PINS[uptime-kuma]=1.23.0; deploy_many uptime-kuma && runs uptime-kuma $K:1.23.0 old'
+t "pin: every app takes one, and only its version changes" 'for a in "${APP_ORDER[@]}"; do i=$(app_image "$a" 2>/dev/null); APP_PINS[$a]=9.9.9; [[ "$(app_image "$a" 2>/dev/null)" == "${i%:*}:9.9.9" ]] || { echo "$a"; exit 1; }; done'
+t "pin: Immich moves its server and ML together, not its database" 'APP_PINS[immich]=v2.0.0; mkdir -p "$DATA/immich"; write_compose immich 0.0.0.0 2283 "$DATA/immich"; f=$DATA/immich/docker-compose.yml; [[ $(grep -c "immich-app/immich-.*:v2.0.0$" "$f") -eq 2 ]] && grep -qF "image: $IMMICH_DB_IMAGE" "$f" && grep -qF "image: $IMMICH_REDIS_IMAGE" "$f"'
+t "pin: Guacamole moves the web app and guacd together" 'APP_PINS[guacamole]=1.5.5; mkdir -p "$DATA/guacamole"; write_compose guacamole 127.0.0.1 8089 "$DATA/guacamole"; [[ $(grep -c "image: guacamole/.*:1.5.5$" "$DATA/guacamole/docker-compose.yml") -eq 2 ]]'
+t "pin: update applies it"                  "$G"'kuma; APP_PINS[uptime-kuma]=1.23.0; update_containers && runs uptime-kuma $K:1.23.0 old && grep -q "image: $K:1.23.0$" "$DATA/uptime-kuma/docker-compose.yml"'
+t "pin: a pinned app stays on its version"  "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; publish $K:1 b; update_containers && runs uptime-kuma $K:1.23.0 old && [[ $(ups) -eq 0 ]]'
+t "pin: without it, update goes back to the usual version" "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; unset "APP_PINS[uptime-kuma]"; update_containers && runs uptime-kuma $K:1 a && ! grep -qi pinned "$DATA/uptime-kuma/docker-compose.yml"'
+t "pin: your edits in the compose file survive an update" "$G"'kuma; f=$DATA/uptime-kuma/docker-compose.yml; sed -i "s/memory: 2g/memory: 3g/" "$f"; APP_PINS[uptime-kuma]=1.23.0; update_containers && grep -q "memory: 3g" "$f"'
+t "pin: an image in your override file goes first, for helpers too" 'mkdir -p "$DATA/immich"; f="$DATA/immich/docker-compose.yml"; write_compose immich 0.0.0.0 1 "$DATA/immich"; [[ "$(next_ref patfixit_immich_db old/db:1 "$f")" == "$IMMICH_DB_IMAGE" ]] || exit 1; printf "services:\n  immich-db:\n    image: mine/db:1\n" > "${f%.yml}.override.yml"; [[ "$(next_ref patfixit_immich_db mine/db:1 "$f")" == mine/db:1 ]]'
+t "pin: a version that doesn't exist changes nothing" "$G"'kuma; cp "$DATA/uptime-kuma/docker-compose.yml" "$BASE/before"; APP_PINS[uptime-kuma]=0.0.1; ! update_containers && runs uptime-kuma $K:1 a && cmp "$BASE/before" "$DATA/uptime-kuma/docker-compose.yml" && [[ $(ups) -eq 0 ]]'
+t "pin: a version that crashes is rolled back with its compose file" "$G"'kuma; id "$K:1.23.0 old" > "$CT/crash"; STARTUP_WAIT=2; APP_PINS[uptime-kuma]=1.23.0; ! update_containers && runs uptime-kuma $K:1 a && grep -q "image: $K:1$" "$DATA/uptime-kuma/docker-compose.yml"'
+for v in "1.0;id" "latest latest" "-x" 'a/b' '$(id)'; do
+    t "pin: '$v' is refused and the app left alone" "$G"'kuma; publish $K:1 b; printf "PIN_UPTIME_KUMA=%s\n" '"'$v'"' >> "$ENV_FILE"; out=$(load_config 2>&1); load_config; [[ "$out" == *PIN_UPTIME_KUMA* ]] && ! update_containers && ! deploy_many uptime-kuma && runs uptime-kuma $K:1 a'
+done
+t "pin: release checks follow it"           "$R"'; record_app postgres 5432; mkdir -p "$DATA/postgres/data"; echo 15 > "$DATA/postgres/data/PG_VERSION"; APP_PINS[postgres]=15-alpine; docker() { [[ "$1" != info ]] || echo /; return 0; }; out=$(preflight 2>&1); grep -q "PASS.*Postgres data version" <<< "$out"'
+# Watchtower must not go around the backup
+W='AUTO_UPDATE=true; ONLY="com.centurylinklabs.watchtower.monitor-only"; mk() { mkdir -p "$DATA/$1"; write_compose "$1" 0.0.0.0 1234 "$DATA/$1"; f=$DATA/$1/docker-compose.yml; }; '
+t "watchtower: only reports apps with a database" "$W"'mk uptime-kuma; grep -q "$ONLY: \"true\"" "$f" && python3 -c "import yaml,sys; assert yaml.safe_load(open(sys.argv[1]))[\"services\"][\"uptime-kuma\"][\"labels\"][sys.argv[2]] == \"true\"" "$f" "$ONLY"'
+t "watchtower: that covers helper containers" "$W"'mk immich; [[ $(grep -c "$ONLY" "$f") -eq 4 ]]'
+t "watchtower: still updates the others"    "$W"'mk it-tools; ! grep -q "$ONLY" "$f"'
+t "watchtower: nothing changes with AUTO_UPDATE=false" "$W"'AUTO_UPDATE=false; mk uptime-kuma; ! grep -q labels: "$f"'
+t "watchtower: diagnose finds apps deployed before that" "$G"'kuma; record_app watchtower -; AUTO_UPDATE=true; dns_ok() { return 0; }; out=$(diagnose_report); [[ "$out" == *"uptime-kuma"*"Watchtower"*"without a backup"* ]]'
+# second copies stay private on a share that gives new files wider rights
+t "second copy: files are private whatever the folder's defaults" 'mkdir -p "$BASE/copy"; BACKUP_COPY_DIR="$BASE/copy"; cp() { command cp "$@"; [[ "${*: -1}" != "$BASE/copy"/* ]] || chmod 666 "${*: -1}"; }; backup_now && [[ $(ls "$BASE/copy" | wc -l) -eq 3 && $(stat -c %a "$BASE/copy"/* | sort -u) == 600 ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
