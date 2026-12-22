@@ -465,5 +465,26 @@ t "port: redeploy with fixed ports works"  "$P"'deploy_many wazuh >/dev/null 2>&
 tcp 0.0.0.0:1515
 tcp 127.0.0.1:55000"; OWN=patfixit_wazuh; deploy_many wazuh >/dev/null 2>&1 && [[ $(app_port_of wazuh) == 1515 ]]'
 
+# --- 19.9.0: Nginx Proxy Manager
+N='f=$DATA/nginx-proxy-manager/docker-compose.yml; '
+t "npm: 80/443 on PROXY_BIND, admin page on ADMIN_BIND" "$P$N"'BIND_ADDR=127.0.0.1; deploy_many nginx-proxy-manager >/dev/null 2>&1
+                                            grep -qF "\"0.0.0.0:80:80\"" $f && grep -qF "\"0.0.0.0:443:443\"" $f && grep -qF "\"127.0.0.1:81:81\"" $f'
+t "npm: keeps its data and certificates"   "$P$N"'deploy_many nginx-proxy-manager >/dev/null 2>&1; grep -qF "$DATA/nginx-proxy-manager/data:/data" $f && grep -qF "/letsencrypt:/etc/letsencrypt" $f && ! grep -qi "INITIAL_ADMIN" $f'
+t "npm: port 80 taken stops before any change" "$P"'L="tcp 0.0.0.0:80"; OWN=old-npm; ! out=$(deploy_many nginx-proxy-manager 2>&1) && [[ "$out" == *"needs port 80/tcp"*"container old-npm"* ]] \
+                                              && [[ ! -d $DATA/nginx-proxy-manager && ! -s "$PORTS_FILE" && ! -s "$APPS_FILE" ]]'
+t "npm: port 443 taken stops too"          "$P"'L="tcp [::]:443"; ! deploy_many nginx-proxy-manager >/dev/null 2>&1 && [[ ! -d $DATA/nginx-proxy-manager ]]'
+t "npm: one failing app doesn't stop the rest" "$P"'L="tcp 0.0.0.0:80"; ! deploy_many nginx-proxy-manager ntfy >/dev/null 2>&1 && [[ "$(deployed_apps)" == ntfy ]]'
+t "npm: redeploy keeps 80 and 443"         "$P$N"'deploy_many nginx-proxy-manager >/dev/null 2>&1; L="tcp 0.0.0.0:80
+tcp 0.0.0.0:443
+tcp 127.0.0.1:81"; OWN=patfixit_nginx-proxy-manager; deploy_many nginx-proxy-manager >/dev/null 2>&1 && grep -qF ":80:80" $f && [[ $(app_port_of nginx-proxy-manager) == 81 ]]'
+t "npm: 80 on another address is fine with PROXY_BIND set" "$P"'PROXY_BIND=192.0.2.10; L="tcp 198.51.100.7:80"; check_fixed_ports nginx-proxy-manager'
+t "npm: no other app gets 80 or 443"       "$P"'[[ $(get_port a 80) == 81 && $(get_port b 443) == 444 ]]'
+t "npm: bad PROXY_BIND falls back to local" 'echo "PROXY_BIND=everywhere" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config 2>/dev/null; [[ $PROXY_BIND == 127.0.0.1 && "$out" == *PROXY_BIND* ]]'
+t "npm: settings from before 19.9.0 still work" 'sed -i "/PROXY_BIND/d" "$ENV_FILE"; PROXY_BIND=0.0.0.0; out=$(load_config 2>&1); [[ $PROXY_BIND == 0.0.0.0 && -z "$out" ]]'
+t "npm: IPv6 is turned off only without host IPv6" "$N"'mkdir -p ${f%/*}; IF_INET6=/nonexistent; write_compose nginx-proxy-manager 127.0.0.1 81 ${f%/*}; grep -q DISABLE_IPV6 $f
+                                            [[ $? -eq 0 ]] && IF_INET6=/dev/null && write_compose nginx-proxy-manager 127.0.0.1 81 ${f%/*} && ! grep -q DISABLE_IPV6 $f'
+t "npm: not in the complete stack"         '[[ " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" nginx-proxy-manager "* && "$(apps_in access)" == *nginx-proxy-manager* ]]'
+t "npm: deploy says the first visitor is admin" "$P"'out=$(deploy_many nginx-proxy-manager 2>&1); [[ "$out" == *"first visitor creates the admin"*"ssh -L 8181:127.0.0.1:81"*"only ports 80 and 443"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

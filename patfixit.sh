@@ -52,7 +52,7 @@ COMPOSE=()
 SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
-BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
+BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; PROXY_BIND="0.0.0.0"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
 AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
 DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
@@ -63,7 +63,7 @@ CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
 HEALTH_CRON="${PATFIXIT_HEALTH_CRON:-/etc/cron.d/patfixit-health}"
 HEALTH_BIN="${PATFIXIT_HEALTH_BIN:-/usr/local/bin/patfixit-health}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
-ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix "
+ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix nginx-proxy-manager "
 
 # ========================= LOGGING =========================
 _log() {
@@ -169,6 +169,9 @@ app mongodb       mongo:latest                                      27017 27017 
 # Backup
 app duplicati     lscr.io/linuxserver/duplicati:latest              8200  8200  backup        "Backup UI (to cloud/NAS)"
 
+# Remote access (not part of the complete stack: the proxy takes ports 80 and 443)
+app nginx-proxy-manager jc21/nginx-proxy-manager:2                  81    81    access        "Reverse proxy with HTTPS (needs ports 80 and 443)"
+
 # Apps that can't work without another app. Added automatically on deploy.
 declare -A APP_NEEDS=([paperless]="redis")
 
@@ -177,6 +180,7 @@ declare -A APP_NEEDS=([paperless]="redis")
 declare -A APP_FIXED_PORTS=(
     [wazuh]="1514/tcp 55000/tcp"
     [rustdesk]="21115/tcp 21116/udp 21118/tcp"
+    [nginx-proxy-manager]="80/tcp 443/tcp"   # routers forward these, and Let's Encrypt calls back on 80
 )
 FIXED_MAIN_APPS=" wazuh rustdesk "   # the main port of these can't move either
 
@@ -193,6 +197,7 @@ WAZUH_DIRS=(api/configuration:/var/ossec/api/configuration etc:/var/ossec/etc lo
     active-response:/var/ossec/active-response/bin agentless:/var/ossec/agentless wodles:/var/ossec/wodles
     filebeat-etc:/etc/filebeat filebeat-var:/var/lib/filebeat)
 WAZUH_API_PORT=55000
+IF_INET6="${PATFIXIT_IF_INET6:-/proc/net/if_inet6}"   # exists only while the kernel has IPv6 on
 
 host_arch() { uname -m; }
 cpu_flags() { awk -F: '/^(flags|Features)/ {print $2; exit}' /proc/cpuinfo 2>/dev/null; }
@@ -239,6 +244,7 @@ declare -A CAT_LABEL=(
     [metrics]="Metrics (Grafana + cAdvisor)"
     [databases]="Databases"
     [backup]="Backup"
+    [access]="Remote Access"
 )
 
 apps_in() {  # apps_in CATEGORY... -> prints app names
@@ -284,6 +290,9 @@ env_line() { printf '      %s: "%s"\n' "$1" "$2"; }
 app_env() {
     local name=$1 port=$2
     case "$name" in
+        nginx-proxy-manager)
+            # nginx in this image listens on [::] too, and won't start on a host with IPv6 turned off
+            [[ -e "$IF_INET6" ]] || env_line DISABLE_IPV6 "true" ;;
         glances)      env_line GLANCES_OPT "-w" ;;
         homepage)     env_line HOMEPAGE_ALLOWED_HOSTS "*" ;;
         paperless)
@@ -379,6 +388,14 @@ app_opts() {
         mariadb)      vols "$d/data:/var/lib/mysql" ;;
         redis)        echo "    command: redis-server --appendonly yes"; vols "$d/data:/data" ;;
         mongodb)      vols "$d/data:/data/db" ;;
+        nginx-proxy-manager)
+            echo "    healthcheck:"
+            echo "      test: [\"CMD\", \"/usr/bin/check-health\"]"
+            echo "      interval: 10s"
+            echo "      timeout: 5s"
+            echo "      retries: 6"
+            echo "      start_period: 60s"
+            vols "$d/data:/data" "$d/letsencrypt:/etc/letsencrypt" ;;
         duplicati)    vols "$d/config:/config" "$BACKUP:/backups" "$DATA:/source:ro" ;;
     esac
 }
@@ -471,7 +488,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -495,10 +512,13 @@ PGID=${ids[1]}
 # Address app ports listen on (0.0.0.0 = all interfaces, 127.0.0.1 = this machine only)
 BIND_ADDR=${PATFIXIT_BIND:-0.0.0.0}
 # Admin apps that can control Docker or the host (Portainer, Yacht, Dockhand, Dozzle,
-# Glances, cAdvisor, Termix). Reach them via Nginx Proxy Manager or an SSH tunnel.
+# Glances, cAdvisor, Termix) or grant remote access. Reach them via Nginx Proxy Manager or an SSH tunnel.
 ADMIN_BIND=127.0.0.1
 # Databases listen on this address (keep 127.0.0.1 unless you know you need more)
 DB_BIND=127.0.0.1
+# Ports 80 and 443 of Nginx Proxy Manager. Separate from BIND_ADDR, so the proxy stays reachable
+# when BIND_ADDR=127.0.0.1 hides the apps behind it.
+PROXY_BIND=0.0.0.0
 # Watchtower: false = only report new images, true = install them nightly
 AUTO_UPDATE=false
 # Memory limit per container
@@ -527,7 +547,7 @@ EOF
     fi
     read_env_file "$ENV_FILE"
     local var
-    for var in BIND_ADDR ADMIN_BIND DB_BIND; do
+    for var in BIND_ADDR ADMIN_BIND DB_BIND PROXY_BIND; do
         if ! is_ipv4 "${!var}"; then
             warn "⚠️ $var='${!var}' isn't an IPv4 address — using 127.0.0.1"
             printf -v "$var" '%s' 127.0.0.1
@@ -1029,6 +1049,7 @@ is_fixed_port() {  # is_fixed_port PORT -> kept free for the app that can only u
 fixed_port_bind() {  # fixed_port_bind NAME PORT -> address that fixed port listens on
     case "$1:$2" in
         "wazuh:$WAZUH_API_PORT") echo "$ADMIN_BIND" ;;
+        nginx-proxy-manager:*)   echo "$PROXY_BIND" ;;
         *)                       app_bind "$1" ;;
     esac
 }
@@ -1213,6 +1234,10 @@ write_compose() {
                         echo "      - \"$bind:1514:1514\""
                         echo "      - \"$ADMIN_BIND:$WAZUH_API_PORT:55000\""
                     fi
+                    if [[ "$name" == "nginx-proxy-manager" ]]; then
+                        echo "      - \"$PROXY_BIND:80:80\""
+                        echo "      - \"$PROXY_BIND:443:443\""
+                    fi
                     if [[ "$name" == "rustdesk" ]]; then
                         echo "      - \"$bind:21115:21115\""
                         echo "      - \"$bind:21116:21116/udp\""
@@ -1288,6 +1313,13 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
             info "      indexer and dashboard, so alerts are kept in $DATA/wazuh/logs/alerts/. Filebeat inside"
             info "      the container logs connection errors because there is no indexer; that is expected."
             info "      API (this machine only): https://127.0.0.1:$WAZUH_API_PORT, user wazuh-wui, password in $CREDS_FILE" ;;
+        nginx-proxy-manager)
+            warn "   ⚠️ Open the admin page now: the first visitor creates the admin account."
+            if [[ "$ADMIN_BIND" == 127.0.0.1 ]]; then
+                info "      From your computer: ssh -L 8181:127.0.0.1:$(app_port_of "$1") ${REAL_USER}@$SERVER_IP, then http://127.0.0.1:8181"
+            fi
+            info "   ℹ️ Forward only ports 80 and 443 on your router, never the admin page."
+            info "      Proxy hosts reach PatFixIt apps by container name and container port, e.g. patfixit_jellyfin and 8096." ;;
         homarr)
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
@@ -1873,12 +1905,12 @@ status_report() {
     local name port state
     echo "PatFixIt $VERSION — $(hostname) — $SERVER_IP ($NETWORK_TYPE)"
     echo
-    printf '%-16s %-11s %s\n' "APP" "STATE" "URL"
-    printf '%-16s %-11s %s\n' "---" "-----" "---"
+    printf '%-20s %-11s %s\n' "APP" "STATE" "URL"
+    printf '%-20s %-11s %s\n' "---" "-----" "---"
     while read -r name port; do
         [[ -z "$name" ]] && continue
         state=$(app_state "$name")
-        printf '%-16s %-11s %s\n' "$name" "$state" "$(app_url "$name" "$port")"
+        printf '%-20s %-11s %s\n' "$name" "$state" "$(app_url "$name" "$port")"
     done < "$APPS_FILE"
     [[ -s "$APPS_FILE" ]] || echo "(no apps deployed yet)"
 }
@@ -1961,9 +1993,9 @@ cleanup_docker() {  # cleanup_docker [--dry-run] -> removes unused images and bu
 
 list_catalog() {
     local name
-    printf '%-15s %-14s %-6s %s\n' "APP" "CATEGORY" "PORT" "DESCRIPTION"
+    printf '%-20s %-14s %-6s %s\n' "APP" "CATEGORY" "PORT" "DESCRIPTION"
     for name in "${APP_ORDER[@]}"; do
-        printf '%-15s %-14s %-6s %s\n' "$name" "${APP_CAT[$name]}" "${APP_PORT[$name]}" "${APP_DESC[$name]}"
+        printf '%-20s %-14s %-6s %s\n' "$name" "${APP_CAT[$name]}" "${APP_PORT[$name]}" "${APP_DESC[$name]}"
     done
 }
 
@@ -2356,7 +2388,7 @@ deployment_summary() {
 
 category_menu() {
     local items=() cat choice apps
-    for cat in "${CORE_CATEGORIES[@]}"; do
+    for cat in "${CORE_CATEGORIES[@]}" access; do
         items+=("$cat" "${CAT_LABEL[$cat]} ($(apps_in "$cat" | tr '\n' ' ' | sed 's/ $//'))")
     done
     choice=$(menu "Deploy by Category" "Pick a category:" "${items[@]}") || return 0
