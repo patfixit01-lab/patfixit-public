@@ -828,5 +828,8 @@ t "watchtower: diagnose finds apps deployed before that" "$G"'kuma; record_app w
 # second copies stay private on a share that gives new files wider rights
 t "second copy: files are private whatever the folder's defaults" 'mkdir -p "$BASE/copy"; BACKUP_COPY_DIR="$BASE/copy"; cp() { command cp "$@"; [[ "${*: -1}" != "$BASE/copy"/* ]] || chmod 666 "${*: -1}"; }; backup_now && [[ $(ls "$BASE/copy" | wc -l) -eq 3 && $(stat -c %a "$BASE/copy"/* | sort -u) == 600 ]]'
 
+# --- ARM64: apps without an ARM64 image are marked. tests/arm64_images.sh asks the registries which ones those are
+t "arm64: list marks an app without an ARM64 image" 'NO_ARM64_APPS=" ntfy "; out=$(list_catalog); [[ $(grep -c "x86 only" <<< "$out") -eq 1 ]] && grep -q "^ntfy .*x86 only" <<< "$out"'
+t "arm64: every marked app is in the catalog" '[[ -n "${NO_ARM64_APPS+set}" ]] && for a in $NO_ARM64_APPS; do is_known_app "$a" || exit 1; done'
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
