@@ -54,6 +54,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; PROXY_BIND="0.0.0.0"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
 AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; BACKUP_COPY_KEEP=""
 DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
 DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
@@ -500,7 +501,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
@@ -540,6 +541,12 @@ KEEP_BACKUPS=7
 # Optional second location for every backup (absolute path, e.g. a mounted NAS share).
 # Each backup is copied, checksum-verified, and never overwrites an existing file.
 BACKUP_COPY_DIR=
+# Encrypt that second copy: age or gpg (empty = plain copy). RECIPIENT is a PUBLIC key (age1..., or a gpg
+# fingerprint or e-mail). Keep the private key off this server: docs/BACKUP-RESTORE.md
+BACKUP_COPY_ENCRYPT=
+BACKUP_COPY_RECIPIENT=
+# How many second copies to keep; older ones are DELETED from BACKUP_COPY_DIR (empty = never delete any)
+BACKUP_COPY_KEEP=
 # Set to show a different IP in URLs (empty = auto-detect)
 SERVER_IP_OVERRIDE=
 # Docker image store on a NEW host (no images yet): classic = one copy of each image,
@@ -571,6 +578,9 @@ EOF
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
         BACKUP_COPY_DIR=""
     fi
+    # Not reset to empty: that would send a plain copy where an encrypted one was asked for
+    [[ "$BACKUP_COPY_ENCRYPT" =~ ^(age|gpg)?$ ]] || warn "⚠️ BACKUP_COPY_ENCRYPT='$BACKUP_COPY_ENCRYPT' must be age, gpg or empty — no second copy is made until it's fixed"
+    [[ "$BACKUP_COPY_KEEP" =~ ^([1-9][0-9]*)?$ ]] || { warn "⚠️ BACKUP_COPY_KEEP='$BACKUP_COPY_KEEP' isn't a number above 0 — no second copy is deleted"; BACKUP_COPY_KEEP=""; }
     [[ "$DOCKER_STORE" == classic || "$DOCKER_STORE" == default ]] || { warn "⚠️ DOCKER_STORE='$DOCKER_STORE' must be classic or default — using classic"; DOCKER_STORE=classic; }
     [[ -z "$JOURNAL_MAX" || "$JOURNAL_MAX" =~ ^[1-9][0-9]*[KMG]$ ]] || { warn "⚠️ JOURNAL_MAX='$JOURNAL_MAX' isn't a size like 500M or 1G — using 500M"; JOURNAL_MAX=500M; }
     if [[ -n "$NOTIFY_URL" ]] && ! [[ "$NOTIFY_URL" =~ ^https?://[A-Za-z0-9._~:/?#@!\$\&()*+,\;=%-]+$ ]]; then
@@ -1698,20 +1708,84 @@ find_backup() {  # find_backup FILE_OR_NAME -> full path
     else error "Backup not found: $1"; return 1; fi
 }
 
-verify_backup() {  # verify_backup [FILE] [--full] -> newest backup by default; --full also unpacks it to a scratch folder
-    local file="" full=false arg listing tmp dump rc=0 n
-    for arg in "$@"; do
-        case "$arg" in
+# Encrypted second copies: FILE.tar.gz.age or .gpg, with its own .sha256 and an encrypted manifest.
+# They are decrypted to a root-only folder next to the backups, which is removed again.
+DECRYPT_DIR=""; DECRYPTED=""
+is_encrypted() { [[ "$1" == *.tar.gz.age || "$1" == *.tar.gz.gpg ]]; }
+drop_decrypted() { [[ "$DECRYPT_DIR" == "$BACKUP"/.decrypt.* ]] && rm -rf -- "${DECRYPT_DIR:?}"; DECRYPT_DIR=""; }
+
+decrypt_file() {  # decrypt_file FILE OUT KEY_FILE
+    local ask=(--quiet)
+    case "$1" in
+        *.age) age -d -i "$3" -o "$2" "$1" ;;
+        *.gpg) [[ -t 0 ]] || ask+=(--batch); gpg "${ask[@]}" --output "$2" --decrypt "$1" ;;
+    esac
+}
+
+decrypt_backup() {  # decrypt_backup FILE KEY_FILE -> sets DECRYPTED; clean up with drop_decrypted. gpg takes the key from root's keyring
+    local file=$1 key=$2 tool=${1##*.} manifest sum avail
+    have "$tool" || { error "❌ $tool isn't installed, so this copy can't be decrypted"; return 1; }
+    if [[ "$tool" == age && ! ( -f "$key" && -r "$key" ) ]]; then error "❌ Can't read the key file: ${key:-none given} (use: --identity KEY_FILE)"; return 1; fi
+    avail=$(free_kb "$BACKUP")
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < $(stat -c %s "$file") / 1024 + 1024 )); then error "❌ Not enough free space in $BACKUP to decrypt the copy"; return 1; fi
+    find "$BACKUP" -maxdepth 1 -type d -name '.decrypt.*' -mmin +60 -exec rm -rf {} + 2>/dev/null   # left by a killed run
+    DECRYPT_DIR=$(mktemp -d "$BACKUP/.decrypt.XXXXXX") || return 1
+    DECRYPTED="$DECRYPT_DIR/$(basename "${file%.*}")"
+    if ! (umask 077; decrypt_file "$file" "$DECRYPTED" "$key"); then
+        drop_decrypted; error "❌ Could not decrypt $file (wrong key, or a damaged copy)"; return 1
+    fi
+    manifest="${file%.*}.manifest.$tool"
+    if [[ -f "$manifest" ]] && (umask 077; decrypt_file "$manifest" "$DECRYPTED.manifest" "$key"); then
+        sum=$(sed -n 's/^sha256=//p' "$DECRYPTED.manifest")
+        printf '%s  %s\n' "$sum" "$(basename "$DECRYPTED")" > "$DECRYPTED.sha256"
+    else warn "⚠️ No readable $(basename "$manifest") next to it — checking the contents only"; fi
+    log "🔓 Decrypted $(basename "$file")"
+}
+
+check_encrypted() {  # check_encrypted FILE -> 1 if the encrypted file doesn't match its checksum
+    local rc=0
+    backup_checksum "$1" || rc=$?
+    case $rc in
+        0) log "✅ Checksum matches $(basename "$1").sha256" ;;
+        2) warn "⚠️ No checksum file next to $(basename "$1")" ;;
+        *) error "❌ Checksum MISMATCH: the encrypted copy changed or is damaged since it was made: $1"; return 1 ;;
+    esac
+}
+
+verify_encrypted() {  # verify_encrypted FILE KEY_FILE [--full]
+    local file=$1 key=$2 rc=0; shift 2
+    info "🔍 Checking $file ..."
+    check_encrypted "$file" || return 1
+    if [[ "$file" == *.age && -z "$key" ]]; then
+        info "ℹ️ Decryption was not tested: add --identity KEY_FILE for that"; return 0
+    fi
+    trap 'drop_decrypted; exit 130' INT TERM HUP
+    if decrypt_backup "$file" "$key"; then verify_backup "$DECRYPTED" "$@" || rc=1; else rc=1; fi
+    drop_decrypted
+    trap - INT TERM HUP
+    return "$rc"
+}
+
+verify_backup() {  # verify_backup [FILE] [--full] [--identity KEY_FILE] -> newest backup by default; --full also unpacks it to a scratch folder
+    local file="" full=false key="" listing tmp dump rc=0 n
+    while (( $# > 0 )); do
+        case "$1" in
             --full) full=true ;;
-            -*) error "Unknown option: $arg"; return 1 ;;
-            *)  file=$arg ;;
+            --identity) key=${2:-}; [[ -n "$key" ]] || { error "❌ --identity needs a key file"; return 1; }; shift ;;
+            -*) error "Unknown option: $1"; return 1 ;;
+            *)  file=$1 ;;
         esac
+        shift
     done
     if [[ -z "$file" ]]; then
         file=$(list_backups | head -n 1)
         [[ -n "$file" ]] || { error "No backups yet."; return 1; }
     fi
     file=$(find_backup "$file") || return 1
+    if is_encrypted "$file"; then
+        if [[ "$full" == true ]]; then verify_encrypted "$file" "$key" --full; else verify_encrypted "$file" "$key"; fi
+        return
+    fi
     info "🔍 Checking $file ..."
 
     backup_checksum "$file"; rc=$?
@@ -1955,33 +2029,79 @@ backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of 
     fi
 }
 
-copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BACKUP_COPY_DIR, verified, never overwrites
-    local src=$1 dest=${BACKUP_COPY_DIR:-} base ext srcsum dstsum need avail
+recipient_ok() {  # recipient_ok age|gpg RECIPIENT -> a public key that is safe to pass on. Never prints it: it could be a private one
+    case "$1:$2" in
+        *:AGE-SECRET-KEY-*|*:AGE-PLUGIN-*) error "❌ BACKUP_COPY_RECIPIENT holds a PRIVATE key. Take it out of the settings file, and use the public one (age-keygen -y KEY_FILE)"; return 1 ;;
+        *:)    error "❌ BACKUP_COPY_ENCRYPT=$1 needs BACKUP_COPY_RECIPIENT, the public key to encrypt to"; return 1 ;;
+        age:*) [[ "$2" =~ ^age1[a-z0-9]+$ ]] || { error "❌ BACKUP_COPY_RECIPIENT isn't an age public key (age1...)"; return 1; } ;;
+        gpg:*) [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]+$ ]] || { error "❌ BACKUP_COPY_RECIPIENT isn't a gpg fingerprint or e-mail address"; return 1; } ;;
+        *)     error "❌ BACKUP_COPY_ENCRYPT must be age or gpg"; return 1 ;;
+    esac
+}
+
+encrypt_stream() {  # encrypt_stream age|gpg RECIPIENT: stdin -> stdout
+    case "$1" in
+        age) age -r "$2" ;;
+        gpg) gpg --batch --quiet --trust-model always --compress-algo none -r "$2" --encrypt ;;
+        *)   return 1 ;;
+    esac
+}
+
+copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> (encrypted) copy + sidecars to $BACKUP_COPY_DIR, verified, never overwrites
+    local src=$1 dest=${BACKUP_COPY_DIR:-} enc=${BACKUP_COPY_ENCRYPT:-} rcp=${BACKUP_COPY_RECIPIENT:-} base out ext srcsum dstsum need avail
     [[ -n "$dest" ]] || return 0
-    base=$(basename "$src")
+    base=$(basename "$src"); out=$base
+    if [[ -n "$enc" ]]; then
+        recipient_ok "$enc" "$rcp" || { error "   No second copy was made, not even a plain one"; return 1; }
+        command -v "$enc" >/dev/null 2>&1 || { error "❌ $enc isn't installed, so no second copy was made (Debian/Ubuntu: sudo apt install $enc)"; return 1; }
+        out="$base.$enc"
+    fi
     [[ -d "$dest" && -w "$dest" ]] || { error "❌ Backup copy destination $dest is missing or not writable — is the share mounted?"; return 1; }
     [[ "$(cd "$dest" && pwd -P)" != "$(cd "$BACKUP" && pwd -P)" ]] || { error "❌ BACKUP_COPY_DIR is the same folder as the backups"; return 1; }
     if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$dest"; then
         warn "⚠️ $dest isn't a mount point. If it should be a NAS/USB share and it's unmounted, the copy lands on this disk."
     fi
-    [[ ! -e "$dest/$base" ]] || { error "❌ $dest/$base already exists — refusing to overwrite it"; return 1; }
+    [[ ! -e "$dest/$out" ]] || { error "❌ $dest/$out already exists — refusing to overwrite it"; return 1; }
     need=$(( $(stat -c %s "$src") / 1024 + 1024 ))
     avail=$(free_kb "$dest")
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need )); then
         error "❌ Not enough free space in $dest for the copy"; return 1
     fi
-    (umask 077; cp -- "$src" "$dest/$base.partial") || { rm -f "$dest/$base.partial"; error "❌ Copy to $dest failed"; return 1; }
-    srcsum=$(sha256sum "$src" | cut -d' ' -f1)
-    dstsum=$(sha256sum "$dest/$base.partial" | cut -d' ' -f1)
-    if [[ "$srcsum" != "$dstsum" ]]; then
-        rm -f "$dest/$base.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
+    if [[ -n "$enc" ]]; then   # the checksum is taken before the data reaches the share, and compared with what arrived
+        srcsum=$(umask 077; encrypt_stream "$enc" "$rcp" < "$src" | tee "$dest/$out.partial" | sha256sum | cut -d' ' -f1) \
+            || { rm -f -- "${dest:?}/${out:?}.partial"; error "❌ $enc could not encrypt the copy (is BACKUP_COPY_RECIPIENT right? For gpg, root's keyring needs that public key)"; return 1; }
+    else
+        (umask 077; cp -- "$src" "$dest/$out.partial") || { rm -f -- "${dest:?}/${out:?}.partial"; error "❌ Copy to $dest failed"; return 1; }
+        srcsum=$(sha256sum "$src" | cut -d' ' -f1)
     fi
-    mv -- "$dest/$base.partial" "$dest/$base" || { rm -f "$dest/$base.partial"; return 1; }
-    for ext in sha256 manifest; do
-        [[ -f "$src.$ext" ]] && (umask 077; cp -- "$src.$ext" "$dest/$base.$ext")
-    done
-    [[ -f "$dest/$base.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$base" > "$dest/$base.sha256")
-    log "📤 Copied and verified: $dest/$base"
+    dstsum=$(sha256sum "$dest/$out.partial" | cut -d' ' -f1)
+    if [[ "$srcsum" != "$dstsum" ]]; then
+        rm -f -- "${dest:?}/${out:?}.partial"; error "❌ Copy in $dest does not match the original (checksum) — removed it"; return 1
+    fi
+    mv -- "$dest/$out.partial" "$dest/$out" || { rm -f -- "${dest:?}/${out:?}.partial"; return 1; }
+    if [[ -n "$enc" ]]; then   # the manifest names your apps, images and host, so it is encrypted too
+        [[ ! -f "$src.manifest" ]] || (umask 077; encrypt_stream "$enc" "$rcp" < "$src.manifest" > "$dest/$base.manifest.$enc") \
+            || { rm -f -- "${dest:?}/${base:?}.manifest.$enc"; warn "⚠️ The copy is fine, but its manifest couldn't be encrypted, so it was left out"; }
+    else
+        for ext in sha256 manifest; do
+            [[ -f "$src.$ext" ]] && (umask 077; cp -- "$src.$ext" "$dest/$base.$ext")
+        done
+    fi
+    [[ -f "$dest/$out.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$out" > "$dest/$out.sha256")
+    log "📤 Copied${enc:+, encrypted with $enc,} and verified: $dest/$out"
+    prune_backup_copies "$dest" "$out"
+}
+
+prune_backup_copies() {  # prune_backup_copies DIR NEWEST -> only with BACKUP_COPY_KEEP set: deletes older copies. Goes by the date in the name, as file dates on a share can be wrong
+    local dir=$1 newest=$2 f side n=0
+    [[ "${BACKUP_COPY_KEEP:-}" =~ ^[1-9][0-9]*$ ]] || return 0
+    while IFS= read -r f; do
+        [[ "$f" != "$newest" ]] || continue
+        case "$f" in *.gz) side="$f.manifest" ;; *) side="${f%.*}.manifest.${f##*.}" ;; esac
+        if rm -f -- "${dir:?}/${f:?}" "${dir:?}/${f:?}.sha256" "${dir:?}/${side:?}"; then n=$((n + 1)); else warn "⚠️ Could not delete the old copy $f"; fi
+    done < <(find "$dir" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null \
+        | grep -E '^patfixit_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.tar\.gz(\.age|\.gpg)?$' | LC_ALL=C sort -r | tail -n +$((BACKUP_COPY_KEEP + 1)))
+    (( n == 0 )) || log "🧹 Deleted $n older second copies in $dir (BACKUP_COPY_KEEP=$BACKUP_COPY_KEEP)"
 }
 
 with_backup_lock() {  # with_backup_lock CMD... -> one backup or restore at a time: two would write the same dump files
@@ -2095,8 +2215,11 @@ $(declare -f consistent_apps container_up nextcloud_maintenance pause_app resume
 APP_SETTLE=$APP_SETTLE; STAGE_DIR=""
 STAGE_EXCLUDES=(); STAGE_MEMBERS=(); BACKUP_NOTES=(); COPIED_LIVE=(); NOT_RESTARTED=(); DUMPS_FAILED=()
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
+BACKUP_COPY_ENCRYPT=$(printf '%q' "$BACKUP_COPY_ENCRYPT")
+BACKUP_COPY_RECIPIENT=$(printf '%q' "$BACKUP_COPY_RECIPIENT")
+BACKUP_COPY_KEEP=$(printf '%q' "$BACKUP_COPY_KEEP")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
-$(declare -f free_kb copy_backup_offsite)
+$(declare -f free_kb recipient_ok encrypt_stream copy_backup_offsite prune_backup_copies)
 if command -v flock >/dev/null 2>&1; then
     exec 9> "\$BASE/.backup.lock"
     flock -w 3600 9 || fail "another backup or restore was still running after an hour"
@@ -2149,7 +2272,20 @@ setup_automated_backups() {
     deploy_app duplicati || true
 }
 
-restore_backup() { with_backup_lock restore_run "$1"; }   # restore_backup FILE
+restore_backup() {  # restore_backup FILE [--identity KEY_FILE] -> an encrypted copy is decrypted first
+    local file key="" rc=0
+    [[ "${2:-}" == --identity ]] && key=${3:-}
+    file=$(find_backup "$1") || return 1
+    if ! is_encrypted "$file"; then with_backup_lock restore_run "$file"; return; fi
+    if [[ "$file" == *.age && -z "$key" ]]; then error "❌ This copy is encrypted. Add the private key: restore FILE --identity KEY_FILE. Nothing was changed."; return 1; fi
+    check_encrypted "$file" || { error "Nothing was changed."; return 1; }
+    trap 'drop_decrypted; exit 130' INT TERM HUP
+    if decrypt_backup "$file" "$key"; then with_backup_lock restore_run "$DECRYPTED" || rc=1
+    else error "Nothing was changed."; rc=1; fi
+    drop_decrypted
+    trap - INT TERM HUP
+    return "$rc"
+}
 
 restore_undo() {  # restore_undo DIR -> puts the folders that were moved to DIR back in place
     local part rc=0
@@ -2556,6 +2692,15 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
         diag_warn "An interrupted backup left these offline: $(cut -d' ' -f1 "$BASE/.backup.paused" | xargs). Bring them back: sudo $0 health"
     fi
     if [[ -f /etc/cron.d/patfixit ]]; then diag_ok "Nightly backups are scheduled"; else diag_warn "Nightly backups are not set up"; fi
+    if [[ -n "$BACKUP_COPY_DIR" ]]; then
+        if [[ ! -d "$BACKUP_COPY_DIR" || ! -w "$BACKUP_COPY_DIR" ]]; then diag_fail "Second copy: $BACKUP_COPY_DIR is missing or not writable — is the share mounted?"
+        elif have mountpoint && ! mountpoint -q "$BACKUP_COPY_DIR"; then diag_warn "Second copy: $BACKUP_COPY_DIR isn't a mount point, so it may be on this server's own disk"
+        else diag_ok "Second copy: $BACKUP_COPY_DIR is available"; fi
+        if [[ -z "$BACKUP_COPY_ENCRYPT" ]]; then diag_warn "The second copy is not encrypted, and it holds every generated password (see BACKUP_COPY_ENCRYPT)"
+        elif ! recipient_ok "$BACKUP_COPY_ENCRYPT" "$BACKUP_COPY_RECIPIENT" 2>/dev/null; then diag_fail "Second copy: BACKUP_COPY_ENCRYPT or BACKUP_COPY_RECIPIENT is wrong, so no copy is made"
+        elif ! have "$BACKUP_COPY_ENCRYPT"; then diag_fail "Second copy: $BACKUP_COPY_ENCRYPT isn't installed, so no copy is made"
+        else diag_ok "The second copy is encrypted with $BACKUP_COPY_ENCRYPT"; fi
+    fi
     for name in "$SECRETS:700" "$CREDS_FILE:600"; do
         [[ -e "${name%%:*}" ]] || continue
         mode=$(stat -c %a "${name%%:*}" 2>/dev/null)
@@ -3184,10 +3329,11 @@ Commands:
   list                 Show all available apps
   status | urls        Show deployed apps, state and URLs
   backup               Create a backup now
-  verify-backup [file] [--full]
+  verify-backup [file] [--full] [--identity KEY]
                        Check a backup: checksum, contents, database dumps (default: newest);
-                       --full also test-restores it into a scratch folder
-  restore <file>       Restore a backup from $BACKUP (asks first)
+                       --full also test-restores it into a scratch folder; --identity decrypts a .age copy
+  restore <file> [--identity KEY]
+                       Restore a backup from $BACKUP, or an encrypted copy (asks first)
   update [app]...      Update apps one at a time (default: all); a failing update is rolled back
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
@@ -3237,6 +3383,9 @@ main() {
     esac
     if [[ "$cmd" == "deploy" ]]; then check_app_names "$@" || exit 1; fi
     # A mistyped option must not be ignored: "cleanup --dryrun" would really clean up
+    if [[ "$cmd" == restore ]] && ! { [[ $# -eq 1 && "$1" != -* ]] || [[ $# -eq 3 && "$1" != -* && "$2" == --identity && -n "$3" ]]; }; then
+        die "Unknown option — use: restore FILE [--identity KEY_FILE]"
+    fi
     case "$cmd:$*" in
         cleanup:|cleanup:--dry-run|inventory:|inventory:--tsv) ;;
         cleanup:*)   die "Unknown option '$*' — use: cleanup [--dry-run]" ;;
@@ -3269,7 +3418,7 @@ main() {
         verify-backup) verify_backup "$@" ;;
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
-                    restore_backup "$1" ;;
+                    restore_backup "$@" ;;
         update)     need_docker; update_containers "$@" ;;
         health)     case "${1:-}" in
                         "")         need_docker; health_report ;;

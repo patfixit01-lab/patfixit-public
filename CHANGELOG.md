@@ -12,17 +12,25 @@
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
 
 ### Added
+- **Encrypted second copy (optional).** `BACKUP_COPY_ENCRYPT=age` or `gpg` encrypts what goes to `BACKUP_COPY_DIR`, archive and manifest, to a public key (`BACKUP_COPY_RECIPIENT`). The private key never needs to be on the server. If encryption can't work, no copy is made, not even a plain one. The local backup doesn't change.
+- `verify-backup` and `restore` open encrypted copies: `--identity KEY_FILE` for age, root's keyring for gpg.
+- `BACKUP_COPY_KEEP` deletes older second copies, only after a new one has arrived and been checked. Off by default.
+- `diagnose` checks that the second copy's folder is available, and whether the copy is encrypted.
+- Docs: where to keep the private key.
 - Each app's downtime is printed, and recorded in the manifest (`consistent=APP method=… downtime_s=…`). An app that could only be copied live is recorded as `live=APP`; the nightly backup sends an alert for it.
 - `diagnose` points out apps that an interrupted backup left offline.
+- CI restores a real Postgres from an age copy and from a gpg copy.
 - CI writes data through all eight apps, backs up, restores and reads it back, checks every SQLite database in the archive, and interrupts a backup halfway (SIGTERM and SIGKILL).
 
 ### Upgrading
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
 - Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
+- `restore` stops at an option it doesn't know. Before, extra words were ignored.
 
 ### Not tested
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
+- An encrypted copy on a real NAS or USB share (CI uses a local folder), keys on a hardware token, and gpg keys with a passphrase.
 
 ## 19.9.0
 

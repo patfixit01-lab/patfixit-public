@@ -668,7 +668,7 @@ t "a failed database dump is in the manifest, and verify says so" 'mkdir -p $DAT
 E='command -v age-keygen >/dev/null && command -v age >/dev/null || { [[ -z "${CI:-}" ]] || exit 1; echo "age not installed: skipped"; exit 0; }
    ED="$BASE/copy"; KEY="$BASE/age.key"; mkdir -p "$ED"; age-keygen -o "$KEY" 2>/dev/null
    BACKUP_COPY_DIR=$ED; BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=$(age-keygen -y "$KEY"); mkdir -p "$DATA/ntfy"; echo one > "$DATA/ntfy/f"; record_app ntfy 1
-   copy() { find "$ED" -name "patfixit_*.tar.gz.$BACKUP_COPY_ENCRYPT" | sort | tail -n 1; }
+   copy() { local f; f=$(find "$ED" -name "patfixit_*.tar.gz.$BACKUP_COPY_ENCRYPT" | sort | tail -n 1); echo "${f:-$ED/no-encrypted-copy.tar.gz.age}"; }   # never empty: verify would take the newest local backup
    none() { [[ -z "$(ls -A "$ED")" ]]; }
    '
 t "encrypted copy: only encrypted files leave the server" "$E"'backup_now && f=$(copy) && [[ $(ls "$ED" | wc -l) -eq 3 && -s "$f" && -s "$f.sha256" && -s "${f%.age}.manifest.age" ]] && ! grep -rqa "app=ntfy" "$ED"'
