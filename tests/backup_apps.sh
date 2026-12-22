@@ -43,7 +43,7 @@ put_vaultwarden() {  # registers TAG@example.com the way the web vault does: ask
 }
 has_vaultwarden() {
     curl -fsS -m 30 -o /dev/null "$(url vaultwarden)/identity/connect/token" --data-urlencode grant_type=password --data-urlencode "username=$1@example.com" \
-        --data-urlencode "password=$VW_HASH" --data-urlencode 'scope=api offline_access' --data-urlencode client_id=web \
+        -H 'Bitwarden-Client-Version: 2026.10.0' --data-urlencode "password=$VW_HASH" --data-urlencode 'scope=api offline_access' --data-urlencode client_id=web \
         --data-urlencode deviceType=9 --data-urlencode deviceIdentifier=11111111-2222-4333-8444-555555555555 --data-urlencode deviceName=ci 2>/dev/null
 }
 
