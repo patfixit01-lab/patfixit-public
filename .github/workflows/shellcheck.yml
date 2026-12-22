@@ -390,14 +390,29 @@ jobs:
           login() { curl -s -o /dev/null -w '%{http_code}' --data-urlencode username=guacadmin --data-urlencode "password=$1" "http://127.0.0.1:$port/api/tokens"; }
           [[ "$(login "$pw")" == 200 ]]
           [[ "$(login guacadmin)" == 403 ]]
-      - name: The proxy reaches Guacamole by container name
-        run: sudo docker exec patfixit_nginx-proxy-manager curl -fsS -o /dev/null http://patfixit_guacamole:8080/
+      - name: Guacamole works through a real proxy host on port 80
+        run: |
+          api=http://127.0.0.1:81/api
+          secret=$(openssl rand -hex 16)
+          post() { curl -fsS -H 'Content-Type: application/json' "${@:3}" -d "$2" "$api/$1"; }
+          # First visitor creates the admin, as the deploy output says
+          post users "$(jq -n --arg s "$secret" '{name: "CI", nickname: "CI", email: "ci@example.com", roles: ["admin"], auth: {type: "password", secret: $s}}')" > /dev/null
+          token=$(post tokens "$(jq -n --arg s "$secret" '{identity: "ci@example.com", secret: $s}')" | jq -r .token)
+          echo "::add-mask::$token"
+          post nginx/proxy-hosts '{"domain_names": ["guac.example.com"], "forward_scheme": "http", "forward_host": "patfixit_guacamole", "forward_port": 8080, "allow_websocket_upgrade": true}' \
+            -H "Authorization: Bearer $token" > /dev/null
+          sleep 3
+          page=$(curl -fsS -H 'Host: guac.example.com' http://127.0.0.1:80/)
+          grep -qi guacamole <<< "$page"
+          pw=$(sudo grep -m1 '^GUACAMOLE_ADMIN_PASSWORD=' /opt/patfixit-ci/secrets/credentials.env | cut -d= -f2-)
+          curl -fsS -o /dev/null -H 'Host: guac.example.com' --data-urlencode username=guacadmin --data-urlencode "password=$pw" http://127.0.0.1:80/api/tokens
       - name: Redeploy keeps ports, password and data; the backup holds a dump
         run: |
           sudo cp /opt/patfixit-ci/secrets/credentials.env before.env; cp "$CFG/ports.map" before.map
           $PF ./patfixit.sh deploy nginx-proxy-manager guacamole
           sudo cmp before.env /opt/patfixit-ci/secrets/credentials.env; cmp before.map "$CFG/ports.map"
           $PF tools/release.sh verify
+          curl -fsS -o /dev/null -H 'Host: guac.example.com' http://127.0.0.1:80/   # the proxy host survived too
           $PF ./patfixit.sh backup
           dump=$(sudo zcat /opt/patfixit-ci/data/guacamole/dumps/guacamole_db.sql.gz)
           grep -q "CREATE TABLE public.guacamole_user " <<< "$dump"
