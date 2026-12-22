@@ -8,7 +8,7 @@
 ## Features
 
 - 🚀 **Quick Deploy Wizard** — pick a preset (Essentials, Media, Complete) or choose apps yourself
-- 📦 **34 apps** in one catalog, each with its own folder, persistent data and stable port
+- 📦 **36 apps** in one catalog, each with its own folder, persistent data and stable port
 - 🔑 **Generated passwords** — no shared default passwords; secrets are stored root-only
 - 🔒 **Safe defaults** — databases only listen on `127.0.0.1`; compose files are `chmod 600`
 - 💾 **Backups** — one-click or nightly (cron), with a SHA-256 checksum and manifest for each archive, database dump checks, optional test restores, rotation, and a restore that moves your current data aside instead of deleting it, also onto a new server
@@ -104,7 +104,9 @@ In a terminal, `purge`, `restore` and `cleanup` ask for confirmation. Scripts an
 
 ## Apps
 
-Ports are the defaults — if one is taken, PatFixIt picks the next free port and remembers it.
+Ports are the defaults. If one is taken, PatFixIt picks the next free port and remembers it. Each deploy checks the remembered port again: if another program has taken it since, the app moves to a free one and you get a warning with the new number.
+
+Some ports never move, because clients or your router expect exactly those numbers: 80 and 443 (Nginx Proxy Manager), 1514, 1515 and 55000 (Wazuh), and 21115, 21116 and 21118 (RustDesk). If one is taken, that app's deploy stops before changing anything and names what is using it. No other app is ever given one of these ports.
 
 | App | Category | Port | Notes |
 |---|---|---|---|
@@ -142,6 +144,8 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 | `redis` | Databases | 6379 | Redis |
 | `mongodb` | Databases | 27017 | MongoDB |
 | `duplicati` | Backup | 8200 | Backup UI (to cloud/NAS) |
+| `nginx-proxy-manager` | Remote Access | 81 | Reverse proxy with HTTPS. Also needs ports 80 and 443; not part of the complete stack |
+| `guacamole` | Remote Access | 8089 | Remote desktop in the browser: RDP, VNC, SSH (with its own database); not part of the complete stack |
 
 ### Apps that need extra setup
 
@@ -156,8 +160,25 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 - **Yacht** — abandoned upstream (last release January 2023). Existing installs keep working; Dockhand or Portainer do the same job.
 - **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
 - **MongoDB** — version 5 and later needs a CPU with AVX (x86) or ARMv8.2 (ARM). Without it PatFixIt installs `mongo:4.4` (`4.4.18` on a Raspberry Pi 4), which no longer gets updates. On a Proxmox VM, set the CPU type to `host` instead.
+- **Nginx Proxy Manager** — takes ports 80 and 443, so a router that forwards those to this server keeps working. The admin page listens on `127.0.0.1:81` only, and its **first visitor becomes the admin**: open it right after deploying with `ssh -L 8181:127.0.0.1:81 you@server`, then `http://127.0.0.1:8181`. To proxy a PatFixIt app, forward to its container name and *container* port, e.g. `patfixit_jellyfin` and `8096`. Already running your own? See [below](#already-running-nginx-proxy-manager).
+- **Guacamole** — deploys three containers: the web app, `guacd` and its own Postgres. It listens on `127.0.0.1:8089` only. Log in as `guacadmin` with `GUACAMOLE_ADMIN_PASSWORD` from `secrets/credentials.env`; Guacamole's published default password never works. That password is set once, when the database is created, so changing it in Guacamole doesn't update the file. Behind a proxy, forward to `patfixit_guacamole` port `8080`, turn on websockets and add an access list. The version is pinned, because `latest` has no ARM64 build and a new version can need a manual database upgrade.
 - **Nextcloud / Home Assistant** — finish setup in the web UI on first visit.
 - **Duplicati** — log in with `DUPLICATI_PASSWORD` from `secrets/credentials.env`. It is set again on every start, so a password changed in Duplicati itself doesn't last. Installs from before 19.8.2 use the image's published password (`changeme`) unless you changed it: run `sudo ./patfixit.sh deploy duplicati`. It can read your app data and your backups, which hold every generated password.
+
+### Already running Nginx Proxy Manager?
+
+Keep it. PatFixIt doesn't take over or migrate an existing install, and its own copy won't deploy while 80 or 443 is in use. To let yours reach PatFixIt apps by container name, add the network to **its** compose file and run `docker compose up -d` there:
+
+```yaml
+services:
+  app:                                  # your service's name
+    networks: [default, patfixit_net]
+networks:
+  patfixit_net:
+    external: true
+```
+
+Then add proxy hosts such as `patfixit_guacamole` port `8080`. This works only on the same machine.
 
 ## Where things live
 
@@ -188,8 +209,10 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 - Databases listen on `127.0.0.1` only. Change `DB_BIND` in `config/patfixit.env` if another machine needs them.
 - Docker publishes ports with its own firewall rules, so **UFW does not block them**. Choose what listens where with these settings in `config/patfixit.env`:
   - `BIND_ADDR` — normal apps (default `0.0.0.0`, the whole LAN). Set `127.0.0.1` and put [Nginx Proxy Manager](https://nginxproxymanager.com) with HTTPS in front to expose only what you choose.
-  - `ADMIN_BIND` — apps that control Docker or the host, or have no login of their own: Portainer, Yacht, Dockhand, Dozzle, Glances, cAdvisor and Termix (default `127.0.0.1`, this machine only). Reach them through Nginx Proxy Manager with an access list, or an SSH tunnel: `ssh -L 8888:127.0.0.1:8888 you@server`.
+  - `ADMIN_BIND` — apps that control Docker or the host, or have no login of their own: Portainer, Yacht, Dockhand, Dozzle, Glances, cAdvisor and Termix. Also Guacamole and the Nginx Proxy Manager admin page (default `127.0.0.1`, this machine only). Reach them through Nginx Proxy Manager by container name with an access list, or an SSH tunnel: `ssh -L 8888:127.0.0.1:8888 you@server`.
   - `DB_BIND` — databases (default `127.0.0.1`).
+  - `PROXY_BIND` — ports 80 and 443 of Nginx Proxy Manager (default `0.0.0.0`). Separate from `BIND_ADDR`, so the proxy stays reachable when the apps behind it are local-only.
+- On your router, forward **only 80 and 443**. Never forward the Nginx Proxy Manager admin page (81) or Guacamole (8089): whoever gets into Guacamole can control the machines set up in it.
 - Mounting the Docker socket read-only (`:ro`) does **not** make the Docker API read-only. Homarr, Homepage, Dozzle and Glances can still control Docker, which is equivalent to root on the host. Only deploy the ones you use.
 - `config/patfixit.env` is read as `KEY=VALUE` settings, never run as code.
 - Most apps make the **first visitor the admin** — open them right after deploying.
@@ -200,7 +223,7 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 - **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site. Or set `BACKUP_COPY_DIR` for a verified second copy ([details](docs/BACKUP-RESTORE.md)).
 - **Check:** every new backup is checked before older ones are deleted, and gets two files next to it: `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, apps, database dumps, images). `sudo ./patfixit.sh verify-backup [file]` checks the checksum, reads the whole archive and confirms each database dump decompresses. Add `--full` to also unpack it into a scratch folder next to the backups (needs about 3× the archive size free; removed afterwards). Copied a backup elsewhere? `sha256sum -c <backup>.sha256` checks it there.
 - **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can be undone. It needs room for both, and stops without changing anything if an app won't stop or the data can't be moved. Works on a new server too ([steps](docs/BACKUP-RESTORE.md#restore-on-a-new-server)).
-- **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
+- **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's and Guacamole's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
 
 - **Alerts:** set `NOTIFY_URL` in `config/patfixit.env` to an ntfy topic (`https://ntfy.sh/<a-long-random-topic>`, or your own `ntfy` app, e.g. `http://192.168.1.10:8087/patfixit`) and `NOTIFY_TOKEN` if the topic needs one. The nightly backup then pushes an alert when it, a database dump or its `BACKUP_COPY_DIR` copy fails; successful nights stay quiet. Check with `sudo ./patfixit.sh notify-test`.
 
@@ -262,6 +285,8 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | "line N isn't KEY=VALUE" / "unclosed quote" | Fix that line in `~/patfixit/config/patfixit.env`. The first is ignored with a warning; an unclosed quote stops the script |
 | "Another backup or restore is running" | Only one runs at a time. Wait for it to finish, e.g. the nightly backup at 02:00 |
 | "… is a symbolic link, so a backup would hold only the link" | `data/`, `config/` or `secrets/` was replaced by a link. Move the whole PatFixIt folder and set `PATFIXIT_HOME`, or mount the disk there. Backups made with the link hold none of that folder's files |
+| "needs port 80/tcp, which is used by …" | Another program has a port this app can't change. Nothing was changed. Stop that program, or [keep your existing proxy](#already-running-nginx-proxy-manager) |
+| "port … is now used by … — moved to …" | Something else took the app's port since the last deploy. Use the new URL, and update dashboards and proxy hosts |
 | An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
 | Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>`. Move them to `docker-compose.override.yml` |
 | Portainer, Dozzle, Glances… unreachable after updating to 19.3.0 | They now listen on `127.0.0.1` only. Use an SSH tunnel or Nginx Proxy Manager, or set `ADMIN_BIND=0.0.0.0` and redeploy them |

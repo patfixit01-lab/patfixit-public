@@ -20,6 +20,7 @@ case "$*" in
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
+    *initdb.sh*) echo "${FAKE_GUAC_SQL-CREATE TABLE guacamole_user (); INSERT INTO guacamole_entity VALUES ('guacadmin', 'USER');}"; exit "${FAKE_GUAC_RC:-0}" ;;
 esac
 exit 0
 STUB
@@ -516,6 +517,76 @@ t "release: prune keeps the newest snapshots" "$R"'; for i in 1 2 3; do mkdir -p
                                             prune_snapshots 2 2>/dev/null; [[ "$(list_snapshots | xargs)" == "20260103-000000 20260102-000000" && "$(cat "$BASE/rmi")" == patfixit-rollback/ntfy:20260101-000000 ]] && ! prune_snapshots 0 2>/dev/null'
 t "release: preflight wants the space a deploy needs" "$R"'; record_app ntfy 1; df() { printf "Avail\n7G\n"; }; out=$(preflight 2>&1); [[ "$out" == *"FAIL"*"Free disk"*"7GB (< ${MIN_FREE_GB}GB)"* ]]'
 t "release: HTTPS check accepts a port"     "$L$R"'; export SSL_CERT_FILE="$BASE/c.pem" HTTPS_URLS="https://localhost:18767"; curl() { return 0; }; out=$(https_checks); kill $p; [[ "$out" == *PASS*"29 days left"* || "$out" == *PASS*"30 days left"* ]]'
+
+# --- 19.9.0: port conflicts. L sets the fake listeners ("proto address:port"), OWN the container publishing them.
+P='L="tcp 0.0.0.0:1"; OWN=""; ss() { while read -r a b; do echo "$a LISTEN 0 128 $b 0.0.0.0:*"; done <<< "$L"; }
+   docker() { case "$*" in "ps --filter publish="*) echo "$OWN" ;; *) command docker "$@" ;; esac; }; '
+t "port: taken default moves to the next free" "$P"'L="tcp 0.0.0.0:8087"; deploy_many ntfy >/dev/null 2>&1; [[ $(app_port_of ntfy) == 8088 ]] && [[ $(saved_port ntfy) == "$(app_port_of ntfy)" ]]'
+t "port: own running container keeps its port" "$P"'deploy_many ntfy >/dev/null 2>&1; L="tcp 0.0.0.0:8087"; OWN=patfixit_ntfy; deploy_many ntfy >/dev/null 2>&1; [[ $(app_port_of ntfy) == 8087 ]]'
+t "port: saved port taken later moves and warns" "$P"'deploy_many ntfy >/dev/null 2>&1; L="tcp 0.0.0.0:8087"; OWN=other; out=$(deploy_many ntfy 2>&1)
+                                            [[ $(app_port_of ntfy) == 8088 && $(grep -c "^ntfy:" "$PORTS_FILE") == 1 && "$out" == *"8087 is now used by container other"*"moved to 8088"* ]]'
+t "port: similar container name isn't the owner" "$P"'L="tcp 0.0.0.0:8087"; OWN=patfixit_ntfy2; ! app_holds_port ntfy 8087 tcp'
+t "port: Docker error never moves a saved port" "$P"'echo ntfy:8087 >> "$PORTS_FILE"; L="tcp 0.0.0.0:8087"; docker() { return 1; }; [[ $(get_port ntfy 8087) == 8087 ]]'
+t "port: other address isn't a conflict for a saved port" "$P"'echo dozzle:8888 >> "$PORTS_FILE"; ADMIN_BIND=127.0.0.1; L="tcp 192.0.2.10:8888"; [[ $(get_port dozzle 8888) == 8888 ]]'
+t "port: two apps never get the same one"  "$P"'a=$(get_port one 9100); b=$(get_port two 9100); [[ $a == 9100 && $b == 9101 ]]'
+t "port: listener forms are understood"    "$P"'L="tcp [::]:81"; port_in_use 81 tcp 127.0.0.1 && ! port_in_use 81 udp && ! port_in_use 8 && L="udp 127.0.0.53%lo:53" && port_in_use 53 udp && ! port_in_use 53 tcp'
+t "port: no free port left is an error"    "$P"'port_in_use() { return 0; }; ! get_port demo 65530 2>/dev/null && [[ ! -s "$PORTS_FILE" ]]'
+t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 21115) == 21117 ]]'
+t "port: taken fixed port stops the deploy" "$P"'L="tcp 0.0.0.0:1514"; OWN=siem; ! out=$(deploy_many wazuh 2>&1) && [[ "$out" == *"needs port 1514/tcp"*"container siem"* && ! -d $DATA/wazuh && ! -s "$PORTS_FILE" ]]'
+t "port: rustdesk checks UDP separately"   "$P"'L="udp 0.0.0.0:21116"; ! check_fixed_ports rustdesk 2>/dev/null && L="udp 0.0.0.0:21115" && check_fixed_ports rustdesk'
+t "port: redeploy with fixed ports works"  "$P"'deploy_many wazuh >/dev/null 2>&1; L="tcp 0.0.0.0:1514
+tcp 0.0.0.0:1515
+tcp 127.0.0.1:55000"; OWN=patfixit_wazuh; deploy_many wazuh >/dev/null 2>&1 && [[ $(app_port_of wazuh) == 1515 ]]'
+
+# --- 19.9.0: Nginx Proxy Manager
+N='f=$DATA/nginx-proxy-manager/docker-compose.yml; '
+t "npm: 80/443 on PROXY_BIND, admin page on ADMIN_BIND" "$P$N"'BIND_ADDR=127.0.0.1; deploy_many nginx-proxy-manager >/dev/null 2>&1
+                                            grep -qF "\"0.0.0.0:80:80\"" $f && grep -qF "\"0.0.0.0:443:443\"" $f && grep -qF "\"127.0.0.1:81:81\"" $f'
+t "npm: keeps its data and certificates"   "$P$N"'deploy_many nginx-proxy-manager >/dev/null 2>&1; grep -qF "$DATA/nginx-proxy-manager/data:/data" $f && grep -qF "/letsencrypt:/etc/letsencrypt" $f && ! grep -qi "INITIAL_ADMIN" $f'
+t "npm: port 80 taken stops before any change" "$P"'L="tcp 0.0.0.0:80"; OWN=old-npm; ! out=$(deploy_many nginx-proxy-manager 2>&1) && [[ "$out" == *"needs port 80/tcp"*"container old-npm"* ]] \
+                                              && [[ ! -d $DATA/nginx-proxy-manager && ! -s "$PORTS_FILE" && ! -s "$APPS_FILE" ]]'
+t "npm: port 443 taken stops too"          "$P"'L="tcp [::]:443"; ! deploy_many nginx-proxy-manager >/dev/null 2>&1 && [[ ! -d $DATA/nginx-proxy-manager ]]'
+t "npm: one failing app doesn't stop the rest" "$P"'L="tcp 0.0.0.0:80"; ! deploy_many nginx-proxy-manager ntfy >/dev/null 2>&1 && [[ "$(deployed_apps)" == ntfy ]]'
+t "npm: redeploy keeps 80 and 443"         "$P$N"'deploy_many nginx-proxy-manager >/dev/null 2>&1; L="tcp 0.0.0.0:80
+tcp 0.0.0.0:443
+tcp 127.0.0.1:81"; OWN=patfixit_nginx-proxy-manager; deploy_many nginx-proxy-manager >/dev/null 2>&1 && grep -qF ":80:80" $f && [[ $(app_port_of nginx-proxy-manager) == 81 ]]'
+t "npm: 80 on another address is fine with PROXY_BIND set" "$P"'PROXY_BIND=192.0.2.10; L="tcp 198.51.100.7:80"; check_fixed_ports nginx-proxy-manager'
+t "npm: no other app gets 80 or 443"       "$P"'[[ $(get_port a 80) == 81 && $(get_port b 443) == 444 ]]'
+t "npm: bad PROXY_BIND falls back to local" 'echo "PROXY_BIND=everywhere" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config 2>/dev/null; [[ $PROXY_BIND == 127.0.0.1 && "$out" == *PROXY_BIND* ]]'
+t "npm: settings from before 19.9.0 still work" 'sed -i "/PROXY_BIND/d" "$ENV_FILE"; PROXY_BIND=0.0.0.0; out=$(load_config 2>&1); [[ $PROXY_BIND == 0.0.0.0 && -z "$out" ]]'
+t "npm: IPv6 is turned off only without host IPv6" "$N"'mkdir -p ${f%/*}; IF_INET6=/nonexistent; write_compose nginx-proxy-manager 127.0.0.1 81 ${f%/*}; grep -q DISABLE_IPV6 $f
+                                            [[ $? -eq 0 ]] && IF_INET6=/dev/null && write_compose nginx-proxy-manager 127.0.0.1 81 ${f%/*} && ! grep -q DISABLE_IPV6 $f'
+t "npm: not in the complete stack"         '[[ " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" nginx-proxy-manager "* && "$(apps_in access)" == *nginx-proxy-manager* ]]'
+t "npm: deploy says the first visitor is admin" "$P"'out=$(deploy_many nginx-proxy-manager 2>&1); [[ "$out" == *"first visitor creates the admin"*"ssh -L 8181:127.0.0.1:81"*"only ports 80 and 443"* ]]'
+
+# --- 19.9.0: Guacamole
+G='d=$DATA/guacamole; f=$d/docker-compose.yml; q=$d/initdb/001-guacamole.sql; '
+t "guacamole: web app, guacd and database"  "$P$G"'deploy_many guacamole >/dev/null 2>&1; python3 -c "import yaml,sys; c=yaml.safe_load(open(sys.argv[1])); s=c[\"services\"]
+assert sorted(s)==[\"guacamole\",\"guacamole-db\",\"guacamole-guacd\"]
+e=s[\"guacamole\"][\"environment\"]; assert e[\"POSTGRESQL_PASSWORD\"]==s[\"guacamole-db\"][\"environment\"][\"POSTGRES_PASSWORD\"] and e[\"WEBAPP_CONTEXT\"]==\"ROOT\"
+assert e[\"GUACD_HOSTNAME\"] in s and e[\"POSTGRESQL_HOSTNAME\"] in s
+assert s[\"guacamole\"][\"ports\"]==[\"127.0.0.1:8089:8080\"]
+for x in (\"guacamole-db\",\"guacamole-guacd\"): assert s[x][\"networks\"]==[\"guacamole_internal\"] and \"ports\" not in s[x]
+assert s[\"guacamole\"][\"depends_on\"][\"guacamole-db\"][\"condition\"]==\"service_healthy\"" $f'
+t "guacamole: images are pinned (latest has no ARM64)" 'for i in "${APP_IMAGE[guacamole]}" "$GUACD_IMAGE"; do [[ "$i" =~ :[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1; done; [[ "${APP_IMAGE[guacamole]##*:}" == "${GUACD_IMAGE##*:}" ]]'
+t "guacamole: default password is replaced" "$P$G"'deploy_many guacamole >/dev/null 2>&1; pw=$(grep -m1 ^GUACAMOLE_ADMIN_PASSWORD= "$CREDS_FILE" | cut -d= -f2); salt=$(grep -oP "password_salt = decode\(.\K[0-9A-F]{64}" $q)
+                                            h=$(printf "%s%s" "$pw" "$salt" | sha256sum | cut -d" " -f1); [[ ${#pw} -eq 32 ]] && grep -q "$h" $q && ! grep -q "$pw" $q && [[ "$(tail -1 $q)" == "COMMIT;" ]]'
+t "guacamole: existing database is left alone" "$P$G"'mkdir -p $d/postgres; echo 16 > $d/postgres/PG_VERSION; : > "$FAKE_LOG"; deploy_many guacamole >/dev/null 2>&1 && [[ ! -e $q ]] && ! grep -q initdb.sh "$FAKE_LOG"'
+t "guacamole: failed schema download stops the deploy" "$P$G"'export FAKE_GUAC_RC=1; ! out=$(deploy_many guacamole 2>&1) && [[ "$out" == *"database schema"* && ! -e $f && -z "$(ls $d/initdb)" && -z "$(deployed_apps)" ]]'
+t "guacamole: unexpected schema stops the deploy" "$P$G"'export FAKE_GUAC_SQL="Bad database type"; ! deploy_many guacamole >/dev/null 2>&1 && [[ ! -e $f && ! -e $q ]]'
+t "guacamole: passwords stay the same on redeploy" "$P$G"'deploy_many guacamole >/dev/null 2>&1; a=$(cat "$CREDS_FILE"); deploy_many guacamole >/dev/null 2>&1; [[ "$a" == "$(cat "$CREDS_FILE")" ]] && ! ls $d/*.bak-* 2>/dev/null'
+t "guacamole: password is not printed"      "$P"'out=$(deploy_many guacamole 2>&1); pw=$(get_secret GUACAMOLE_ADMIN_PASSWORD); [[ "$out" == *guacadmin* && "$out" != *"$pw"* ]] && ! grep -q "$pw" "$LOG_FILE"'
+t "guacamole: database is dumped in backups" 'docker() { case "$1 $2" in "inspect -f") [[ "$4" == patfixit_guacamole_db ]] && echo true ;; "exec patfixit_guacamole_db") echo "-- dump" ;; *) return 1 ;; esac; }
+                                            dump_databases $DATA && zcat $DATA/guacamole/dumps/guacamole_db.sql.gz | grep -q "^-- dump"'
+t "guacamole: local only, not in the complete stack" '[[ $(app_bind guacamole) == 127.0.0.1 && " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" guacamole "* ]]'
+
+# --- 19.9.0: release checks for the new apps
+t "release: npm needs its API and port 80"  "$R"'; record_app nginx-proxy-manager 81; app_state() { echo running; }
+                                            curl() { case "$*" in *http_code*) echo "$C" ;; *) echo "$B" ;; esac; }
+                                            B="{\"status\":\"OK\"}"; C=200; functional_check nginx-proxy-manager && C=000 && ! functional_check nginx-proxy-manager && C=200 && B=bad && ! functional_check nginx-proxy-manager'
+t "release: guacamole needs guacd and its database" "$R"'; record_app guacamole 8089; DB=running; RUN=true; C=200; app_state() { if [[ "$1" == guacamole_db ]]; then echo "$DB"; else echo running; fi; }
+                                            curl() { echo "$C"; }; docker() { echo "$RUN"; }; functional_check guacamole && DB=unhealthy && ! functional_check guacamole \
+                                              && DB=running && RUN=false && ! functional_check guacamole && RUN=true && C=404 && ! functional_check guacamole'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

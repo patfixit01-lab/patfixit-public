@@ -1,5 +1,24 @@
 # Changelog
 
+## 19.9.0
+
+### Added
+- **Nginx Proxy Manager** (`deploy nginx-proxy-manager`). It always uses ports 80 and 443, so a router forward keeps working. If either is taken, the deploy stops before changing anything and names what uses it. The admin page (81) is local-only.
+- **Guacamole 1.6.0** (`deploy guacamole`): RDP, VNC and SSH in the browser, with `guacd` and its own Postgres. The published default password is replaced with a generated one before the database first starts. Its database is dumped before every backup.
+- **`PROXY_BIND`** in `config/patfixit.env` (default `0.0.0.0`): the address of ports 80 and 443, separate from `BIND_ADDR`.
+- A **Remote Access** category. It isn't part of `deploy-all` or the Complete preset.
+- `tools/release.sh` checks both apps, and CI deploys them for real.
+
+### Changed
+- **Remembered ports are checked again on every deploy.** If another program took an app's port, the app moves to the next free one and says so. Before, the deploy failed.
+- **Wazuh and RustDesk stop with a clear message when a port they need is taken.** Their main port no longer moves to another number on a new install, because agents and clients wouldn't find it. A number already in use on an existing install is kept.
+- No app is given a port that Nginx Proxy Manager, Wazuh or RustDesk needs.
+- Internal clean-up of `patfixit.sh`: repeated code replaced by small helpers, generated compose files unchanged. Health checks ask Docker for the container list once instead of once per app.
+
+### Upgrading
+- Nothing to do. Existing apps keep their ports, data and settings; without `PROXY_BIND` in your settings file, the default applies.
+- Already running your own Nginx Proxy Manager? Keep it. See *Already running Nginx Proxy Manager?* in the README.
+
 ## 19.8.2
 
 ### Security

@@ -117,6 +117,19 @@ functional_check() {
                 [[ "$(docker inspect -f '{{.State.Running}}' "patfixit_$s" 2>/dev/null)" == true ]] || { echo "API up, but patfixit_$s isn't running"; return 1; }
             done
             echo "API answers pong; database, Redis and ML running"; return 0 ;;
+        nginx-proxy-manager)
+            body=$(http_body "$url/api/")
+            [[ "$body" == *'"status":"OK"'* ]] || { echo "GET /api/ -> '${body:0:60}'"; return 1; }
+            local proxy=$PROXY_BIND; [[ "$proxy" == 0.0.0.0 ]] && proxy=127.0.0.1
+            code=$(http_code "http://$proxy:80/")
+            [[ -n "$code" && "$code" != 000 ]] || { echo "admin API ok, but nothing answers on $proxy:80"; return 1; }
+            echo "admin API ok, port 80 -> $code"; return 0 ;;
+        guacamole)
+            [[ "$(docker inspect -f '{{.State.Running}}' patfixit_guacamole_guacd 2>/dev/null)" == true ]] || { echo "patfixit_guacamole_guacd isn't running"; return 1; }
+            [[ "$(app_state guacamole_db)" == running ]] || { echo "database is $(app_state guacamole_db)"; return 1; }
+            code=$(http_code "$url/")
+            [[ "$code" == 200 ]] && { echo "GET / -> 200; database and guacd running"; return 0; }
+            echo "GET / -> $code"; return 1 ;;
         activepieces)
             code=$(http_code "$url/api/v1/flags")
             [[ "$code" == 200 ]] && { echo "GET /api/v1/flags -> 200"; return 0; }
@@ -255,6 +268,11 @@ preflight() {
         pv=$(cat "$DATA/immich/postgres/PG_VERSION")
         [[ "$IMMICH_DB_IMAGE" == *:"$pv"-* ]] && chk critical PASS "Immich database version" "$pv matches image" \
             || chk critical FAIL "Immich database version" "data is $pv, image is $IMMICH_DB_IMAGE"
+    fi
+    if [[ -f "$DATA/guacamole/postgres/PG_VERSION" ]]; then
+        pv=$(cat "$DATA/guacamole/postgres/PG_VERSION")
+        [[ "$GUACAMOLE_DB_IMAGE" == postgres:"$pv"-* ]] && chk critical PASS "Guacamole database version" "$pv matches image" \
+            || chk critical FAIL "Guacamole database version" "data is $pv, image is $GUACAMOLE_DB_IMAGE"
     fi
     if grep -q '^mongodb ' "$APPS_FILE" && [[ -n "$(ls -A "$DATA/mongodb/data" 2>/dev/null)" ]]; then
         local cur new; cur=$(docker inspect -f '{{.Config.Image}}' patfixit_mongodb 2>/dev/null); new=$(mongo_image 2>/dev/null)
