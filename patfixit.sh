@@ -1986,10 +1986,13 @@ copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BA
 
 with_backup_lock() {  # with_backup_lock CMD... -> one backup or restore at a time: two would write the same dump files
     if ! have flock; then "$@"; return; fi
-    (
-        flock -n 9 || { error "❌ Another backup or restore is running. Try again when it has finished."; exit 1; }
-        "$@"
-    ) 9> "$BASE/.backup.lock"
+    # No subshell: a signal must reach the shell that starts the apps again, and the command must not end before that
+    local rc
+    exec 9> "$BASE/.backup.lock"
+    if ! flock -n 9; then exec 9>&-; error "❌ Another backup or restore is running. Try again when it has finished."; return 1; fi
+    "$@"; rc=$?
+    exec 9>&-
+    return "$rc"
 }
 
 backup_now() { with_backup_lock backup_guarded; }

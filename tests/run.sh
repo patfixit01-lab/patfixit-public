@@ -640,7 +640,7 @@ t "consistent: a failed archive still starts the app" "$Q"'up uptime-kuma; tar()
 t "consistent: an app that won't stop is copied live and flagged" "$Q"'up uptime-kuma; touch "$CT/nostop"; backup_now; [[ $(cat "$CT/uptime-kuma") == true ]] && grep -q "^live=uptime-kuma" "$(newest).manifest"'
 t "consistent: an app that won't start again fails the backup run" "$Q"'up uptime-kuma; touch "$CT/nostart"; ! out=$(backup_now 2>&1) && [[ "$out" == *"uptime-kuma did not start again"* && -n "$(list_backups)" ]] && grep -q "^uptime-kuma " "$BASE/.backup.paused"'
 t "consistent: a terminated backup starts the app" "$Q"'up uptime-kuma; cp() { if [[ "$*" == *uptime-kuma* ]]; then touch "$CT/copying"; sleep 2; fi; command cp "$@"; }
-                                            backup_now & p=$!; for _ in $(seq 50); do [[ -e "$CT/copying" ]] && break; sleep 0.1; done; pkill -TERM -P $p; kill -TERM $p 2>/dev/null; sleep 4
+                                            backup_now & p=$!; for _ in $(seq 50); do [[ -e "$CT/copying" ]] && break; sleep 0.1; done; kill -TERM $p; wait $p; [[ $? -eq 130 ]] || exit 1
                                             [[ $(cat "$CT/uptime-kuma") == true && -z "$(stages)" && ! -s "$BASE/.backup.paused" ]] && grep -q "docker stop" "$CT/calls"'
 K='up uptime-kuma nextcloud; mkdir -p "$DATA/nextcloud/html/config"; echo x > "$DATA/nextcloud/html/config/config.php"; echo false > "$CT/uptime-kuma"; echo true > "$CT/maint"; printf "uptime-kuma stop\nnextcloud maintenance\n" > "$BASE/.backup.paused"; '
 t "consistent: apps left down by a crash are started by the next backup" "$Q$K"'backup_now && [[ $(cat "$CT/uptime-kuma") == true && $(cat "$CT/maint") == false && ! -s "$BASE/.backup.paused" ]]'
