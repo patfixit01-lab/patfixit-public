@@ -56,7 +56,9 @@ jobs:
           ./patfixit.sh list
           ./patfixit.sh frobnicate && exit 1 || echo "unknown command rejected"
       - name: Unit tests
-        run: bash tests/run.sh
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq age gnupg > /dev/null   # the encrypted copy is tested with real keys
+          bash tests/run.sh
       - name: Documentation matches the script
         run: bash tests/docs_check.sh
 
@@ -190,6 +192,52 @@ jobs:
           [[ "$(sudo docker exec patfixit_postgres psql -U postgres -tAc 'SELECT v FROM ci_restore')" == before ]]
           mounts=$(sudo docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' patfixit_postgres patfixit_uptime-kuma)
           echo "$mounts"; if grep -q patfixit-ci <<< "$mounts"; then echo "still mounts the old folder"; exit 1; fi
+      - name: Encrypted second copy (age, then gpg) restores a real database
+        run: |
+          DR=${PF/patfixit-ci/patfixit-dr}; copies=/opt/patfixit-ci-encrypted
+          sudo apt-get update -qq && sudo apt-get install -y -qq age gnupg > /dev/null
+          sudo mkdir -p "$copies"
+          setting() { sudo env PATFIXIT_HOME=/opt/patfixit-dr bash -c 'source ./patfixit.sh; ensure_layout; load_config; set_config "$@"' _ "$1" "$2"; }
+          sql() { sudo docker exec patfixit_postgres psql -U postgres -tAc "$1"; }
+          db_ready() { for _ in $(seq 1 30); do if sudo docker exec patfixit_postgres pg_isready -q; then return 0; fi; sleep 2; done; return 1; }
+          newest() { sudo find "$copies" -name "patfixit_*.tar.gz.$1" | sort | tail -n 1; }
+          setting BACKUP_COPY_DIR "$copies"
+
+          echo "--- age"
+          age-keygen -o ci-age.key 2> /dev/null; age-keygen -o ci-wrong.key 2> /dev/null
+          setting BACKUP_COPY_ENCRYPT age; setting BACKUP_COPY_RECIPIENT "$(age-keygen -y ci-age.key)"
+          sql "UPDATE ci_restore SET v = 'age'"
+          $DR ./patfixit.sh backup
+          f=$(newest age); sudo ls -l "$copies"
+          [[ $(sudo ls "$copies" | wc -l) -eq 3 ]]                      # the archive, its checksum and its manifest
+          if sudo grep -rqa "app=postgres" "$copies"; then echo "the copy shows the app list in plain text"; exit 1; fi
+          sudo sh -c "cd $copies && sha256sum -c ./*.age.sha256"
+          $DR ./patfixit.sh verify-backup "$f" --full --identity ci-age.key
+          sql "UPDATE ci_restore SET v = 'later'"
+          if $DR ./patfixit.sh restore "$f" --identity ci-wrong.key; then echo "restored with the wrong key"; exit 1; fi
+          [[ "$(sql 'SELECT v FROM ci_restore')" == later ]]             # nothing was stopped or changed
+          $DR ./patfixit.sh restore "$f" --identity ci-age.key
+          db_ready; [[ "$(sql 'SELECT v FROM ci_restore')" == age ]]
+          # By hand, without PatFixIt: what you'd do on another machine
+          sudo cat "$f" | age -d -i ci-age.key | tar -tzf - > listing; grep -q '^data/postgres/dumps/postgres.sql.gz$' listing
+
+          echo "--- gpg"
+          sudo gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key ci@example.com default default never
+          setting BACKUP_COPY_ENCRYPT gpg; setting BACKUP_COPY_RECIPIENT ci@example.com
+          sql "UPDATE ci_restore SET v = 'gpg'"
+          $DR ./patfixit.sh backup
+          sql "UPDATE ci_restore SET v = 'later'"
+          $DR ./patfixit.sh restore "$(newest gpg)"
+          db_ready; [[ "$(sql 'SELECT v FROM ci_restore')" == gpg ]]
+
+          echo "--- nightly script, keeping one copy"
+          setting BACKUP_COPY_KEEP 1
+          sudo env PATFIXIT_HOME=/opt/patfixit-dr bash -c 'source ./patfixit.sh; ensure_layout; load_config; nightly_backup_script' > nightly
+          sudo bash nightly
+          sudo ls -l "$copies"
+          [[ $(sudo ls "$copies" | wc -l) -eq 3 ]]
+          sudo find /opt/patfixit-dr/backups -name '.decrypt.*' | grep . && { echo "decrypted files left behind"; exit 1; }
+          $DR tools/release.sh verify
       - name: Logs on failure
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done

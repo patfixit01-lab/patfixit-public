@@ -664,5 +664,60 @@ t "a failed database dump is in the manifest, and verify says so" 'mkdir -p $DAT
                                             docker() { case "$1 $2" in "inspect -f") [[ "$4" == patfixit_postgres ]] && echo true ;; *) return 1 ;; esac; }
                                             backup_now; out=$(verify_backup 2>&1); grep -q "^dump_failed=patfixit_postgres$" "$BACKUP/$(list_backups).manifest" && [[ "$out" == *"dump of patfixit_postgres failed"* && "$out" != *"readable and complete"* ]]'
 
+# --- encrypted second copy. The keys are made for this run only
+E='command -v age-keygen >/dev/null && command -v age >/dev/null || { [[ -z "${CI:-}" ]] || exit 1; echo "age not installed: skipped"; exit 0; }
+   ED="$BASE/copy"; KEY="$BASE/age.key"; mkdir -p "$ED"; age-keygen -o "$KEY" 2>/dev/null
+   BACKUP_COPY_DIR=$ED; BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=$(age-keygen -y "$KEY"); mkdir -p "$DATA/ntfy"; echo one > "$DATA/ntfy/f"; record_app ntfy 1
+   copy() { find "$ED" -name "patfixit_*.tar.gz.$BACKUP_COPY_ENCRYPT" | sort | tail -n 1; }
+   none() { [[ -z "$(ls -A "$ED")" ]]; }
+   '
+t "encrypted copy: only encrypted files leave the server" "$E"'backup_now && f=$(copy) && [[ $(ls "$ED" | wc -l) -eq 3 && -s "$f" && -s "$f.sha256" && -s "${f%.age}.manifest.age" ]] && ! grep -rqa "app=ntfy" "$ED"'
+t "encrypted copy: the local backup stays as it is" "$E"'backup_now && f="$BACKUP/$(list_backups)" && [[ -f "$f" && -f "$f.manifest" && -f "$f.sha256" ]] && verify_backup'
+t "encrypted copy: files are private"       "$E"'backup_now; [[ $(stat -c %a "$ED"/* | sort -u) == 600 ]]'
+t "encrypted copy: decrypts to the same archive" "$E"'backup_now; age -d -i "$KEY" "$(copy)" | cmp - "$BACKUP/$(list_backups)" && grep -q "$(copy | xargs basename)" "$(copy).sha256" && (cd "$ED" && sha256sum --quiet -c ./*.age.sha256)'
+t "encrypted copy: verify with the key"     "$E"'backup_now; out=$(verify_backup "$(copy)" --identity "$KEY" 2>&1) && [[ "$out" == *"Decrypted"*"readable and complete"* && -z "$(find "$BACKUP" -name ".decrypt.*")" ]]'
+t "encrypted copy: verify --full with the key" "$E"'backup_now; out=$(verify_backup "$(copy)" --full --identity "$KEY" 2>&1) && [[ "$out" == *"unpacked cleanly"* ]]'
+t "encrypted copy: verify shows the warnings in the manifest" "$E"'BACKUP_NOTES=(); stage_apps() { BACKUP_NOTES=("live=ntfy"); }; backup_now; out=$(verify_backup "$(copy)" --identity "$KEY" 2>&1); [[ "$out" == *"ntfy was copied while it was running"* ]]'
+t "encrypted copy: verify without the key says what wasn't tested" "$E"'backup_now; out=$(verify_backup "$(copy)" 2>&1) && [[ "$out" == *"Checksum matches"*"not tested"* && "$out" != *"readable and complete"* ]]'
+t "encrypted copy: the wrong key fails"     "$E"'backup_now; age-keygen -o "$BASE/other.key" 2>/dev/null; ! verify_backup "$(copy)" --identity "$BASE/other.key" && [[ -z "$(find "$BACKUP" -name ".decrypt.*")" ]]'
+t "encrypted copy: a missing key file fails" "$E"'backup_now; ! out=$(verify_backup "$(copy)" --identity "$BASE/nope" 2>&1) && [[ "$out" == *"key file"* ]]'
+t "encrypted copy: --identity without a file is refused" "$E"'backup_now; ! verify_backup "$(copy)" --identity 2>/dev/null && ! verify_backup --identity "" 2>/dev/null'
+t "encrypted copy: a damaged copy fails"    "$E"'backup_now; printf x >> "$(copy)"; ! out=$(verify_backup "$(copy)" --identity "$KEY" 2>&1) && [[ "$out" == *MISMATCH* ]]'
+t "encrypted copy: a damaged copy without its checksum fails too" "$E"'backup_now; f=$(copy); rm "$f.sha256"; truncate -s -20 "$f"; ! verify_backup "$f" --identity "$KEY"'
+t "encrypted copy: restore brings the data back" "$E"'backup_now; echo two > "$DATA/ntfy/f"; f=$(copy); rm -f "$BACKUP"/patfixit_*; restore_backup "$f" --identity "$KEY" && [[ $(cat "$DATA/ntfy/f") == one && $(cat "$BASE"/pre-restore_*/data/ntfy/f) == two && -z "$(find "$BACKUP" -name ".decrypt.*")" ]]'
+t "encrypted copy: restore without the key changes nothing" "$E"'backup_now; echo two > "$DATA/ntfy/f"; ! out=$(restore_backup "$(copy)" 2>&1) && [[ "$out" == *"--identity"* && $(cat "$DATA/ntfy/f") == two ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "encrypted copy: restore with the wrong key changes nothing" "$E"'backup_now; age-keygen -o "$BASE/other.key" 2>/dev/null; echo two > "$DATA/ntfy/f"; ! restore_backup "$(copy)" --identity "$BASE/other.key" && [[ $(cat "$DATA/ntfy/f") == two ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "encrypted copy: a restore from the command line takes the key" "$E"'backup_now; echo two > "$DATA/ntfy/f"; [[ $EUID -eq 0 ]] || exit 0; bash "$SCRIPT" restore "$(copy)" --identity "$KEY"; [[ $(cat "$DATA/ntfy/f") == one ]]'
+t "restore refuses an unknown option"       'backup_now; [[ $EUID -eq 0 ]] || exit 0; ! out=$(bash "$SCRIPT" restore "$(list_backups)" --force 2>&1) && [[ "$out" == *"Unknown option"* ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "encrypted copy: no recipient, no copy"   "$E"'BACKUP_COPY_RECIPIENT=""; ! backup_now && none && [[ -n "$(list_backups)" ]]'
+t "encrypted copy: a bad recipient leaves nothing behind" "$E"'BACKUP_COPY_RECIPIENT="age1$(printf "q%.0s" $(seq 58))"; ! backup_now && none'
+t "encrypted copy: a private key as recipient is refused and not shown" "$E"'k=$(grep -m1 "^AGE-SECRET" "$KEY"); BACKUP_COPY_RECIPIENT=$k; ! out=$(backup_now 2>&1) && none && [[ "$out" == *"PRIVATE key"* && "$out" != *"$k"* ]]'
+t "encrypted copy: long recipients are accepted" "$E"'age-keygen -pq -o "$BASE/pq.key" 2>/dev/null || exit 0; BACKUP_COPY_RECIPIENT=$(age-keygen -y "$BASE/pq.key"); backup_now && verify_backup "$(copy)" --identity "$BASE/pq.key"'
+t "encrypted copy: an unknown mode never falls back to a plain copy" "$E"'BACKUP_COPY_ENCRYPT=rot13; ! backup_now && none'
+t "encrypted copy: a mistyped mode in the settings doesn't either" "$E"'printf "BACKUP_COPY_DIR=%s\nBACKUP_COPY_ENCRYPT=AES\n" "$ED" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config 2>/dev/null; [[ "$out" == *BACKUP_COPY_ENCRYPT* ]] && ! backup_now && none'
+t "encrypted copy: a missing tool, no copy" "$E"'command() { [[ "$*" == "-v age" ]] && return 1; builtin command "$@"; }; ! out=$(backup_now 2>&1) && none && [[ "$out" == *"installed"* ]]'
+t "encrypted copy: never overwrites"        "$E"'backup_now; f="$BACKUP/$(list_backups)"; a=$(sha256sum "$(copy)"); ! copy_backup_offsite "$f" && [[ "$a" == "$(sha256sum "$(copy)")" ]]'
+t "encrypted copy: a copy that arrives damaged is removed" "$E"'tee() { command tee "$@"; [[ "$*" != *.partial ]] || printf x >> "${*: -1}"; }; ! backup_now && none'
+t "encrypted copy: the nightly script encrypts too" "$E"'BACKUP_COPY_KEEP=1; nightly_backup_script > "$BASE/nightly"; bash "$BASE/nightly" && sleep 1 && bash "$BASE/nightly" && [[ $(ls "$ED" | wc -l) -eq 3 ]] && verify_backup "$(copy)" --identity "$KEY"'
+t "encrypted copy: gpg, verify and restore" 'command -v gpg >/dev/null || { [[ -z "${CI:-}" ]] || exit 1; echo "gpg not installed: skipped"; exit 0; }
+    export GNUPGHOME; GNUPGHOME=$(mktemp -d /tmp/pfgpg.XXXXXX); trap "gpgconf --kill all; rm -rf \"$GNUPGHOME\"" EXIT
+    gpg --batch --pinentry-mode loopback --passphrase "" --quick-gen-key test@example.invalid default default never 2>/dev/null || exit 1
+    ED="$BASE/copy"; mkdir -p "$ED" "$DATA/ntfy"; echo one > "$DATA/ntfy/f"; BACKUP_COPY_DIR=$ED; BACKUP_COPY_ENCRYPT=gpg; BACKUP_COPY_RECIPIENT=test@example.invalid
+    backup_now && f=$(ls "$ED"/patfixit_*.tar.gz.gpg) && [[ $(ls "$ED" | wc -l) -eq 3 ]] && verify_backup "$f" || exit 1
+    echo two > "$DATA/ntfy/f"; restore_backup "$f" && [[ $(cat "$DATA/ntfy/f") == one ]]'
+# Retention of the second copies: old ones are dated in their name, whatever their file date says
+KP='ED="$BASE/copy"; mkdir -p "$ED"; BACKUP_COPY_DIR=$ED; for d in 01 02 03; do for x in "" .sha256 .manifest; do echo x > "$ED/patfixit_2026-01-${d}_020000.tar.gz$x"; done; done
+    for x in tar.gz.age tar.gz.age.sha256 tar.gz.manifest.age; do echo x > "$ED/patfixit_2026-01-04_020000.$x"; done
+    touch -d "10 years ago" "$ED/patfixit_2026-01-04_020000.tar.gz.age"; echo mine > "$ED/patfixit_notes.tar.gz"; echo mine > "$ED/photos.tar.gz"; mkdir "$ED/patfixit_2025-01-01_020000.tar.gz"
+    '
+t "copy retention is off by default"        "$KP"'backup_now && [[ $(find "$ED" -name "patfixit_2026-01-*" | wc -l) -eq 12 ]]'
+t "copy retention keeps the newest and their files" "$KP"'BACKUP_COPY_KEEP=3; backup_now && [[ ! -e "$ED/patfixit_2026-01-01_020000.tar.gz" && ! -e "$ED/patfixit_2026-01-02_020000.tar.gz.sha256" && $(find "$ED" -name "patfixit_2026-01-0[34]*" | wc -l) -eq 6 ]]'
+t "copy retention removes encrypted copies with all their files" "$KP"'BACKUP_COPY_KEEP=1; backup_now && [[ $(find "$ED" -name "patfixit_2026-01-*" | wc -l) -eq 0 && $(find "$ED" -maxdepth 1 -type f -name "patfixit_2*" | wc -l) -eq 3 ]]'
+t "copy retention touches nothing else"     "$KP"'BACKUP_COPY_KEEP=1; backup_now; [[ -e "$ED/patfixit_notes.tar.gz" && -e "$ED/photos.tar.gz" && -d "$ED/patfixit_2025-01-01_020000.tar.gz" ]]'
+t "copy retention never runs after a failed copy" "$KP"'BACKUP_COPY_KEEP=1; BACKUP_COPY_ENCRYPT=age; BACKUP_COPY_RECIPIENT=bad; ! backup_now && [[ $(find "$ED" -name "patfixit_2026-01-*" | wc -l) -eq 12 ]]'
+t "copy retention: a bad number turns it off" 'for v in 0 -1 all; do echo "BACKUP_COPY_KEEP=$v" >> "$ENV_FILE"; out=$(load_config 2>&1); load_config 2>/dev/null; [[ -z "$BACKUP_COPY_KEEP" && "$out" == *BACKUP_COPY_KEEP* ]] || exit 1; done'
+t "diagnose checks the second copy's folder" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=/nonexistent/share; ! out=$(diagnose_report) && [[ "$out" == *"❌"*"/nonexistent/share"* ]]'
+t "diagnose says the second copy isn't encrypted" 'dns_ok() { return 0; }; BACKUP_COPY_DIR=$BASE; out=$(diagnose_report); [[ "$out" == *"not encrypted"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
