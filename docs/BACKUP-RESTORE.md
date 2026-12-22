@@ -13,7 +13,7 @@ A new backup is checked before older ones are deleted. Retention keeps the last 
 
 ## Nightly backups
 
-Menu → Backup & Recovery → *Set up nightly backups* installs `/usr/local/bin/patfixit-backup` and a cron entry (`/etc/cron.d/patfixit`) for 02:00. The nightly script makes the same dumps, checksum and manifest. `diagnose` reports whether it is scheduled and how old the newest backup is.
+Menu → Backup & Recovery → *Set up nightly backups* installs `/usr/local/bin/patfixit-backup` and a cron entry (`/etc/cron.d/patfixit`) for 02:00. The nightly script makes the same dumps, checksum and manifest. It stops early, with an alert, when there isn't room for a backup about the size of the newest one. If a database dump fails, the backup is still made and you get an alert. Only one backup or restore runs at a time. `diagnose` reports whether it is scheduled and how old the newest backup is.
 
 ## Copy backups to a second location
 
@@ -30,7 +30,7 @@ After every backup (manual and nightly) PatFixIt copies the archive, its `.sha25
 - If the destination is not a mount point you get a warning: an unmounted share would otherwise fill the local disk.
 - PatFixIt never deletes anything in `BACKUP_COPY_DIR`; prune it yourself.
 - The nightly script is generated. Since 19.8.0 PatFixIt rewrites it the next time it runs whenever its settings changed (`KEEP_BACKUPS`, `BACKUP_COPY_DIR`, `NOTIFY_URL`, `NOTIFY_TOKEN`), so there's no need to set it up again. It is `chmod 700` because it can hold `NOTIFY_TOKEN`.
-- With `NOTIFY_URL` set, a failed nightly backup or a failed copy sends an alert; successful nights stay quiet.
+- With `NOTIFY_URL` set, a failed nightly backup, database dump or copy sends an alert; successful nights stay quiet.
 
 Check the copy the same way as a local backup: `sudo ./patfixit.sh verify-backup /mnt/nas/patfixit/patfixit_<date>.tar.gz --full`.
 
@@ -54,11 +54,29 @@ Copied a backup to another machine? Check it there with `sha256sum -c <backup>.s
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 ```
 
-1. The archive is verified first. A mismatching archive is refused and nothing changes.
-2. Apps are stopped.
-3. Your current `data/`, `config/` and `secrets/` are **moved** to `pre-restore_<date>/` inside your PatFixIt folder, not deleted.
+1. The archive is verified first, and there must be room for the restored data next to the current data. Otherwise nothing changes.
+2. Apps are stopped. If one keeps running, the restore stops there and starts the apps again.
+3. Your current `data/`, `config/` and `secrets/` are **moved** to `pre-restore_<date>/` inside your PatFixIt folder, not deleted. If one can't be moved (for example because `data/` is itself a mount point), everything is put back and the restore stops.
 4. The archive is unpacked and apps are started. If some don't start, you're told to check `status`, and where your previous data is.
 5. If unpacking fails, your previous folders are put back automatically.
+
+### Restore on a new server
+
+```bash
+git clone https://github.com/patfixit01-lab/patfixit-public.git patfixit && cd patfixit
+sudo ./patfixit.sh install                                   # Docker and dependencies
+sha256sum -c patfixit_<date>.tar.gz.sha256                   # in the folder you copied the backup and its .sha256 to
+sudo ./patfixit.sh restore /path/to/patfixit_<date>.tar.gz   # downloads the apps' images, so allow time
+sudo ./patfixit.sh diagnose
+sudo tools/release.sh verify                                 # does each app really answer?
+```
+
+- The new PatFixIt folder may be elsewhere (another user, another `PATFIXIT_HOME`): the paths in the generated compose files are updated. Your own `docker-compose.override.yml` files are not; you get a warning for each that still names the old folder.
+- Settings come from the backup. Check `BACKUP_COPY_DIR`, `BIND_ADDR` and `SERVER_IP_OVERRIDE` in `config/patfixit.env` if they named something on the old server.
+- Cron jobs are not in the backup: turn nightly backups and `health --schedule` on again.
+- Stay on the same CPU type. Database files don't move between x86 and ARM; load their dumps instead.
+
+**Practise it.** `verify-backup --full` proves an archive unpacks, not that your apps start from it. A spare VM and the steps above do. CI does the same with Postgres and four other apps.
 
 To undo a restore, stop the apps and move the folders from `pre-restore_<date>/` back.
 
@@ -66,5 +84,6 @@ To undo a restore, stop the apps and move the folders from `pre-restore_<date>/`
 
 - **Backups stay on the same server** as your data. A lost disk loses both. Copy backups elsewhere (the Duplicati app is offered for this) and keep the `.sha256` file with each copy.
 - **Database files in the archive are copied while the database runs**, so they may not always start cleanly. `restore` unpacks the files; it does not replay the SQL dumps for you. If a database refuses to start after a restore, load the dump from `data/<app>/dumps/` by hand.
+- **Apps with a built-in database are copied while they run** (Vaultwarden, Uptime Kuma, Home Assistant, Activepieces, Nextcloud and others). They get no separate dump. For a copy that is certain to be consistent, stop the app before the backup: `sudo docker stop patfixit_vaultwarden`, then `backup`, then `docker start`.
 - **Backups are not encrypted** and contain `secrets/`.
 - **Rollbacks from `tools/release.sh` do not roll back data.** See [DEPLOYMENT.md](DEPLOYMENT.md).

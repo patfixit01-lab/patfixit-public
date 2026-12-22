@@ -11,13 +11,13 @@
 - 📦 **34 apps** in one catalog, each with its own folder, persistent data and stable port
 - 🔑 **Generated passwords** — no shared default passwords; secrets are stored root-only
 - 🔒 **Safe defaults** — databases only listen on `127.0.0.1`; compose files are `chmod 600`
-- 💾 **Backups** — one-click or nightly (cron), with a SHA-256 checksum and manifest for each archive, database dump checks, optional test restores, rotation, and a safe restore that never deletes your current data
+- 💾 **Backups** — one-click or nightly (cron), with a SHA-256 checksum and manifest for each archive, database dump checks, optional test restores, rotation, and a restore that moves your current data aside instead of deleting it, also onto a new server
 - 🔄 **Safe updates** — apps update one at a time and are watched; a failing update goes back to the previous image automatically
 - 🐳 **Docker inventory** — every container on the host with its compose project, health and restarts (read-only)
 - 🚨 **Crash detection** — watches each new app for a few seconds and shows its log if it keeps crashing
 - 🔧 **App manager** — logs, restart, update, remove, per-app stats
 - 🩺 **Dashboard & health check** — disk, memory, containers, network; optionally every few minutes from cron
-- 📣 **Alerts** — push to an ntfy topic when a nightly backup or its copy fails, an update is rolled back, or an app goes down (and again when it recovers)
+- 📣 **Alerts** — push to an ntfy topic when a nightly backup, a database dump or the backup copy fails, an update is rolled back, or an app goes down (and again when it recovers)
 - 🖥️ **CLI mode** — everyday actions are scriptable (`deploy`, `status`, `backup`, `update`…)
 - 🌡️ **Raspberry Pi friendly** — pauses deployments when the CPU runs hot
 
@@ -75,13 +75,13 @@ sudo ./patfixit.sh health --schedule 15  # check every 15 min from cron, alert o
 sudo ./patfixit.sh notify-test          # send a test alert to NOTIFY_URL
 sudo ./patfixit.sh diagnose             # read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
 sudo ./patfixit.sh sysinfo              # read-only host overview: OS, kernel, uptime, load, memory, disk, network, ports, failed services
-sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry)
+sudo ./patfixit.sh nettest dns example.com        # also: tcp HOST PORT | http URL | tls HOST [PORT] (certificate issuer, SAN, expiry, trust, host name)
 sudo ./patfixit.sh proxmox guests          # Proxmox VE host only, read-only: info | guests | storage | snapshots | backups
 sudo ./patfixit.sh unused               # dangling images, unused volumes/networks, Docker disk usage (deletes nothing)
 sudo ./patfixit.sh migrate-store        # move Docker to the classic image store (less disk); --cleanup deletes the old copies
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
-sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail
+sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail (update jellyfin = only that app)
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
 sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove
 sudo ./patfixit.sh remove jellyfin      # remove container, keep data (accepts several apps)
@@ -157,6 +157,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 - **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
 - **MongoDB** — version 5 and later needs a CPU with AVX (x86) or ARMv8.2 (ARM). Without it PatFixIt installs `mongo:4.4` (`4.4.18` on a Raspberry Pi 4), which no longer gets updates. On a Proxmox VM, set the CPU type to `host` instead.
 - **Nextcloud / Home Assistant** — finish setup in the web UI on first visit.
+- **Duplicati** — log in with `DUPLICATI_PASSWORD` from `secrets/credentials.env`. It is set again on every start, so a password changed in Duplicati itself doesn't last. Installs from before 19.8.2 use the image's published password (`changeme`) unless you changed it: run `sudo ./patfixit.sh deploy duplicati`. It can read your app data and your backups, which hold every generated password.
 
 ## Where things live
 
@@ -198,10 +199,10 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 - **Create now:** menu → Backup & Recovery, or `sudo ./patfixit.sh backup`
 - **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site. Or set `BACKUP_COPY_DIR` for a verified second copy ([details](docs/BACKUP-RESTORE.md)).
 - **Check:** every new backup is checked before older ones are deleted, and gets two files next to it: `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, apps, database dumps, images). `sudo ./patfixit.sh verify-backup [file]` checks the checksum, reads the whole archive and confirms each database dump decompresses. Add `--full` to also unpack it into a scratch folder next to the backups (needs about 3× the archive size free; removed afterwards). Copied a backup elsewhere? `sha256sum -c <backup>.sha256` checks it there.
-- **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can always be undone.
+- **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can be undone. It needs room for both, and stops without changing anything if an app won't stop or the data can't be moved. Works on a new server too ([steps](docs/BACKUP-RESTORE.md#restore-on-a-new-server)).
 - **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
 
-- **Alerts:** set `NOTIFY_URL` in `config/patfixit.env` to an ntfy topic (`https://ntfy.sh/<a-long-random-topic>`, or your own `ntfy` app, e.g. `http://192.168.1.10:8087/patfixit`) and `NOTIFY_TOKEN` if the topic needs one. The nightly backup then pushes an alert when it or its `BACKUP_COPY_DIR` copy fails; successful nights stay quiet. Check with `sudo ./patfixit.sh notify-test`.
+- **Alerts:** set `NOTIFY_URL` in `config/patfixit.env` to an ntfy topic (`https://ntfy.sh/<a-long-random-topic>`, or your own `ntfy` app, e.g. `http://192.168.1.10:8087/patfixit`) and `NOTIFY_TOKEN` if the topic needs one. The nightly backup then pushes an alert when it, a database dump or its `BACKUP_COPY_DIR` copy fails; successful nights stay quiet. Check with `sudo ./patfixit.sh notify-test`.
 
 Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
 
@@ -229,6 +230,7 @@ sudo tools/release.sh preflight     # read-only checklist: PASS / WARN / FAIL
 sudo tools/release.sh deploy        # asks you to type "DEPLOY <version>" first
 sudo tools/release.sh verify        # does each app actually work?
 sudo tools/release.sh rollback      # back to the last snapshot
+sudo tools/release.sh prune 3       # delete all but the newest 3 snapshots, with the old images they keep
 ```
 
 `deploy` refuses to start if a critical check fails. Before changing anything it snapshots every app's compose files, your settings and the exact image each container runs, then takes and verifies a backup. After redeploying, it checks each app properly: Immich must answer its ping API with its database, Redis and ML running, Activepieces must serve its API, databases must accept connections, and every web app must respond. If any check fails, it rolls back to the snapshot on its own. Set `HTTPS_URLS="https://photos.example.com …"` to check your proxied sites and certificates as well.
@@ -241,6 +243,7 @@ Rollback restores containers, compose files and settings. It does not roll back 
 cd patfixit
 git pull
 ./patfixit.sh version
+sudo ./patfixit.sh diagnose   # read-only check; also refreshes the installed nightly backup and health check scripts
 ```
 
 This updates the script only. Running apps aren't touched until you redeploy or update them. Check the *Upgrading* notes in [CHANGELOG.md](CHANGELOG.md) for each version.
@@ -256,7 +259,9 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | Wazuh agents enroll but show "Never connected" / "Disconnected" | Before 19.8.0 only port 1515 was published, so agents couldn't send events on 1514. Redeploy: `sudo ./patfixit.sh deploy wazuh`, then re-enroll the agents once |
 | Watchtower: "client version 1.25 is too old" | It's still on the archived `containrrr/watchtower`. Redeploy to move to the maintained fork: `sudo ./patfixit.sh deploy watchtower` |
 | No alerts arrive | `sudo ./patfixit.sh notify-test` shows whether ntfy is reachable. The health check only alerts when the result changes, so a problem that was already there when you turned it on is reported once |
-| Settings file "has a syntax error" | `sudo bash -n ~/patfixit/config/patfixit.env` shows the line |
+| "line N isn't KEY=VALUE" / "unclosed quote" | Fix that line in `~/patfixit/config/patfixit.env`. The first is ignored with a warning; an unclosed quote stops the script |
+| "Another backup or restore is running" | Only one runs at a time. Wait for it to finish, e.g. the nightly backup at 02:00 |
+| "… is a symbolic link, so a backup would hold only the link" | `data/`, `config/` or `secrets/` was replaced by a link. Move the whole PatFixIt folder and set `PATFIXIT_HOME`, or mount the disk there. Backups made with the link hold none of that folder's files |
 | An app uses an unexpected port | Its default port was taken. `sudo ./patfixit.sh status` shows the real URL |
 | Your compose edits are gone after a redeploy | They're in `data/<app>/docker-compose.yml.bak-<date>`. Move them to `docker-compose.override.yml` |
 | Portainer, Dozzle, Glances… unreachable after updating to 19.3.0 | They now listen on `127.0.0.1` only. Use an SSH tunnel or Nginx Proxy Manager, or set `ADMIN_BIND=0.0.0.0` and redeploy them |

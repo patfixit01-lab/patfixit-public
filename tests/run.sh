@@ -501,5 +501,21 @@ t "proxmox storage flags full and offline"  'mkdir -p "$TMP/p2"; printf "#!/bin/
                                             printf "#!/bin/sh\necho \"  pve data 100.00g 88.10 12.00\"\n" > "$TMP/p2/lvs"; chmod +x "$TMP/p2/"*
                                             out=$(PATH="$TMP/p2:$PATH" proxmox_report storage 2>&1); [[ "$out" == *"local is 91.20% full"* && "$out" == *"nas is inactive"* && "$out" == *"pve/data"*88.10* && "$out" != *"ok is"* && "$out" != *"off is"* ]]'
 
+R='source "${SCRIPT%/*}/tools/release.sh"; REPO=$BASE; ensure_layout; load_config'
+T='bash "${SCRIPT%/*}/tools/release.sh"'
+t "release: unknown name in APPS stops"     'record_app ntfy 1; export APPS="ntfy typo"; '"$T"' verify >/dev/null 2>&1; [[ $? -eq 2 ]]'
+t "release: verify with no apps isn't READY" '! out=$('"$T"' verify 2>&1) && [[ "$out" != *READY* ]]'
+t "release: a cancelled deploy is no snapshot" "$R"'; mkdir -p "$RELEASES/20260101-000000"; echo FROM_VERSION=1 > "$RELEASES/20260101-000000/meta"; mkdir "$RELEASES/20260102-000000"
+                                            [[ "$(list_snapshots)" == 20260101-000000 ]]'
+t "release: rollback keeps newer apps listed" "$R"'; record_app ntfy 1; mkdir -p $DATA/ntfy; echo old > $DATA/ntfy/docker-compose.yml; snapshot 20260101-000000 ntfy >/dev/null 2>&1
+                                            record_app dozzle 2; rollback "$RELEASES/20260101-000000" >/dev/null 2>&1; [[ "$(deployed_apps | sort | xargs)" == "dozzle ntfy" ]]'
+t "release: rollback never deletes a compose file it can't replace" "$R"'; record_app ntfy 1; mkdir -p $DATA/ntfy; echo old > $DATA/ntfy/docker-compose.yml; snapshot 20260101-000000 ntfy >/dev/null 2>&1
+                                            rm "$RELEASES"/20260101-000000/compose/ntfy/*; ! rollback "$RELEASES/20260101-000000" >/dev/null 2>&1 && [[ -f $DATA/ntfy/docker-compose.yml ]]'
+t "release: prune keeps the newest snapshots" "$R"'; for i in 1 2 3; do mkdir -p "$RELEASES/2026010$i-000000"; echo FROM_VERSION=1 > "$RELEASES/2026010$i-000000/meta"; done
+                                            docker() { case "$1" in images) printf "patfixit-rollback/ntfy:20260101-000000\npatfixit-rollback/ntfy:20260103-000000\nredis:20260101-000000\n" ;; rmi) echo "$2" >> "$BASE/rmi" ;; esac; }
+                                            prune_snapshots 2 2>/dev/null; [[ "$(list_snapshots | xargs)" == "20260103-000000 20260102-000000" && "$(cat "$BASE/rmi")" == patfixit-rollback/ntfy:20260101-000000 ]] && ! prune_snapshots 0 2>/dev/null'
+t "release: preflight wants the space a deploy needs" "$R"'; record_app ntfy 1; df() { printf "Avail\n7G\n"; }; out=$(preflight 2>&1); [[ "$out" == *"FAIL"*"Free disk"*"7GB (< ${MIN_FREE_GB}GB)"* ]]'
+t "release: HTTPS check accepts a port"     "$L$R"'; export SSL_CERT_FILE="$BASE/c.pem" HTTPS_URLS="https://localhost:18767"; curl() { return 0; }; out=$(https_checks); kill $p; [[ "$out" == *PASS*"29 days left"* || "$out" == *PASS*"30 days left"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

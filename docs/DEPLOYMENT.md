@@ -8,6 +8,7 @@ PatFixIt never deploys anything on its own except what you run. Nothing in this 
 cd patfixit
 git pull
 ./patfixit.sh version
+sudo ./patfixit.sh diagnose   # also refreshes the installed nightly backup and health check scripts
 ```
 
 This changes the script only. Running apps are not touched until you redeploy or update them. Read the *Upgrading* notes of each version in [CHANGELOG.md](../CHANGELOG.md) first.
@@ -16,10 +17,10 @@ This changes the script only. Running apps are not touched until you redeploy or
 
 ```bash
 sudo ./patfixit.sh backup && sudo ./patfixit.sh verify-backup
-sudo ./patfixit.sh update
+sudo ./patfixit.sh update              # or only some apps: update jellyfin ntfy
 ```
 
-`update` goes one app at a time. It tags the image each container runs as `patfixit-previous/<name>:latest` (for example `patfixit-previous/ntfy:latest`), pulls, recreates only apps whose image changed, watches each one, and puts the previous image back if it fails. Exit codes: `0` ok, `1` an app was rolled back or is still down, `2` an app is broken, `3` a pull failed.
+`update` goes one app at a time. It tags the image each container runs as `patfixit-previous/<name>:latest` (for example `patfixit-previous/ntfy:latest`), pulls, recreates only apps whose image changed, watches each one, and puts the previous image back if it fails. Exit codes: `0` ok, `1` an app was rolled back, couldn't be pulled or is still down (the output says which).
 
 `update` does not regenerate compose files. To apply new PatFixIt settings or a new compose layout (for example the Immich readiness fix in 19.4.1), redeploy the app: `sudo ./patfixit.sh deploy <app>`. Your data is kept. Your own compose changes belong in `docker-compose.override.yml`; the previous generated file is kept as `docker-compose.yml.bak-<date>`.
 
@@ -33,6 +34,7 @@ sudo tools/release.sh deploy         # asks you to type "DEPLOY <version>"
 sudo tools/release.sh verify         # functional check of every deployed app
 sudo tools/release.sh snapshots      # list snapshots
 sudo tools/release.sh rollback       # back to the last snapshot (or name one)
+sudo tools/release.sh prune 3        # delete all but the newest 3 snapshots, with the old images they keep (asks first)
 ```
 
 `deploy` refuses to start if a critical preflight check fails. Before changing anything it snapshots every app's compose files, your settings and the exact image each container runs, then takes and verifies a backup. After redeploying it checks each app really works (for example Immich must answer its ping API, Activepieces its API, databases must accept connections) and rolls back by itself if a check fails.
@@ -44,7 +46,8 @@ Options (environment variables): `APPS="immich activepieces"` limits the roll-ou
 - **Images, compose files and settings:** `sudo tools/release.sh rollback`.
 - **App data is not rolled back**, because an app may have changed its database during the deploy. If that happened, restore the pre-deploy backup named in the release log: `sudo ./patfixit.sh restore <backup>`.
 - **One app after `update`:** a failing app is put back automatically. To do it by hand, tag the saved image back to the image named in `data/<app>/docker-compose.yml` (`docker tag patfixit-previous/<name>:latest <that image>`), then run `docker compose up -d --force-recreate --pull never` in `data/<app>/`.
-- Snapshots and logs are kept in `releases/` inside your PatFixIt folder. Rollback images (`patfixit-rollback/*`) are kept by `cleanup`.
+- Snapshots and logs are kept in `releases/` inside your PatFixIt folder. Rollback images (`patfixit-rollback/*`) are kept by `cleanup`, so each roll-out can hold on to several GB. `sudo tools/release.sh prune` removes old snapshots together with their images.
+- Apps deployed after the snapshot keep running and stay listed.
 
 ## Before and after
 
