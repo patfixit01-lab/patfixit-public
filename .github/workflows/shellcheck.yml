@@ -232,7 +232,7 @@ jobs:
 
           echo "--- nightly script, keeping one copy"
           setting BACKUP_COPY_KEEP 1
-          sudo env PATFIXIT_HOME=/opt/patfixit-dr bash -c 'source ./patfixit.sh; ensure_layout; load_config; nightly_backup_script' > nightly
+          sudo env PATFIXIT_HOME=/opt/patfixit-dr bash -c 'source ./patfixit.sh; ensure_layout; load_config; nightly_backup_script' | tee nightly > /dev/null
           sudo bash nightly
           sudo ls -l "$copies"
           [[ $(sudo ls "$copies" | wc -l) -eq 3 ]]
