@@ -261,8 +261,8 @@ preflight() {
     local pv
     if [[ -f "$DATA/postgres/data/PG_VERSION" ]]; then
         pv=$(cat "$DATA/postgres/data/PG_VERSION")
-        [[ "${APP_IMAGE[postgres]}" == postgres:"$pv"* ]] && chk critical PASS "Postgres data version" "$pv matches image" \
-            || chk critical FAIL "Postgres data version" "data is $pv, image is ${APP_IMAGE[postgres]} — needs pg_upgrade"
+        [[ "$(app_image postgres)" == postgres:"$pv"* ]] && chk critical PASS "Postgres data version" "$pv matches image" \
+            || chk critical FAIL "Postgres data version" "data is $pv, image is $(app_image postgres) — needs pg_upgrade"
     fi
     if [[ -f "$DATA/immich/postgres/PG_VERSION" ]]; then
         pv=$(cat "$DATA/immich/postgres/PG_VERSION")

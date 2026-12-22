@@ -81,6 +81,7 @@ sudo ./patfixit.sh unused               # dangling images, unused volumes/networ
 sudo ./patfixit.sh migrate-store        # move Docker to the classic image store (less disk); --cleanup deletes the old copies
 sudo ./patfixit.sh logs immich 200 --all  # last 200 log lines of an app (default 100); --all adds helper containers
 sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
+sudo ./patfixit.sh update --check       # what would change? Pulls and changes nothing
 sudo ./patfixit.sh update               # update apps one at a time, roll back any that fail (update jellyfin = only that app)
 sudo ./patfixit.sh inventory            # every container on this host (read-only; --tsv for scripts)
 sudo ./patfixit.sh cleanup --dry-run    # unused images that cleanup would remove
@@ -136,7 +137,7 @@ Some ports never move, because clients or your router expect exactly those numbe
 | `activepieces` | Automation | 8032 | Workflow automation |
 | `ntfy` | Communication | 8087 | Push notifications |
 | `rustdesk` | Communication | 21116 | Remote desktop ID server (hbbs) |
-| `watchtower` | Maintenance | — | Nightly check for new images (reports only, unless `AUTO_UPDATE=true`) |
+| `watchtower` | Maintenance | — | Nightly check for new images (reports only; with `AUTO_UPDATE=true` it installs them for apps without a database) |
 | `grafana` | Metrics (Grafana + cAdvisor) | 3000 | Dashboards & graphs |
 | `cadvisor` | Metrics (Grafana + cAdvisor) | 8080 | Per-container resource usage |
 | `postgres` | Databases | 5432 | PostgreSQL |
@@ -155,7 +156,7 @@ Some ports never move, because clients or your router expect exactly those numbe
 - **Scrutiny** — edit `data/scrutiny/docker-compose.yml` to pass your disks in (`devices:`).
 - **RustDesk** — this is the ID server (`hbbs`) only; add a relay (`hbbr`) if your clients need one.
 - **Homarr** — new installs get Homarr 1.x. On first visit, set **Usual server address** to your server's IP, so apps imported from Docker don't get `http://localhost` URLs. Existing 0.x installs stay on 0.x, because 1.x can't read its data; the deploy output shows how to move to 1.x and import your old dashboards.
-- **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy it to install updates automatically. Since 19.8.0 PatFixIt uses the maintained fork `nickfedor/watchtower`; the original `containrrr/watchtower` was archived in December 2025 and fails on Docker 29. Existing installs move with `sudo ./patfixit.sh deploy watchtower` (`diagnose` reminds you).
+- **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy your apps to install updates automatically. Apps with a database are only reported even then, because Watchtower makes no backup first. Since 19.8.0 PatFixIt uses the maintained fork `nickfedor/watchtower`; the original `containrrr/watchtower` was archived in December 2025 and fails on Docker 29. Existing installs move with `sudo ./patfixit.sh deploy watchtower` (`diagnose` reminds you).
 - **Wazuh** — the manager only (no indexer or dashboard, which need far more RAM). Agents enroll on port 1515 and send events on 1514; point them at your server's IP. Alerts are kept in `data/wazuh/logs/alerts/`. The API listens on `127.0.0.1:55000` only, as user `wazuh-wui` with a generated password in `secrets/credentials.env` (the image's published default is replaced). Filebeat inside the container logs connection errors because there is no indexer; that is expected. Installs from before 19.8.0 kept agent keys inside the container: redeploy once and re-enroll your agents.
 - **Yacht** — abandoned upstream (last release January 2023). Existing installs keep working; Dockhand or Portainer do the same job.
 - **Activepieces** — runs as a single container with its built-in database (PGLite) and queue, meant for personal use. Finish setup in the web UI on first visit.
@@ -241,7 +242,20 @@ Backups include `secrets/`, so treat the archives as sensitive. Only the second 
 3. The app is recreated and watched like a new deploy (crash loops, restarts, failing healthchecks).
 4. If it fails, the previous image is put back and the app recreated from it.
 
-The exit code is 1 if any app was rolled back, couldn't be pulled, or is still down, so it's safe to run from cron. With `NOTIFY_URL` set, a rollback or an app left down also sends an alert. This updates app images only. `update` doesn't regenerate compose files; to apply new PatFixIt settings, redeploy (`sudo ./patfixit.sh deploy <app>`) or use `tools/release.sh deploy`.
+**A verified backup comes first.** Before an app that keeps data gets another image, there must be a backup of it from the last 24 hours that passes `verify-backup`. Otherwise PatFixIt makes one, and [some apps are offline for a moment](docs/BACKUP-RESTORE.md#apps-with-a-database-of-their-own). One backup covers the whole run. No verified backup, no update: the app stays as it is. This applies to `update`, `deploy` and the menu. It doesn't apply to IT-Tools, Dozzle, Glances, Homepage, cAdvisor, Watchtower and FileRise, which keep no database. Nothing is backed up when there is no new image.
+
+**See it first:** `sudo ./patfixit.sh update --check` asks the registries and shows what `update` would change, with versions where the image has them, and whether a backup would be made. It pulls and changes nothing. Exit code 0 = nothing to update, 10 = there are updates, 1 = it couldn't tell. It needs `docker buildx`, which comes with Docker's own packages.
+
+**Pin a version** in `config/patfixit.env`, with the app's name in capitals and `_` for `-`:
+
+```bash
+PIN_UPTIME_KUMA=1.23.16
+PIN_NEXTCLOUD=31-apache
+```
+
+The value is the image's tag. The next `update` or `deploy` applies it; remove the line to go back to PatFixIt's usual version. A pinned app only gets new images published under that same tag. Immich's server and machine learning move together, and so do Guacamole's web app and `guacd`; their databases aren't touched. Find the running version with `inventory`. **Don't use a pin to go back to an older version** of an app with a database: it may not be able to read its data any more. Restore a backup instead. For the next major version of Uptime Kuma or Wazuh, read [the migration plans](docs/MIGRATIONS.md) first.
+
+The exit code is 1 if any app was rolled back, couldn't be pulled, or is still down, so it's safe to run from cron. With `NOTIFY_URL` set, a rollback or an app left down also sends an alert. An app that wasn't updated for lack of a backup counts too, and sends an alert. This updates app images only. Apart from a pinned version, `update` doesn't change compose files; to apply new PatFixIt settings, redeploy (`sudo ./patfixit.sh deploy <app>`) or use `tools/release.sh deploy`.
 
 `sudo ./patfixit.sh cleanup` removes images that no container uses, running or stopped, and clears Docker's build cache. It keeps `patfixit-previous/*` and `patfixit-rollback/*` images, and never removes containers, volumes or networks. Run `cleanup --dry-run` to see the list first.
 
@@ -305,6 +319,7 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 - [SECURITY.md](SECURITY.md): reporting a problem, what PatFixIt protects and what it doesn't
 - [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md): backups, checksums, verifying and restoring, limits
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): updating, gated roll-outs and rollback
+- [docs/MIGRATIONS.md](docs/MIGRATIONS.md): plans for Uptime Kuma 2 and Wazuh 5 (not built in)
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
 
 ## Contributing

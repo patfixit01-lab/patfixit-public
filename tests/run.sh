@@ -739,7 +739,9 @@ case "$*" in
     "inspect -f {{.Name}} "*) echo "/$last" ;;
     "inspect -f {{.Config.Image}} "*) run "$last" | cut -d' ' -f1 ;;
     "inspect -f {{.Image}} "*) run "$last" | cut -d' ' -f2 ;;
-    "inspect -f {{.State.Running}} "*) [[ -e "$CT/run.$last" ]] && echo true ;;
+    "stop "*)  touch "$CT/off.$last" ;;
+    "start "*) rm -f "$CT/off.$last" ;;
+    "inspect -f {{.State.Running}} "*) [[ -e "$CT/run.$last" ]] || exit 1; if [[ -e "$CT/off.$last" ]]; then echo false; else echo true; fi ;;
     *RestartCount*) if [[ -e "$CT/crash" && "$(run "$last")" == *"$(cat "$CT/crash")"* ]]; then date +%s%N; else echo 0; fi ;;
     "inspect -f {{index .Config.Labels"*) echo "<no value>" ;;
     "image inspect -f {{.Id}} "*) cat "$CT/tag.$(key "$last")" 2>/dev/null ;;
@@ -781,6 +783,7 @@ t "gate: a backup older than 24 hours isn't enough" "$G"'kuma; backup_now; touch
 t "gate: a damaged backup isn't enough"     "$G"'kuma; backup_now; printf x >> "$BACKUP/$(list_backups)"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
 t "gate: a backup with a live copy of the app isn't enough" "$G"'kuma; backup_now; sed -i "s/^consistent=uptime-kuma.*/live=uptime-kuma/" "$BACKUP/$(list_backups).manifest"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
 t "gate: a backup from before consistent copies isn't enough" "$G"'kuma; backup_now; sed -i "/^consistent=/d" "$BACKUP/$(list_backups).manifest"; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
+t "gate: a backup of the app while it was stopped is enough" "$G"'kuma; touch "$CT/off.patfixit_uptime-kuma"; backup_now; publish $K:1 b; update_containers && [[ $(backups) -eq 1 ]]'
 t "gate: a backup without the app isn't enough" "$G"'backup_now; kuma; publish $K:1 b; sleep 1; update_containers && [[ $(backups) -eq 2 ]]'
 t "gate: a backup with a failed dump of the app isn't enough" "$G"'mkdir -p "$DATA/immich/postgres"; echo x > "$DATA/immich/postgres/f"; backup_now; f=$(list_backups); backup_covers "$BACKUP/$f" immich && echo dump_failed=patfixit_immich_db >> "$BACKUP/$f.manifest" && ! backup_covers "$BACKUP/$f" immich'
 t "gate: no backup, no update"              "$G"'kuma; publish $K:1 b; backup_run() { return 1; }; out=$(update_containers 2>&1); [[ $? -eq 1 && "$out" == *"without a verified backup"*uptime-kuma* ]] && runs uptime-kuma $K:1 a && [[ $(ups) -eq 0 && "$(cat "$CT/tag.${K//\//_}:1")" == "$(id "$K:1 a")" ]]'
@@ -808,6 +811,7 @@ t "pin: update applies it"                  "$G"'kuma; APP_PINS[uptime-kuma]=1.2
 t "pin: a pinned app stays on its version"  "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; publish $K:1 b; update_containers && runs uptime-kuma $K:1.23.0 old && [[ $(ups) -eq 0 ]]'
 t "pin: without it, update goes back to the usual version" "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; unset "APP_PINS[uptime-kuma]"; update_containers && runs uptime-kuma $K:1 a && ! grep -qi pinned "$DATA/uptime-kuma/docker-compose.yml"'
 t "pin: your edits in the compose file survive an update" "$G"'kuma; f=$DATA/uptime-kuma/docker-compose.yml; sed -i "s/memory: 2g/memory: 3g/" "$f"; APP_PINS[uptime-kuma]=1.23.0; update_containers && grep -q "memory: 3g" "$f"'
+t "pin: an image in your override file goes first, for helpers too" 'mkdir -p "$DATA/immich"; f="$DATA/immich/docker-compose.yml"; write_compose immich 0.0.0.0 1 "$DATA/immich"; [[ "$(next_ref patfixit_immich_db old/db:1 "$f")" == "$IMMICH_DB_IMAGE" ]] || exit 1; printf "services:\n  immich-db:\n    image: mine/db:1\n" > "${f%.yml}.override.yml"; [[ "$(next_ref patfixit_immich_db mine/db:1 "$f")" == mine/db:1 ]]'
 t "pin: a version that doesn't exist changes nothing" "$G"'kuma; cp "$DATA/uptime-kuma/docker-compose.yml" "$BASE/before"; APP_PINS[uptime-kuma]=0.0.1; ! update_containers && runs uptime-kuma $K:1 a && cmp "$BASE/before" "$DATA/uptime-kuma/docker-compose.yml" && [[ $(ups) -eq 0 ]]'
 t "pin: a version that crashes is rolled back with its compose file" "$G"'kuma; id "$K:1.23.0 old" > "$CT/crash"; STARTUP_WAIT=2; APP_PINS[uptime-kuma]=1.23.0; ! update_containers && runs uptime-kuma $K:1 a && grep -q "image: $K:1$" "$DATA/uptime-kuma/docker-compose.yml"'
 for v in "1.0;id" "latest latest" "-x" 'a/b' '$(id)'; do

@@ -209,6 +209,29 @@ IF_INET6="${PATFIXIT_IF_INET6:-/proc/net/if_inet6}"   # exists only while the ke
 host_arch() { uname -m; }
 cpu_flags() { awk -F: '/^(flags|Features)/ {print $2; exit}' /proc/cpuinfo 2>/dev/null; }
 
+# Versions pinned in the settings file: PIN_UPTIME_KUMA=1.23.16 -> APP_PINS[uptime-kuma]. "!" = not a valid version
+declare -A APP_PINS=()
+
+read_pin() {  # read_pin KEY VALUE WHERE -> stores a PIN_... setting
+    local app name=""
+    for app in "${APP_ORDER[@]}"; do
+        [[ "$1" == "PIN_$(tr 'a-z-' 'A-Z_' <<< "$app")" ]] && { name=$app; break; }
+    done
+    [[ -n "$name" ]] || { warn "⚠️ $3: $1 doesn't match an app (e.g. PIN_UPTIME_KUMA for uptime-kuma) — ignored"; return 0; }
+    [[ -n "$2" ]] || return 0
+    if [[ "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then APP_PINS[$name]=$2
+    else warn "⚠️ $3: $1 isn't a version tag — $name isn't deployed or updated until it's fixed"; APP_PINS[$name]="!"; fi
+}
+
+pin_ok() {  # pin_ok NAME -> never fall back to the newest version when a pin can't be read
+    [[ "${APP_PINS[$1]:-}" != "!" ]] || { error "❌ $1: its PIN_ setting in $ENV_FILE isn't a version tag. Nothing was changed."; return 1; }
+}
+
+pinned() {  # pinned NAME IMAGE -> IMAGE, with the pinned version if NAME has one
+    local pin=${APP_PINS[$1]:-}
+    if [[ -n "$pin" && "$pin" != "!" ]]; then echo "${2%:*}:$pin"; else echo "$2"; fi
+}
+
 mongo_image() {  # MongoDB 5+ needs AVX (x86) or ARMv8.2 (ARM, e.g. not a Pi 4) and crashes with "Illegal instruction" without it
     local flags; flags=" $(cpu_flags) "
     case "$(host_arch)" in
@@ -231,10 +254,34 @@ homarr_is_legacy() {  # homarr_is_legacy DIR -> an existing Homarr 0.x install, 
 
 app_image() {  # app_image NAME -> image to deploy on this host
     case "$1" in
-        mongodb) mongo_image ;;
-        homarr)  if [[ "$HOMARR_LEGACY" == true ]]; then echo "$HOMARR_LEGACY_IMAGE"; else echo "${APP_IMAGE[homarr]}"; fi ;;
-        *)       echo "${APP_IMAGE[$1]}" ;;
+        mongodb) if [[ -n "${APP_PINS[mongodb]:-}" ]]; then pinned mongodb "${APP_IMAGE[mongodb]}"; else mongo_image; fi ;;
+        homarr)  if [[ "$HOMARR_LEGACY" == true ]]; then echo "$HOMARR_LEGACY_IMAGE"; else pinned homarr "${APP_IMAGE[homarr]}"; fi ;;
+        *)       pinned "$1" "${APP_IMAGE[$1]}" ;;
     esac
+}
+
+app_images() {  # app_images NAME -> every image that has the app's own version, so a pin moves them together
+    app_image "$1"
+    case "$1" in
+        immich)    pinned immich "$IMMICH_ML_IMAGE" ;;
+        guacamole) pinned guacamole "$GUACD_IMAGE" ;;
+    esac
+}
+
+apply_pin() {  # apply_pin NAME COMPOSE_FILE -> puts the pinned version in the file, or the usual one back after a pin was removed
+    local name=$1 file=$2 pin=${APP_PINS[$1]:-} had ref repo HOMARR_LEGACY=false
+    had=$(sed -n 's/^# Pinned: //p' "$file")
+    [[ -n "$pin$had" ]] || return 0
+    if [[ "$name" == homarr ]] && homarr_is_legacy "$(dirname "$file")"; then HOMARR_LEGACY=true; fi
+    while IFS= read -r ref; do
+        repo=${ref%:*}
+        if ! grep -qE "^    image: ${repo//./\\.}:" "$file"; then
+            error "❌ $name runs another image than $repo, so its version can't be set here. Run: sudo $0 deploy $name"; return 1
+        fi
+        sed -i -E "s|^    image: ${repo//./\\.}:.*|    image: $ref|" "$file"
+    done < <(app_images "$name" 2>/dev/null)
+    sed -i '/^# Pinned: /d' "$file"
+    [[ -z "$pin" ]] || sed -i "1a # Pinned: $pin" "$file"
 }
 
 CORE_CATEGORIES=(dashboards monitoring security files media tools automation communication maintenance)
@@ -361,7 +408,10 @@ healthcheck() {  # healthcheck TEST INTERVAL RETRIES [START_PERIOD]
 }
 service() {  # service NAME IMAGE NETWORKS [CONTAINER] -> the first lines of a compose service
     printf '  %s:\n    image: %s\n    container_name: patfixit_%s\n    restart: unless-stopped\n    networks: [%s]\n' "$1" "$2" "${4:-$1}" "$3"
+    [[ "$REPORT_ONLY" != true ]] || printf '    labels:\n      %s: "true"\n' "$REPORT_ONLY_LABEL"
 }
+REPORT_ONLY_LABEL="com.centurylinklabs.watchtower.monitor-only"   # Watchtower reports new images of this container, but doesn't install them
+REPORT_ONLY=false   # set by write_compose
 
 app_opts() {
     local name=$1 d=$2
@@ -503,6 +553,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         case "$key" in
             TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
                 printf -v "$key" '%s' "$val" ;;
+            PIN_*) read_pin "$key" "$val" "$1 line $n" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
         esac
     done < "$1"
@@ -533,7 +584,10 @@ DB_BIND=127.0.0.1
 # when BIND_ADDR=127.0.0.1 hides the apps behind it.
 PROXY_BIND=0.0.0.0
 # Watchtower: false = only report new images, true = install them nightly
+# (apps with a database are only reported either way: "update" makes a backup first, Watchtower doesn't)
 AUTO_UPDATE=false
+# Keep an app on one version: PIN_ and its name in capitals, with _ for -. Applied by the next update or deploy.
+#PIN_UPTIME_KUMA=1.23.16
 # Memory limit per container
 MEM_LIMIT=2g
 # How many backups to keep
@@ -564,6 +618,7 @@ EOF
         chmod 600 "$ENV_FILE"
         log "📝 Created $ENV_FILE"
     fi
+    APP_PINS=()
     read_env_file "$ENV_FILE"
     local var
     for var in BIND_ADDR ADMIN_BIND DB_BIND PROXY_BIND; do
@@ -1155,7 +1210,7 @@ EOF
 immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Postgres, as in Immich's own compose file
     local bind=$1 port=$2 d=$3 pw
     pw=$(get_secret IMMICH_DB_PASSWORD 16)   # hex only, as Immich requires
-    service immich "${APP_IMAGE[immich]}" "$NETWORK, immich_internal"
+    service immich "$(app_image immich)" "$NETWORK, immich_internal"
     echo "    ports:"; ports "$bind:$port:2283"
     echo "    environment:"
     env_line TZ "$TZ" DB_HOSTNAME immich-db DB_USERNAME postgres DB_PASSWORD "$pw" DB_DATABASE_NAME immich \
@@ -1170,7 +1225,7 @@ immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Po
         condition: service_healthy
 EOF
     service_limits
-    service immich-ml "$IMMICH_ML_IMAGE" immich_internal immich_ml
+    service immich-ml "$(pinned immich "$IMMICH_ML_IMAGE")" immich_internal immich_ml
     echo "    environment:"; env_line TZ "$TZ"
     vols "$d/model-cache:/cache"
     service_limits
@@ -1189,7 +1244,7 @@ EOF
 guacamole_services() {  # guacamole_services BIND PORT DIR -> web app + guacd + Postgres
     local bind=$1 port=$2 d=$3 pw
     pw=$(get_secret GUACAMOLE_DB_PASSWORD 16)
-    service guacamole "${APP_IMAGE[guacamole]}" "$NETWORK, guacamole_internal"
+    service guacamole "$(app_image guacamole)" "$NETWORK, guacamole_internal"
     echo "    ports:"; ports "$bind:$port:8080"
     echo "    environment:"
     # WEBAPP_CONTEXT ROOT: serve at / instead of /guacamole. REMOTE_IP_VALVE: behind a proxy, block the visitor
@@ -1205,7 +1260,7 @@ guacamole_services() {  # guacamole_services BIND PORT DIR -> web app + guacd + 
 EOF
     service_limits
     # guacd has no login of its own, so only the web app can reach it
-    service guacamole-guacd "$GUACD_IMAGE" guacamole_internal guacamole_guacd
+    service guacamole-guacd "$(pinned guacamole "$GUACD_IMAGE")" guacamole_internal guacamole_guacd
     echo "    environment:"; env_line TZ "$TZ"
     service_limits
     service guacamole-db "$GUACAMOLE_DB_IMAGE" guacamole_internal guacamole_db
@@ -1223,7 +1278,7 @@ guacamole_init_db() {  # guacamole_init_db DIR -> writes the first-time database
     [[ -e "$d/postgres/PG_VERSION" ]] && return 0
     mkdir -p "$d/initdb"
     info "📦 Preparing Guacamole's database (downloads its image first)..."
-    if ! docker run --rm --network none "${APP_IMAGE[guacamole]}" /opt/guacamole/bin/initdb.sh --postgresql > "$file.partial" 2>> "$LOG_FILE" \
+    if ! docker run --rm --network none "$(app_image guacamole)" /opt/guacamole/bin/initdb.sh --postgresql > "$file.partial" 2>> "$LOG_FILE" \
         || ! grep -q 'CREATE TABLE guacamole_user ' "$file.partial" || ! grep -q "'guacadmin'" "$file.partial"; then
         rm -f "$file.partial"
         error "❌ Could not get Guacamole's database schema from its image — details in $LOG_FILE"
@@ -1259,7 +1314,8 @@ EOF
 write_compose() {
     local name=$1 bind=$2 port=$3 dir=$4
     local internal=${APP_INTERNAL[$name]} image
-    HOMARR_LEGACY=false
+    HOMARR_LEGACY=false; REPORT_ONLY=false
+    if [[ "$AUTO_UPDATE" == true ]] && needs_backup "$name"; then REPORT_ONLY=true; fi
     if [[ "$name" == homarr ]] && homarr_is_legacy "$dir"; then
         HOMARR_LEGACY=true
         warn "⚠️ Keeping Homarr 0.x (archived): your dashboards are in its old format. To move to Homarr 1.x:"
@@ -1271,6 +1327,7 @@ write_compose() {
         umask 077   # compose files can contain generated passwords
         {
             echo "# Generated by PatFixIt $VERSION — redeploying the app overwrites this file."
+            [[ -z "${APP_PINS[$name]:-}" ]] || echo "# Pinned: ${APP_PINS[$name]}"
             echo "# Your own changes go in docker-compose.override.yml next to it; Compose merges it in."
             echo "services:"
             case "$name" in
@@ -1390,13 +1447,87 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
     esac
 }
 
+# ========================= BACKUP BEFORE AN UPDATE =========================
+# A new version can change an app's database so that the old version can't read it any more. Rolling back
+# the image doesn't undo that; only a backup does. So before an app with data gets another image, there
+# must be a backup of it from the last 24 hours that passes verify-backup. Otherwise one is made.
+# These apps keep nothing worth restoring. Every other app needs the backup, so a new one is covered too.
+NO_DATABASE_APPS=" it-tools dozzle glances homepage cadvisor watchtower filerise "
+GATE_VERIFIED=""     # backup that passed verify-backup in this run
+GATE_FAILED=false    # a new backup didn't help: don't try again for every app
+BACKUP_MAX_AGE_MIN=1440
+
+needs_backup() { [[ "$NO_DATABASE_APPS" != *" $1 "* ]]; }
+
+app_has_data() {  # app_has_data NAME -> is there anything besides its compose files?
+    [[ -n "$(find "$DATA/$1" -mindepth 1 -maxdepth 1 ! -name 'docker-compose*' -print -quit 2>/dev/null)" ]]
+}
+
+backup_covers() {  # backup_covers ARCHIVE NAME -> recent, and with a good copy of this app, going by its manifest
+    local m="$1.manifest" name=$2
+    [[ -f "$m" && -n "$(find "$1" -mmin "-$BACKUP_MAX_AGE_MIN" 2>/dev/null)" ]] || return 1
+    grep -qxF "data=$name" "$m" || return 1
+    if grep -qE "^(live=$name|dump_failed=patfixit_$name(_.*)?)\$" "$m"; then return 1; fi
+    # The backup must say how these were copied. One from an older PatFixIt doesn't
+    if [[ " $(consistent_apps) " == *" $name "* ]]; then grep -qE "^(consistent=$name |stopped=$name\$)" "$m"; fi
+}
+
+usable_backup() {  # usable_backup NAME -> name of the newest backup, if it covers the app (not verified yet)
+    local newest; newest=$(list_backups | head -n 1)
+    [[ -n "$newest" ]] && backup_covers "$BACKUP/$newest" "$1" && echo "$newest"
+}
+
+ensure_backup() {  # ensure_backup NAME -> 0 once there is a verified backup of the app from the last 24 hours; makes one if needed
+    local name=$1 file
+    file=$(usable_backup "$name")
+    if [[ -n "$file" && "$file" == "$GATE_VERIFIED" ]]; then return 0; fi
+    if [[ -n "$file" ]] && verify_backup "$file"; then
+        GATE_VERIFIED=$file; info "💾 Using the backup $file for $name"; return 0
+    fi
+    [[ "$GATE_FAILED" == false ]] || return 1
+    info "💾 $name has a database, so a backup is made before its version changes..."
+    backup_now || warn "⚠️ The backup reported a problem; checking whether it can still be used"
+    file=$(usable_backup "$name")
+    if [[ -n "$file" ]] && verify_backup "$file"; then GATE_VERIFIED=$file; return 0; fi
+    GATE_FAILED=true
+    error "❌ No verified backup of $name from the last 24 hours, and a new one couldn't be made. See $LOG_FILE"
+    return 1
+}
+
+compose_ref() { awk -v c="$2" '$1 == "image:" {i = $2} $1 == "container_name:" && $2 == c {print i; exit}' "$1"; }   # compose_ref FILE CONTAINER -> its image
+
+next_ref() {  # next_ref CONTAINER RUNNING_REF NEW_FILE -> the image it gets from NEW_FILE; your override file goes first
+    local ref override app=${1#patfixit_}
+    override="$DATA/${app%%_*}/docker-compose.override.yml"   # helpers are named APP_helper
+    ref=$(compose_ref "$3" "$1")
+    if [[ -z "$ref" ]] || grep -qE '^[[:space:]]+image:' "$override" 2>/dev/null; then ref=$2; fi
+    echo "$ref"
+}
+
+images_changed() {  # images_changed FILE SAVED... -> would any container get another image? Unknown counts as yes
+    local file=$1 s cname ref img; shift
+    (( $# > 0 )) || return 0
+    for s in "$@"; do
+        IFS='|' read -r cname ref img <<< "$s"
+        [[ "$(docker image inspect -f '{{.Id}}' "$(next_ref "$cname" "$ref" "$file")" 2>/dev/null)" == "$img" ]] || return 0
+    done
+    return 1
+}
+
+keep_old_images() {  # keep_old_images SAVED... -> the pulled image must not go live at the next restart of the app
+    local s cname ref img
+    for s in "$@"; do IFS='|' read -r cname ref img <<< "$s"; docker tag "$img" "$ref" >/dev/null 2>&1 || true; done
+}
+
 deploy_app() {
     local name=$1
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
+    pin_ok "$name" || return 1
     thermal_guard
     check_fixed_ports "$name" || return 1
 
-    local dir="$DATA/$name" port="-" bind
+    local dir="$DATA/$name" port="-" bind saved=() guarded=false
+    if needs_backup "$name" && app_has_data "$name"; then guarded=true; fi
     bind=$(app_bind "$name")
     if [[ "${APP_INTERNAL[$name]}" != "-" ]]; then
         port=$(get_port "$name" "${APP_PORT[$name]}") || return 1
@@ -1406,14 +1537,20 @@ deploy_app() {
     app_prepare_dirs "$name" "$dir"
     if [[ "$name" == guacamole ]]; then guacamole_init_db "$dir" || return 1; fi
     local file="$dir/docker-compose.yml"
-    [[ -f "$file" ]] && cp -p "$file" "$file.previous"
+    if [[ -f "$file" ]]; then mapfile -t saved < <(app_containers "$name"); cp -p "$file" "$file.previous"; fi
     write_compose "$name" "$bind" "$port" "$dir" || { error "❌ Could not write $file"; return 1; }
-    [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
 
     info "🚀 Deploying $name..."
     if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
         warn "⚠️ Could not pull the image for $name — trying a cached copy"
     fi
+    if [[ "$guarded" == true ]] && images_changed "$file" "${saved[@]}" && ! ensure_backup "$name"; then
+        [[ -f "$file.previous" ]] && mv "$file.previous" "$file"
+        keep_old_images "${saved[@]}"
+        error "❌ $name was left as it was: no change of version without a verified backup"
+        return 1
+    fi
+    [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
     if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1); then
         record_app "$name" "$port"
         if ! stays_up "$name"; then
@@ -1476,6 +1613,7 @@ deploy_need_gb() {  # deploy_need_gb NAME -> GB that must be free before deployi
 deploy_many() {  # deploy_many APP... ; returns 1 if any failed
     local name ok=0 failed=() n=0 apps total avail space where need
     check_app_names "$@" || return 1
+    GATE_FAILED=false
     space=$(deploy_free_gb); avail=${space%% *}
     mapfile -t apps < <(with_needed_apps "$@")
     total=${#apps[@]}
@@ -1586,37 +1724,95 @@ rollback_app_images() {  # rollback_app_images NAME SAVED... -> 1 back on the pr
     return 2
 }
 
-update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed)
-    local name=$1 dir="$DATA/$1" s cname ref img changed=0 saved=()
-    [[ -f "$dir/docker-compose.yml" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
+update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed), 4 not updated (no verified backup)
+    local name=$1 dir="$DATA/$1" s cname ref img saved=() rc file="$DATA/$1/docker-compose.yml"
+    [[ -f "$file" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
+    pin_ok "$name" || return 3
     mapfile -t saved < <(app_containers "$name")
     for s in "${saved[@]}"; do
         IFS='|' read -r cname ref img <<< "$s"
         docker tag "$img" "$PREVIOUS_REPO/${cname#patfixit_}:latest" >/dev/null 2>&1 || true
     done
+    cp -p "$file" "$file.previous" || return 3
+    apply_pin "$name" "$file" || { mv "$file.previous" "$file"; return 3; }
     if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
-        warn "⚠️ $name: could not pull new images — left as it was"; return 3
+        mv "$file.previous" "$file"
+        warn "⚠️ $name: could not pull new images — left as it was${APP_PINS[$name]:+ (does version ${APP_PINS[$name]} exist?)}"; return 3
     fi
-    for s in "${saved[@]}"; do
-        IFS='|' read -r cname ref img <<< "$s"
-        [[ "$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)" == "$img" ]] || changed=1
-    done
-    if (( ${#saved[@]} > 0 && changed == 0 )); then info "   $name: already up to date"; return 0; fi
+    if (( ${#saved[@]} > 0 )) && ! images_changed "$file" "${saved[@]}"; then
+        rm -f -- "${file:?}.previous"; info "   $name: already up to date"; return 0
+    fi
+    if needs_backup "$name" && app_has_data "$name" && ! ensure_backup "$name"; then
+        mv "$file.previous" "$file"; keep_old_images "${saved[@]}"; return 4
+    fi
 
     info "🔄 Updating $name..."
     if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1) && stays_up "$name"; then
-        log "✅ $name updated"; return 0
+        rm -f -- "${file:?}.previous"; log "✅ $name updated"; return 0
     fi
     error "❌ $name failed after the update. Its last log lines:"
     show_crash_log "$name"
+    mv "$file.previous" "$file"
     (( ${#saved[@]} > 0 )) || { error "   $name had no containers before the update, so there's nothing to roll back to"; return 2; }
-    rollback_app_images "$name" "${saved[@]}"
+    rollback_app_images "$name" "${saved[@]}"; rc=$?
+    if needs_backup "$name" && [[ -n "$GATE_VERIFIED" ]]; then
+        warn "   The new version may already have changed its database. If $name misbehaves: sudo $0 restore $GATE_VERIFIED"
+        warn "   (that puts back every app as it was in that backup)"
+    fi
+    return "$rc"
 }
 
-update_containers() {  # update_containers [APP...] -> one app at a time (default: all): pull, recreate, watch, roll back on failure
-    local name rc ok=0 rolled=() still_down=() skipped=() names=("$@")
+remote_version() {  # remote_version IMAGE -> version label of the registry's image for this CPU (empty if it has none)
+    have_jq || return 0
+    local arch
+    case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; armv7l|armv6l) arch=arm ;; *) return 0 ;; esac
+    timeout 30 docker buildx imagetools inspect --format '{{json .Image}}' "$1" 2>/dev/null | jq -r --arg p "linux/$arch" '
+        (if has("config") then . else (to_entries | map(select(.key | startswith($p))) | first // {} | .value) end)
+        | .config.Labels["org.opencontainers.image.version"] // empty' 2>/dev/null || true
+}
+
+update_check() {  # update_check [APP...] -> what update would change. 0 nothing, 10 something, 1 can't tell for every app. Pulls and changes nothing
+    local name s cname ref img new have_digests digest from to cur=0 newer=() unknown=() gated=() names=("$@") tmp file rc=0
+    for name in "$@"; do [[ -n "$(app_port_of "$name")" ]] || { error "❌ '$name' isn't deployed here (see: $0 status)"; return 1; }; done
+    docker buildx version >/dev/null 2>&1 || { error "❌ update --check needs docker buildx to ask the registry (Debian/Ubuntu: sudo apt install docker-buildx-plugin, or docker-buildx)"; return 1; }
+    (( $# > 0 )) || mapfile -t names < <(deployed_apps)
+    tmp=$(mktemp -d) || return 1
+    echo "What update would change — $(hostname) — $(date '+%F %T')   (nothing is pulled or changed)"
+    for name in "${names[@]}"; do
+        file="$tmp/$name.yml"
+        cp "$DATA/$name/docker-compose.yml" "$file" 2>/dev/null || { echo "  ?  $name: no compose file"; unknown+=("$name"); continue; }
+        if ! pin_ok "$name" || ! apply_pin "$name" "$file"; then unknown+=("$name"); continue; fi
+        while IFS= read -r s; do
+            IFS='|' read -r cname ref img <<< "$s"
+            new=$(next_ref "$cname" "$ref" "$file"); cname=${cname#patfixit_}
+            digest=$(timeout 30 docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$new" 2>/dev/null | head -n 1)
+            have_digests=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img" 2>/dev/null)
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "  ?  $cname: the registry didn't answer for $new"; unknown+=("$cname"); continue; fi
+            if grep -q "@$digest$" <<< "$have_digests"; then echo "  =  $cname: $new"; cur=$((cur + 1)); continue; fi
+            from=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$img" 2>/dev/null); to=$(remote_version "$new")
+            if [[ "$ref" == "$new" ]]; then echo "  ↑  $cname: newer image of $new${to:+ (${from:-?} → $to)}"
+            else echo "  ↑  $cname: $ref → $new${APP_PINS[$name]:+ (pinned)}"; fi
+            newer+=("$cname")
+            if needs_backup "$name" && [[ " ${gated[*]:-} " != *" $name "* ]]; then gated+=("$name"); fi
+        done < <(app_containers "$name")
+    done
+    rm -rf -- "${tmp:?}"
+    echo
+    echo "$cur up to date, ${#newer[@]} would change, ${#unknown[@]} unknown."
+    for name in "${gated[@]}"; do
+        s=$(usable_backup "$name") || s=""
+        [[ -n "$s" ]] || { echo "A new backup would be made first (some apps are offline for a moment): ${gated[*]} need one from the last 24 hours."; break; }
+    done
+    if (( ${#gated[@]} > 0 )) && [[ -n "$s" ]]; then echo "The backup $s would be checked and used."; fi
+    if (( ${#newer[@]} > 0 )); then rc=10; elif (( ${#unknown[@]} > 0 )); then rc=1; fi
+    return "$rc"
+}
+
+update_containers() {  # update_containers [APP...] -> one app at a time (default: all): pull, back up if needed, recreate, watch, roll back on failure
+    local name rc ok=0 rolled=() still_down=() skipped=() no_backup=() names=("$@")
     for name in "$@"; do [[ -n "$(app_port_of "$name")" ]] || { error "❌ '$name' isn't deployed here (see: $0 status). Nothing was updated."; return 1; }; done
     (( $# > 0 )) || mapfile -t names < <(deployed_apps)
+    GATE_FAILED=false
     log "🔄 Updating apps one at a time. A failed update is rolled back to the previous image."
     for name in "${names[@]}"; do
         update_app "$name"; rc=$?
@@ -1624,6 +1820,7 @@ update_containers() {  # update_containers [APP...] -> one app at a time (defaul
             0) ok=$((ok + 1)) ;;
             1) rolled+=("$name") ;;
             3) skipped+=("$name") ;;
+            4) no_backup+=("$name") ;;
             *) still_down+=("$name") ;;
         esac
     done
@@ -1632,13 +1829,14 @@ update_containers() {  # update_containers [APP...] -> one app at a time (defaul
     echo >&2
     log "Done: $ok app(s) up to date"
     [[ ${#rolled[@]} -eq 0 ]]  || warn "⏪ Rolled back (new image failed): ${rolled[*]}"
-    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed): ${skipped[*]}"
+    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed, or a wrong PIN_ setting): ${skipped[*]}"
+    [[ ${#no_backup[@]} -eq 0 ]] || error "❌ Not updated without a verified backup: ${no_backup[*]}"
     [[ ${#still_down[@]} -eq 0 ]]  || error "❌ Not running after update and rollback: ${still_down[*]} — see $LOG_FILE"
-    if [[ ${#rolled[@]} -gt 0 || ${#still_down[@]} -gt 0 ]]; then
-        notify "update needs attention" "Rolled back: ${rolled[*]:-none}. Down after rollback: ${still_down[*]:-none}. Log: $LOG_FILE" high \
+    if [[ ${#rolled[@]} -gt 0 || ${#still_down[@]} -gt 0 || ${#no_backup[@]} -gt 0 ]]; then
+        notify "update needs attention" "Rolled back: ${rolled[*]:-none}. Down after rollback: ${still_down[*]:-none}. Not updated, no backup: ${no_backup[*]:-none}. Log: $LOG_FILE" high \
             || warn "⚠️ The alert could not be sent to NOTIFY_URL"
     fi
-    [[ ${#rolled[@]} -eq 0 && ${#skipped[@]} -eq 0 && ${#still_down[@]} -eq 0 ]]
+    [[ ${#rolled[@]} -eq 0 && ${#skipped[@]} -eq 0 && ${#still_down[@]} -eq 0 && ${#no_backup[@]} -eq 0 ]]
 }
 
 update_os() {
@@ -1686,6 +1884,7 @@ write_backup_sidecars() {  # write_backup_sidecars ARCHIVE LISTING_FILE PATFIXIT
         echo "entries=$(wc -l < "$listing")"
         awk 'NF {print "app=" $1 " port=" $2}' "$base/config/apps.map" 2>/dev/null
         awk -F/ '$1 == "data" && $3 == "dumps" && $4 != "" {print "dump=" $0}' "$listing"
+        awk -F/ '$1 == "data" && $2 != "" && !seen[$2]++ {print "data=" $2}' "$listing"
         [[ -z "$notes" ]] || printf '%s\n' "$notes"
         docker ps -a --filter name=patfixit_ --format 'container={{.Names}} image={{.Image}} state={{.State}}' 2>/dev/null || true  # informational: Docker being down must not drop the manifest
     } > "$archive.manifest.partial" && mv "$archive.manifest.partial" "$archive.manifest"
@@ -1984,7 +2183,10 @@ stage_apps() {  # consistent copies of every running app in consistent_apps
     find "$BACKUP" -maxdepth 1 -type d -name '.stage.*' -mmin +60 -exec rm -rf {} + 2>/dev/null   # left by a killed backup
     STAGE_DIR=$(mktemp -d "$BACKUP/.stage.XXXXXX") || return 1
     for name in $(consistent_apps); do
-        container_up "$name" || continue   # not running: nothing writes to its files
+        if ! container_up "$name"; then   # not running: nothing writes to its files
+            [[ ! -d "$DATA/$name" ]] || BACKUP_NOTES+=("stopped=$name")
+            continue
+        fi
         ok=true
         case "$name" in
             vaultwarden)
@@ -2088,6 +2290,9 @@ copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> (encrypted) copy + sid
         done
     fi
     [[ -f "$dest/$out.sha256" ]] || (umask 077; printf '%s  %s\n' "$srcsum" "$out" > "$dest/$out.sha256")
+    # A share or folder can have default rights of its own that go over umask
+    chmod 600 "$dest/$out" "$dest/$out.sha256" 2>/dev/null || true
+    if [[ -n "$enc" ]]; then chmod 600 "$dest/$base.manifest.$enc" 2>/dev/null || true; else chmod 600 "$dest/$base.manifest" 2>/dev/null || true; fi
     log "📤 Copied${enc:+, encrypted with $enc,} and verified: $dest/$out"
     prune_backup_copies "$dest" "$out"
 }
@@ -2658,6 +2863,10 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
                 esac
             done
             stale_image_note "$name"
+            if [[ "$AUTO_UPDATE" == true && -n "$(app_port_of watchtower)" ]] && needs_backup "$name" \
+                && [[ "$(docker inspect -f "{{index .Config.Labels \"$REPORT_ONLY_LABEL\"}}" "patfixit_$name" 2>/dev/null)" != true ]]; then
+                diag_warn "$name: Watchtower would update it without a backup (AUTO_UPDATE=true). Fix: sudo $0 deploy $name"
+            fi
         done
     else
         diag_fail "Docker isn't installed or its daemon isn't reachable (try: sudo systemctl start docker)"
@@ -2978,7 +3187,7 @@ manage_app() {
             restart|stop|start)
                 if docker "$action" "$c" >/dev/null 2>&1; then msg "$name" "Done: $action"
                 else msg "$name" "Could not $action $name — check its logs."; fi ;;
-            update)  clear; deploy_app "$name"; pause ;;
+            update)  clear; deploy_many "$name"; pause ;;
             stats)   docker stats --no-stream "$c" 2>&1 | show_text "Stats: $name" ;;
             remove)  confirm "Remove $name? Its data stays in $DATA/$name." && { remove_app "$name"; return 0; } ;;
             purge)   confirm_danger "Remove $name and DELETE $DATA/$name?\n\nThis cannot be undone." && { remove_app "$name" purge; return 0; } ;;
@@ -3334,7 +3543,10 @@ Commands:
                        --full also test-restores it into a scratch folder; --identity decrypts a .age copy
   restore <file> [--identity KEY]
                        Restore a backup from $BACKUP, or an encrypted copy (asks first)
-  update [app]...      Update apps one at a time (default: all); a failing update is rolled back
+  update [--check] [app]...
+                       Update apps one at a time (default: all); a failing update is rolled back. Apps with a
+                       database get a verified backup first. --check only shows what would change
+                       (exit code 0 = nothing, 10 = updates, 1 = couldn't tell)
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health [--notify | --schedule MIN|off]
@@ -3419,7 +3631,8 @@ main() {
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$@" ;;
-        update)     need_docker; update_containers "$@" ;;
+        update)     need_docker
+                    if [[ "${1:-}" == --check ]]; then shift; update_check "$@"; else update_containers "$@"; fi ;;
         health)     case "${1:-}" in
                         "")         need_docker; health_report ;;
                         --notify)   need_docker; health_notify ;;

@@ -20,6 +20,8 @@ sudo ./patfixit.sh backup && sudo ./patfixit.sh verify-backup
 sudo ./patfixit.sh update              # or only some apps: update jellyfin ntfy
 ```
 
+`sudo ./patfixit.sh update --check` shows first what would change. Apps with a database only get another image when there is a verified backup of them from the last 24 hours; otherwise `update` makes one ([details](../README.md#updates-and-clean-up)).
+
 `update` goes one app at a time. It tags the image each container runs as `patfixit-previous/<name>:latest` (for example `patfixit-previous/ntfy:latest`), pulls, recreates only apps whose image changed, watches each one, and puts the previous image back if it fails. Exit codes: `0` ok, `1` an app was rolled back, couldn't be pulled or is still down (the output says which).
 
 `update` does not regenerate compose files. To apply new PatFixIt settings or a new compose layout (for example the Immich readiness fix in 19.4.1), redeploy the app: `sudo ./patfixit.sh deploy <app>`. Your data is kept. Your own compose changes belong in `docker-compose.override.yml`; the previous generated file is kept as `docker-compose.yml.bak-<date>`.
