@@ -2,7 +2,7 @@
 
 ## What a backup contains
 
-`sudo ./patfixit.sh backup` writes `backups/patfixit_<date>_<time>.tar.gz` with the `data/`, `config/` and `secrets/` folders. Before the archive is made, running databases (Postgres, Immich's Postgres, MariaDB, MongoDB) are dumped to `data/<app>/dumps/`, so each backup also holds a dump.
+`sudo ./patfixit.sh backup` writes `backups/patfixit_<date>_<time>.tar.gz` with the `data/`, `config/` and `secrets/` folders. Before the archive is made, running databases (Postgres, Immich's and Guacamole's Postgres, MariaDB, MongoDB) are dumped to `data/<app>/dumps/`, so each backup also holds a dump.
 
 Next to every archive PatFixIt writes (mode `600`):
 

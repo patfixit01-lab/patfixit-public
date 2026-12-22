@@ -382,7 +382,7 @@ jobs:
         run: |
           sudo docker port patfixit_nginx-proxy-manager | tee ports
           grep -q '^81/tcp -> 127\.0\.0\.1:' ports; grep -q '^80/tcp -> 0\.0\.0\.0:80$' ports; grep -q '^443/tcp -> 0\.0\.0\.0:443$' ports
-          sudo docker port patfixit_guacamole | grep -q '^8080/tcp -> 127\.0\.0\.1:'
+          grep -q '^8080/tcp -> 127\.0\.0\.1:' <<< "$(sudo docker port patfixit_guacamole)"
       - name: Guacamole accepts the generated password and refuses the default one
         run: |
           port=$(awk '$1 == "guacamole" {print $2}' "$CFG/apps.map")

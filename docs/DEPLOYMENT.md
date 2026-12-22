@@ -35,7 +35,7 @@ sudo tools/release.sh snapshots      # list snapshots
 sudo tools/release.sh rollback       # back to the last snapshot (or name one)
 ```
 
-`deploy` refuses to start if a critical preflight check fails. Before changing anything it snapshots every app's compose files, your settings and the exact image each container runs, then takes and verifies a backup. After redeploying it checks each app really works (for example Immich must answer its ping API, Activepieces its API, databases must accept connections) and rolls back by itself if a check fails.
+`deploy` refuses to start if a critical preflight check fails. Before changing anything it snapshots every app's compose files, your settings and the exact image each container runs, then takes and verifies a backup. After redeploying it checks each app really works (for example Immich must answer its ping API, Activepieces its API, Guacamole its database and `guacd`, Nginx Proxy Manager port 80, databases must accept connections) and rolls back by itself if a check fails.
 
 Options (environment variables): `APPS="immich activepieces"` limits the roll-out, `HTTPS_URLS="https://photos.example.com"` also checks your proxied sites and their certificates, `NO_ROLLBACK=1` keeps the new version even if verification fails, `VERIFY_TIMEOUT=180` is the wait per app. Exit codes: `0` ok, `1` a critical check failed or the deploy was rolled back, `2` usage, `3` not confirmed.
 
