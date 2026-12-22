@@ -39,7 +39,7 @@
 | Media | Homarr, Jellyfin, Navidrome, Immich (+ its database, Redis, ML) | ~10 GB | 20 GB | 6 GB (Immich ML needs ~2 GB) |
 | Complete | every core app | ~32 GB | 40 GB+ | 8 GB |
 
-- Deploys stop before any app when less than **10 GB** is free, so a run never fills the disk. See [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space).
+- Before each app, PatFixIt checks free space both in its own folder and where Docker stores images, and stops below **10 GB**. For an image that isn't downloaded yet, it also looks up the image's size and skips that app (the rest carry on) when the download, its unpacked copy and the 10 GB margin won't fit. See [Troubleshooting → Disk space](docs/TROUBLESHOOTING.md#disk-space).
 - On Docker 29+ installs, PatFixIt uses the classic image store on a new host (`DOCKER_STORE=classic`). Docker's default containerd store keeps an extra compressed copy of every image and needs noticeably more disk than the table shows. A host that already has apps can move with `sudo ./patfixit.sh migrate-store` ([how it works](docs/TROUBLESHOOTING.md#disk-space)).
 - Under 8 GB of RAM, skip what you don't use rather than running everything: Immich's ML, Paperless, Home Assistant, Activepieces and Nextcloud are the largest. With less RAM, keep swap enabled.
 - MongoDB 5+ needs AVX (x86) or ARMv8.2; without it PatFixIt falls back to `mongo:4.4` ([details](#apps-that-need-extra-setup)).

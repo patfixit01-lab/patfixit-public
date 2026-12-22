@@ -1,5 +1,14 @@
 # Changelog
 
+## 19.8.1
+
+### Fixed
+- **A deploy could fill the disk.** The free-space check before each app looked only at the PatFixIt folder, not at the disk Docker writes images to (`/var/lib/docker`, or `/var/lib/containerd` with Docker 29's containerd store), and not at how big the next image is. One large image (e.g. Activepieces) could take a disk from just over 10 GB free to `no space left on device` mid-run. Now:
+  - free space is checked on both, and the fuller one counts (the message names it);
+  - for an image that isn't downloaded yet, its size for this CPU is read from the registry (`docker manifest inspect`, parsed with `jq`), and the app is **skipped** when the download, its unpacked copy (about 3x the download; 4x on the containerd store, which also keeps the compressed copy) and the 10 GB margin won't fit. The other apps in the run still deploy;
+  - without `jq`, or when the registry can't be reached, the plain 10 GB minimum applies as before.
+- **Long redeploys kept every replaced image until the end of the run.** Untagged images are now removed after each app (rollback images are tagged and stay), so a 28-app redeploy no longer piles up old versions.
+
 ## 19.8.0
 
 ### Fixed

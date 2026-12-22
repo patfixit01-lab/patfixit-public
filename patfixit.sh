@@ -15,7 +15,7 @@
 # happen so one failed app never kills the whole menu.
 set -Euo pipefail
 
-readonly VERSION="19.8.0"
+readonly VERSION="19.8.1"
 
 # ========================= COLORS =========================
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
@@ -1255,10 +1255,50 @@ free_gb() {  # free_gb -> whole GB free on $BASE (empty if unknown)
     df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'
 }
 
+deploy_free_gb() {  # -> "GB PATH": the fuller of $BASE and Docker's image store, where a deploy writes ("" if unknown)
+    local root gb where best="" best_where=""
+    if [[ "$(docker_store_type)" == containerd ]]; then root=$CONTAINERD_ROOT; else root=$DOCKER_ROOT; fi
+    for where in "$BASE" "$root"; do
+        if [[ "$where" == "$BASE" ]]; then gb=$(free_gb); else gb=$(free_gb_at "$where"); fi
+        [[ "$gb" =~ ^[0-9]+$ ]] || continue
+        if [[ -z "$best" ]] || (( gb < best )); then best=$gb; best_where=$where; fi
+    done
+    [[ -n "$best" ]] && echo "$best $best_where"
+    return 0
+}
+
+image_download_kb() {  # image_download_kb IMAGE -> compressed KB of its layers for this CPU (empty if unknown)
+    have_jq || return 0
+    local arch json
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; armv7l|armv6l) arch=arm ;; *) return 0 ;;
+    esac
+    json=$(timeout 30 docker manifest inspect -v "$1" 2>/dev/null) || return 0
+    jq -r --arg a "$arch" '
+        [ (if type == "array" then .[] else . end)
+          | select((.Descriptor.platform.os // "linux") == "linux"
+                   and (.Descriptor.platform.architecture // $a) == $a) ]
+        | first // empty
+        | [ (.OCIManifest // .SchemaV2Manifest).layers[]?.size ] | add // empty
+        | . / 1024 | floor' <<< "$json" 2>/dev/null || true
+}
+
+deploy_need_gb() {  # deploy_need_gb NAME -> GB that must be free before deploying NAME
+    local img kb factor
+    img=$(app_image "$1")
+    # Already here: a pull only fetches changed layers, and the old version is removed right after
+    if docker image inspect "$img" >/dev/null 2>&1; then echo "$MIN_FREE_GB"; return 0; fi
+    kb=$(image_download_kb "$img")
+    [[ "$kb" =~ ^[0-9]+$ ]] || { echo "$MIN_FREE_GB"; return 0; }   # size unknown: the plain minimum
+    # Unpacked layers take about 2.5x the download; the containerd store also keeps the download itself
+    if [[ "$(docker_store_type)" == containerd ]]; then factor=4; else factor=3; fi
+    echo $(( kb * factor / 1048576 + MIN_FREE_GB + 1 ))
+}
+
 deploy_many() {  # deploy_many APP... ; returns 1 if any failed
-    local name ok=0 failed=() n=0 apps total avail
+    local name ok=0 failed=() n=0 apps total avail space where need
     check_app_names "$@" || return 1
-    avail=$(free_gb)
+    space=$(deploy_free_gb); avail=${space%% *}
     mapfile -t apps < <(with_needed_apps "$@")
     total=${#apps[@]}
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( total >= 10 && avail < 40 )); then
@@ -1267,24 +1307,34 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
     fi
     for name in "${apps[@]}"; do
         n=$((n + 1))
-        # Checked before every app: the menu opens on a full disk so you can clean up,
-        # and a long run must stop before an image pull fills the disk completely
-        avail=$(free_gb)
+        # Checked before every app, on $BASE and on Docker's image store: the menu opens on a full
+        # disk so you can clean up, and a long run must stop before an image pull fills the disk
+        space=$(deploy_free_gb); avail=${space%% *}; where=${space#* }
         if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < MIN_FREE_GB )); then
             if (( n == 1 )); then
-                error "❌ Only ${avail}GB free on $BASE — at least ${MIN_FREE_GB}GB needed to deploy. Nothing was changed."
+                error "❌ Only ${avail}GB free on $where — at least ${MIN_FREE_GB}GB needed to deploy. Nothing was changed."
             else
-                error "❌ Only ${avail}GB free on $BASE. Stopped before $name; not deployed: ${apps[*]:n-1}"
+                error "❌ Only ${avail}GB free on $where. Stopped before $name; not deployed: ${apps[*]:n-1}"
             fi
             error "   Free up space first: Maintenance → Clean up Docker, or: docker system df"
             failed+=("${apps[@]:n-1}")
             break
         fi
+        # A big image can fill the disk on its own: skip it, smaller apps may still fit
+        if [[ "$avail" =~ ^[0-9]+$ ]]; then
+            need=$(deploy_need_gb "$name")
+            if (( avail < need )); then
+                error "❌ Skipped $name: its image needs about ${need}GB free (download, unpacked copy and the ${MIN_FREE_GB}GB margin); ${avail}GB free on $where"
+                failed+=("$name")
+                continue
+            fi
+        fi
         info "[$n/$total] $name"
         if deploy_app "$name"; then ok=$((ok + 1)); else failed+=("$name"); fi
+        # A redeploy leaves the replaced image untagged: free it now, not at the end of a long run.
+        # Rollback images are tagged, so they stay.
+        docker image prune -f >/dev/null 2>&1 || true
     done
-    # Redeploys pull newer images and leave the old ones untagged. Rollback images are tagged, so they stay.
-    (( ok > 0 )) && { docker image prune -f >/dev/null 2>&1 || true; }
     echo >&2
     log "Done: ${ok}/${total} deployed"
     if [[ ${#failed[@]} -gt 0 ]]; then

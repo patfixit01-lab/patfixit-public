@@ -15,6 +15,8 @@ app="${*: -1}"; app="${app#patfixit_}"; var="FAKE_STATE_${app//-/_}"
 case "$*" in
     "compose version"*) exit 0 ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
+    "manifest inspect"*) [[ -n "${FAKE_MANIFEST:-}" ]] && cat "$FAKE_MANIFEST" ;;
+    "image inspect "[!-]*) [[ -z "${FAKE_NO_IMAGE:-}" ]] || exit 1 ;;
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
@@ -297,19 +299,19 @@ t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/b
 # --- 19.7.1: pinned Wazuh tag, crash logs in the log file, no deploys on a nearly full disk
 t "wazuh uses a pinned version tag"        '[[ "${APP_IMAGE[wazuh]}" =~ ^wazuh/wazuh-manager:[0-9]+\.[0-9]+\.[0-9]+$ ]]'
 t "crash log lines go to the log file too" 'export FAKE_CRASH=ntfy; deploy_many ntfy >/dev/null 2>&1; grep -q "fatal: example crash" "$LOG_FILE"'
-t "deploy refuses on a nearly full disk"   'free_gb() { echo 3; }; before=$(wc -l < "$FAKE_LOG"); ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 3GB free"* ]] && [[ $(wc -l < "$FAKE_LOG") == "$before" && ! -d $DATA/ntfy ]]'
-t "deploy goes ahead with enough space"    'free_gb() { echo 50; }; deploy_many ntfy >/dev/null 2>&1'
+t "deploy refuses on a nearly full disk"   'free_gb_at() { echo 999; }; free_gb() { echo 3; }; before=$(grep -vc "^docker info" "$FAKE_LOG"); ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 3GB free"* ]] && [[ $(grep -vc "^docker info" "$FAKE_LOG") == "$before" && ! -d $DATA/ntfy ]]'
+t "deploy goes ahead with enough space"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; deploy_many ntfy >/dev/null 2>&1'
 
 # --- 19.7.2: full-stack disk warning, Filebrowser marked deprecated
-t "big deploy on a small disk warns"       'free_gb() { echo 15; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" == *"about 32GB"* ]]'
-t "big deploy on a big disk doesnt warn"   'free_gb() { echo 60; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" != *"about 32GB"* ]]'
-t "few apps on a small disk dont warn"     'free_gb() { echo 15; }; out=$(deploy_many ntfy 2>&1); [[ "$out" != *"about 32GB"* ]]'
+t "big deploy on a small disk warns"       'free_gb_at() { echo 999; }; free_gb() { echo 15; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" == *"about 32GB"* ]]'
+t "big deploy on a big disk doesnt warn"   'free_gb_at() { echo 999; }; free_gb() { echo 60; }; out=$(deploy_many ntfy dozzle it-tools homepage glances beszel scrutiny navidrome redis termix 2>&1); [[ "$out" != *"about 32GB"* ]]'
+t "few apps on a small disk dont warn"     'free_gb_at() { echo 999; }; free_gb() { echo 15; }; out=$(deploy_many ntfy 2>&1); [[ "$out" != *"about 32GB"* ]]'
 t "filebrowser deploy warns it is archived" 'out=$(deploy_many filebrowser 2>&1); [[ "$out" == *"archived"*"FileRise"* ]]'
 t "essentials preset uses filerise"        '[[ " $(preset_apps essential | xargs) " == *" filerise "* && " $(preset_apps essential | xargs) " != *" filebrowser "* ]]'
 
 # --- 19.7.3: disk optimizations
 t "redeploy prunes replaced (untagged) images" ': > "$FAKE_LOG"; deploy_many ntfy >/dev/null 2>&1; grep -q "docker image prune -f" "$FAKE_LOG"'
-t "deploy stops before an app when disk runs low" 'free_gb() { local c; c=$(cat "$BASE/c" 2>/dev/null || echo 0); echo $((c + 1)) > "$BASE/c"; if (( c < 2 )); then echo 50; else echo 3; fi; }
+t "deploy stops before an app when disk runs low" 'free_gb_at() { echo 999; }; free_gb() { local c; c=$(cat "$BASE/c" 2>/dev/null || echo 0); echo $((c + 1)) > "$BASE/c"; if (( c < 2 )); then echo 50; else echo 3; fi; }
                                             ! out=$(deploy_many ntfy dozzle it-tools 2>&1) && [[ "$out" == *"Stopped before dozzle"*"dozzle it-tools"* && -d $DATA/ntfy && ! -d $DATA/dozzle ]]'
 t "journal cap is written and journald restarted" 'mkdir -p "$BASE/bin" "$BASE/jd"; printf "#!/bin/sh\necho \"systemctl \$*\" >> \"$BASE/sc.log\"\n" > "$BASE/bin/systemctl"; chmod +x "$BASE/bin/systemctl"
                                             PATH="$BASE/bin:$PATH"; JOURNALD_DROPIN="$BASE/jd/patfixit.conf"; JOURNAL_MAX=300M; apply_journal_cap >/dev/null 2>&1
@@ -421,6 +423,27 @@ t "nightly backup success stays quiet"      "$N"'nightly_backup_script > "$TMP/n
 t "rolled-back update sends an alert"       "$N"'deployed_apps() { echo ntfy; }; update_app() { return 1; }; ! update_containers 2>/dev/null && grep -q "Rolled back: ntfy" "$TMP/curl.log"'
 t "clean update stays quiet"                "$N"'deployed_apps() { echo ntfy; }; update_app() { return 0; }; update_containers 2>/dev/null && [[ ! -e "$TMP/curl.log" ]]'
 t "notify-test and health options in help"  'bash "$SCRIPT" help | grep -q "notify-test" && bash "$SCRIPT" help | grep -q -- "--schedule MIN|off"'
+
+# --- 19.8.1: free space checked where Docker stores images, image size checked before a download
+# An image of 1.5GB compressed (any CPU); FAKE_NO_IMAGE = not downloaded yet
+printf '%s' '{"Descriptor":{"platform":{"os":"linux"}},"OCIManifest":{"layers":[{"size":1073741824},{"size":536870912}]}}' > "$TMP/manifest.json"
+D='export FAKE_NO_IMAGE=1 FAKE_MANIFEST="$TMP/manifest.json"; '
+t "need: image already here = the minimum"  'deploy_need_gb ntfy | grep -qx "$MIN_FREE_GB"'
+t "need: new image, classic store"          "$D"'[[ $(deploy_need_gb ntfy) -eq $((4 + MIN_FREE_GB + 1)) ]]'
+t "need: new image, containerd store"       "$D"'docker_store_type() { echo containerd; }; [[ $(deploy_need_gb ntfy) -eq $((6 + MIN_FREE_GB + 1)) ]]'
+t "need: size unknown = the minimum"        'export FAKE_NO_IMAGE=1; deploy_need_gb ntfy | grep -qx "$MIN_FREE_GB"'
+t "need: no jq = the minimum"               "$D"'have_jq() { return 1; }; deploy_need_gb ntfy | grep -qx "$MIN_FREE_GB"'
+t "need: bad registry answer = the minimum" 'export FAKE_NO_IMAGE=1; echo "not json" > "$TMP/bad.json"; export FAKE_MANIFEST="$TMP/bad.json"; deploy_need_gb ntfy | grep -qx "$MIN_FREE_GB"'
+t "need: other CPU only = the minimum"      'export FAKE_NO_IMAGE=1; printf "%s" "[{\"Descriptor\":{\"platform\":{\"os\":\"linux\",\"architecture\":\"s390x\"}},\"OCIManifest\":{\"layers\":[{\"size\":99999999999}]}}]" > "$TMP/other.json"; export FAKE_MANIFEST="$TMP/other.json"; deploy_need_gb ntfy | grep -qx "$MIN_FREE_GB"'
+t "free space: the fuller disk counts"      'free_gb() { echo 80; }; free_gb_at() { echo 12; }; [[ "$(deploy_free_gb)" == "12 /var/lib/docker" ]]'
+t "free space: containerd store checked"    'docker_store_type() { echo containerd; }; free_gb() { echo 80; }; free_gb_at() { echo 12; }; [[ "$(deploy_free_gb)" == "12 /var/lib/containerd" ]]'
+t "free space: base folder can be fuller"   'free_gb() { echo 11; }; free_gb_at() { echo 90; }; [[ "$(deploy_free_gb)" == "11 $BASE" ]]'
+t "deploy stops when Docker's disk is full" 'free_gb() { echo 80; }; free_gb_at() { echo 2; }; ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 2GB free on /var/lib/docker"* && ! -d $DATA/ntfy ]]'
+t "big image skipped, the next app deploys" 'free_gb() { echo 14; }; free_gb_at() { echo 999; }; deploy_need_gb() { if [[ $1 == ntfy ]]; then echo 30; else echo "$MIN_FREE_GB"; fi; }
+                                             ! out=$(deploy_many ntfy dozzle 2>&1) && [[ "$out" == *"Skipped ntfy: its image needs about 30GB free"* ]] && [[ ! -d $DATA/ntfy && -f $DATA/dozzle/docker-compose.yml ]] && [[ "$out" == *"Failed: ntfy"* ]]'
+t "fitting image deploys"                   "$D"'free_gb() { echo 16; }; free_gb_at() { echo 999; }; deploy_many ntfy >/dev/null 2>&1 && grep -q "manifest inspect -v binwiederhier/ntfy" "$FAKE_LOG"'
+t "image just too big is skipped"           "$D"'free_gb() { echo 14; }; free_gb_at() { echo 999; }; ! deploy_many ntfy >/dev/null 2>&1 && [[ ! -d $DATA/ntfy ]]'
+t "replaced images freed after each app"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; before=$(grep -c "image prune -f" "$FAKE_LOG"); deploy_many ntfy dozzle >/dev/null 2>&1; [[ $(( $(grep -c "image prune -f" "$FAKE_LOG") - before )) -eq 2 ]]'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

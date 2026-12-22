@@ -40,7 +40,9 @@ sudo du -xsh /var/lib/containerd /var/lib/docker ~/patfixit /var/log 2>/dev/null
 journalctl --disk-usage
 ```
 
-- **Unused images.** `sudo ./patfixit.sh cleanup --dry-run` lists them; `sudo ./patfixit.sh cleanup` removes them (never containers, volumes or rollback images). Since 19.7.3, redeploys also remove the old untagged images they replace.
+- **Unused images.** `sudo ./patfixit.sh cleanup --dry-run` lists them; `sudo ./patfixit.sh cleanup` removes them (never containers, volumes or rollback images). Since 19.7.3, redeploys also remove the old untagged images they replace; since 19.8.1 that happens after each app instead of at the end of the run.
+- **"Skipped APP: its image needs about N GB free".** The image would not fit next to the 10 GB margin. Free space (above) or deploy something smaller; the other apps in the run still deploy. The size comes from the registry (needs `jq`); without it, only the 10 GB minimum is checked.
+- **`no space left on device` from an older version.** Versions before 19.8.1 checked only the PatFixIt folder, not the disk Docker writes images to, and not the size of the next image, so one large image (Activepieces, Immich) could fill the disk mid-run. Clean up as above, upgrade, and deploy again.
 - **Deploys stop below 10 GB free.** The check runs before every app, so a long run stops before an image download fills the disk. The apps it didn't get to are listed.
 - **System journal.** A crash-looping app can grow it by GBs. PatFixIt caps it at `JOURNAL_MAX` (default `500M`) in `/etc/systemd/journald.conf.d/patfixit.conf` when it sets up the host. Set `JOURNAL_MAX=` (empty) in `config/patfixit.env` to leave journald alone.
 - **Docker's image store.** Docker 29 uses the containerd image store on new installs. It keeps a compressed copy of every image next to the unpacked one, so the same apps take noticeably more disk. `diagnose` warns when a host uses it and shows the size of the compressed copies (`/var/lib/containerd/io.containerd.content.v1.content`).
