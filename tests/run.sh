@@ -453,5 +453,25 @@ S='diag_warn() { echo "WARN $1"; }; '
 t "diagnose: duplicati without our password" "$S"'docker() { echo PATH=/bin; }; [[ "$(stale_image_note duplicati)" == *changeme* ]]'
 t "diagnose: duplicati with our password"   "$S"'docker() { echo DUPLICATI__WEBSERVICE_PASSWORD=x; }; [[ -z "$(stale_image_note duplicati)" ]]'
 
+N='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; nightly_backup_script > "$BASE/nightly"; '
+t "nightly: a failed database dump alerts"  "$N"'mkdir -p "$BASE/b"; printf "#!/bin/sh\ncase \$1 in inspect) echo true ;; exec) exit 1 ;; esac\n" > "$BASE/b/docker"; chmod +x "$BASE/b/docker"
+                                            PATH="$BASE/b:$PATH" bash "$BASE/nightly" >/dev/null 2>&1; grep -q "database dump FAILED" "$TMP/curl.log" && [[ -n "$(list_backups)" ]]'
+t "nightly: finds docker outside cron's PATH" "$N"'grep -q "^PATH=.*/usr/local/bin.*/snap/bin" "$BASE/nightly"'
+t "nightly: stops early when space is short" "$N"'bash "$BASE/nightly" >/dev/null 2>&1; mkdir -p "$BASE/b"; printf "#!/bin/sh\nprintf \"x\\nx 0 0 50 0 /\\n\"\n" > "$BASE/b/df"; chmod +x "$BASE/b/df"; sleep 1
+                                            ! out=$(PATH="$BASE/b:$PATH" bash "$BASE/nightly" 2>&1) && [[ "$out" == *"not enough free space"* && $(list_backups | wc -l) -eq 1 ]]'
+t "two backups never run at once"           'command -v flock >/dev/null || exit 0; exec 8> "$BASE/.backup.lock"; flock 8; ! out=$(backup_now 2>&1) && [[ "$out" == *"Another backup or restore"* && -z "$(list_backups)" ]]'
+t "the lock is released after a backup"     'backup_now && sleep 1 && backup_now && [[ $(list_backups | wc -l) -eq 2 ]]'
+t "a symlinked data folder is no backup"    'mkdir "$BASE/real"; rmdir "$DATA"; ln -s "$BASE/real" "$DATA"; ! out=$(backup_now 2>&1) && [[ "$out" == *"symbolic link"* && -z "$(list_backups)" ]]'
+
+R='deploy_many ntfy >/dev/null 2>&1; echo one > $DATA/ntfy/f; backup_now >/dev/null 2>&1; echo two > $DATA/ntfy/f; b=$(list_backups); '
+t "restore stops if an app keeps running"   "$R"'docker() { case "$1" in ps) echo patfixit_ntfy ;; esac; }; ! out=$(restore_backup "$b" 2>&1) && [[ "$out" == *"still running"*patfixit_ntfy* && $(cat $DATA/ntfy/f) == two ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore stops if data can't be moved"    "$R"'mv() { [[ "$1" == "$BASE/config" ]] && return 1; command mv "$@"; }; ! out=$(restore_backup "$b" 2>&1) && [[ $(cat $DATA/ntfy/f) == two && -f "$CREDS_FILE" && -f "$APPS_FILE" ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore checks free space first"         "$R"'df() { printf "x\nx 0 0 50 0 /\n"; }; : > "$FAKE_LOG"; ! out=$(restore_backup "$b" 2>&1) && [[ "$out" == *"Not enough free space"* && $(cat $DATA/ntfy/f) == two ]] && ! grep -q "compose stop" "$FAKE_LOG"'
+t "restore creates the Docker network"      "$R"'docker() { echo "docker $*" >> "$FAKE_LOG"; [[ "$1 $2" == "network inspect" ]] && return 1; return 0; }; : > "$FAKE_LOG"; restore_backup "$b" >/dev/null 2>&1 && grep -q "network create patfixit_net" "$FAKE_LOG"'
+t "restore into another folder fixes paths" 'deploy_many ntfy duplicati it-tools >/dev/null 2>&1; echo one > $DATA/ntfy/f; backup_now >/dev/null 2>&1; b="$BACKUP/$(list_backups)"; new="$TMP/moved$$"
+                                            PATFIXIT_HOME="$new" bash -c "source \"$SCRIPT\"; ensure_layout; load_config; detect_compose; restore_backup \"$b\"" >/dev/null 2>&1
+                                            f="$new/data/ntfy/docker-compose.yml"; d="$new/data/duplicati/docker-compose.yml"
+                                            [[ $(cat "$new/data/ntfy/f") == one && $(stat -c %a "$f") == 600 ]] && grep -qF -- "- $new/data/ntfy/cache:" "$f" && grep -qF -- "- $new/backups:/backups" "$d" && grep -qF -- "- $new/data:/source:ro" "$d" && ! grep -rqF -- "- $BASE/" "$new/data"'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
