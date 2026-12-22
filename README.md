@@ -143,6 +143,7 @@ Ports are the defaults — if one is taken, PatFixIt picks the next free port an
 | `mongodb` | Databases | 27017 | MongoDB |
 | `duplicati` | Backup | 8200 | Backup UI (to cloud/NAS) |
 | `nginx-proxy-manager` | Remote Access | 81 | Reverse proxy with HTTPS. Also needs ports 80 and 443; not part of the complete stack |
+| `guacamole` | Remote Access | 8089 | Remote desktop in the browser: RDP, VNC, SSH (with its own database); not part of the complete stack |
 
 ### Apps that need extra setup
 

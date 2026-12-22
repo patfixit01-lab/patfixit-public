@@ -63,7 +63,7 @@ CONTAINERD_ROOT="${PATFIXIT_CONTAINERD_ROOT:-/var/lib/containerd}"
 HEALTH_CRON="${PATFIXIT_HEALTH_CRON:-/etc/cron.d/patfixit-health}"
 HEALTH_BIN="${PATFIXIT_HEALTH_BIN:-/usr/local/bin/patfixit-health}"
 # Apps that control Docker or the host, or have no login of their own. They listen on ADMIN_BIND.
-ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix nginx-proxy-manager "
+ADMIN_APPS=" portainer yacht dockhand dozzle glances cadvisor termix nginx-proxy-manager guacamole "
 
 # ========================= LOGGING =========================
 _log() {
@@ -171,6 +171,7 @@ app duplicati     lscr.io/linuxserver/duplicati:latest              8200  8200  
 
 # Remote access (not part of the complete stack: the proxy takes ports 80 and 443)
 app nginx-proxy-manager jc21/nginx-proxy-manager:2                  81    81    access        "Reverse proxy with HTTPS (needs ports 80 and 443)"
+app guacamole     guacamole/guacamole:1.6.0                         8089  8080  access        "Remote desktop in the browser: RDP, VNC, SSH (with its own database)"
 
 # Apps that can't work without another app. Added automatically on deploy.
 declare -A APP_NEEDS=([paperless]="redis")
@@ -189,6 +190,9 @@ HOMARR_LEGACY_IMAGE="ghcr.io/ajnart/homarr:latest"   # 0.x, archived; kept only 
 IMMICH_ML_IMAGE="ghcr.io/immich-app/immich-machine-learning:release"
 IMMICH_REDIS_IMAGE="docker.io/valkey/valkey:9"
 IMMICH_DB_IMAGE="ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
+# Pinned: Guacamole's :latest images are x86 only, and a new version can need a manual database upgrade
+GUACD_IMAGE="guacamole/guacd:1.6.0"
+GUACAMOLE_DB_IMAGE="postgres:16-alpine"
 HOMARR_LEGACY=false   # set by write_compose for the homarr app
 # Wazuh keeps agent keys, rules and alerts in these folders (wazuh-docker single-node list).
 # Empty folders are filled from the image on first start.
@@ -1201,6 +1205,99 @@ immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Po
     service_limits
 }
 
+guacamole_services() {  # guacamole_services BIND PORT DIR -> web app + guacd + Postgres
+    local bind=$1 port=$2 d=$3 pw
+    pw=$(get_secret GUACAMOLE_DB_PASSWORD 16)
+    echo "  guacamole:"
+    echo "    image: ${APP_IMAGE[guacamole]}"
+    echo "    container_name: patfixit_guacamole"
+    echo "    restart: unless-stopped"
+    echo "    networks: [$NETWORK, guacamole_internal]"
+    echo "    ports:"
+    echo "      - \"$bind:$port:8080\""
+    echo "    environment:"
+    env_line TZ "$TZ"
+    env_line WEBAPP_CONTEXT "ROOT"   # serve at / instead of /guacamole
+    env_line GUACD_HOSTNAME "guacamole-guacd"
+    env_line POSTGRESQL_HOSTNAME "guacamole-db"
+    env_line POSTGRESQL_DATABASE "guacamole"
+    env_line POSTGRESQL_USERNAME "guacamole"
+    env_line POSTGRESQL_PASSWORD "$pw"
+    # Behind a proxy, block the visitor who guesses passwords instead of the proxy (that would lock everyone out)
+    env_line REMOTE_IP_VALVE_ENABLED "true"
+    echo "    depends_on:"
+    echo "      guacamole-db:"
+    echo "        condition: service_healthy"
+    echo "      guacamole-guacd:"
+    echo "        condition: service_started"
+    service_limits
+    # guacd has no login of its own, so only the web app can reach it
+    echo "  guacamole-guacd:"
+    echo "    image: $GUACD_IMAGE"
+    echo "    container_name: patfixit_guacamole_guacd"
+    echo "    restart: unless-stopped"
+    echo "    networks: [guacamole_internal]"
+    echo "    environment:"
+    env_line TZ "$TZ"
+    service_limits
+    echo "  guacamole-db:"
+    echo "    image: $GUACAMOLE_DB_IMAGE"
+    echo "    container_name: patfixit_guacamole_db"
+    echo "    restart: unless-stopped"
+    echo "    networks: [guacamole_internal]"
+    echo "    healthcheck:"
+    # Over TCP, which Postgres opens only after its first-time setup, and with a real table:
+    # a setup that broke halfway must not count as healthy
+    echo "      test: psql -h 127.0.0.1 -U guacamole -d guacamole -tAc 'SELECT count(*) FROM guacamole_user' || exit 1"
+    echo "      interval: 5s"
+    echo "      timeout: 5s"
+    echo "      retries: 60"
+    echo "    environment:"
+    env_line POSTGRES_PASSWORD "$pw"
+    env_line POSTGRES_USER "guacamole"
+    env_line POSTGRES_DB "guacamole"
+    vols "$d/postgres:/var/lib/postgresql/data" "$d/initdb:/docker-entrypoint-initdb.d:ro"
+    service_limits
+}
+
+guacamole_init_db() {  # guacamole_init_db DIR -> writes the first-time database setup; an existing database is left alone
+    local d=$1 file="$1/initdb/001-guacamole.sql" pw salt hash
+    [[ -e "$d/postgres/PG_VERSION" ]] && return 0
+    mkdir -p "$d/initdb"
+    info "📦 Preparing Guacamole's database (downloads its image first)..."
+    if ! docker run --rm --network none "${APP_IMAGE[guacamole]}" /opt/guacamole/bin/initdb.sh --postgresql > "$file.partial" 2>> "$LOG_FILE" \
+        || ! grep -q 'CREATE TABLE guacamole_user ' "$file.partial" || ! grep -q "'guacadmin'" "$file.partial"; then
+        rm -f "$file.partial"
+        error "❌ Could not get Guacamole's database schema from its image — details in $LOG_FILE"
+        return 1
+    fi
+    # Guacamole ships with guacadmin/guacadmin. Replace that password before the database ever starts.
+    # Its format: SHA-256 of the password followed by the salt in uppercase hex.
+    pw=$(get_secret GUACAMOLE_ADMIN_PASSWORD 16)
+    salt=$(gen_secret 32); salt=${salt^^}
+    hash=$(printf '%s%s' "$pw" "$salt" | sha256sum | cut -d' ' -f1)
+    if ! [[ -n "$pw" && "$salt" =~ ^[0-9A-F]{64}$ && "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+        rm -f "$file.partial"; error "❌ Could not generate Guacamole's admin password"; return 1
+    fi
+    {
+        echo "BEGIN;"
+        cat "$file.partial"
+        cat <<EOF
+
+-- Added by PatFixIt: replaces the published default password
+DO \$\$ BEGIN
+    UPDATE guacamole_user
+    SET password_hash = decode('$hash', 'hex'), password_salt = decode('$salt', 'hex'), password_date = CURRENT_TIMESTAMP
+    WHERE entity_id = (SELECT entity_id FROM guacamole_entity WHERE name = 'guacadmin' AND type = 'USER');
+    IF NOT FOUND THEN RAISE EXCEPTION 'guacadmin not found, default password not replaced'; END IF;
+END \$\$;
+COMMIT;
+EOF
+    } > "$file" || { rm -f "$file" "$file.partial"; error "❌ Could not write $file"; return 1; }
+    rm -f "$file.partial"
+    chmod 755 "$d/initdb"; chmod 644 "$file"   # read by the container's postgres user; holds only a salted hash of a random password
+}
+
 write_compose() {
     local name=$1 bind=$2 port=$3 dir=$4
     local internal=${APP_INTERNAL[$name]} image
@@ -1220,6 +1317,8 @@ write_compose() {
             echo "services:"
             if [[ "$name" == immich ]]; then
                 immich_services "$bind" "$port" "$dir"
+            elif [[ "$name" == guacamole ]]; then
+                guacamole_services "$bind" "$port" "$dir"
             else
                 echo "  $name:"
                 echo "    image: $image"
@@ -1257,6 +1356,7 @@ write_compose() {
             echo "  $NETWORK:"
             echo "    external: true"
             if [[ "$name" == immich ]]; then echo "  immich_internal: {}"; fi
+            if [[ "$name" == guacamole ]]; then echo "  guacamole_internal: {}"; fi
         } > "$dir/docker-compose.yml"
     )
 }
@@ -1320,6 +1420,10 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
             fi
             info "   ℹ️ Forward only ports 80 and 443 on your router, never the admin page."
             info "      Proxy hosts reach PatFixIt apps by container name and container port, e.g. patfixit_jellyfin and 8096." ;;
+        guacamole)
+            info "   ℹ️ First login: user guacadmin, password in $CREDS_FILE (GUACAMOLE_ADMIN_PASSWORD)."
+            info "      It is set once, when the database is created. Changing it in Guacamole doesn't update that file."
+            info "      Through a reverse proxy: forward to patfixit_guacamole port 8080, turn on websockets, and add an access list." ;;
         homarr)
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
@@ -1341,6 +1445,7 @@ deploy_app() {
 
     mkdir -p "$dir"
     app_prepare_dirs "$name" "$dir"
+    if [[ "$name" == guacamole ]]; then guacamole_init_db "$dir" || return 1; fi
     local file="$dir/docker-compose.yml"
     [[ -f "$file" ]] && cp -p "$file" "$file.previous"
     write_compose "$name" "$bind" "$port" "$dir" || { error "❌ Could not write $file"; return 1; }
@@ -1713,7 +1818,7 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
             rm -f "$file.partial"; echo "database dump FAILED: $c" >&2; return 1
         fi
     }
-    for c in postgres immich_db; do
+    for c in postgres immich_db guacamole_db; do
         running "patfixit_$c" || continue
         out="$data/${c%%_db}/dumps/$c.sql.gz"
         dump "patfixit_$c" "$out" 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' || rc=1
@@ -2623,6 +2728,10 @@ APPS THAT NEED EXTRA SETUP
   homarr    on first visit, set "Usual server address" to $SERVER_IP so
             apps imported from Docker don't get http://localhost URLs.
   paperless needs the redis app (added automatically).
+  nginx-proxy-manager  needs ports 80 and 443. Create its admin account
+            right after deploying: the first visitor becomes admin.
+  guacamole deploys 3 containers (web, guacd, Postgres). Log in as guacadmin
+            with GUACAMOLE_ADMIN_PASSWORD from the passwords file.
   scrutiny  needs your disks passed in (edit its docker-compose.yml).
   rustdesk  this is only the ID server (hbbs); add a relay (hbbr) if needed.
 EOF

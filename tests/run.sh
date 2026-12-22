@@ -20,6 +20,7 @@ case "$*" in
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
+    *initdb.sh*) echo "${FAKE_GUAC_SQL-CREATE TABLE guacamole_user (); INSERT INTO guacamole_entity VALUES ('guacadmin', 'USER');}"; exit "${FAKE_GUAC_RC:-0}" ;;
 esac
 exit 0
 STUB
@@ -485,6 +486,27 @@ t "npm: IPv6 is turned off only without host IPv6" "$N"'mkdir -p ${f%/*}; IF_INE
                                             [[ $? -eq 0 ]] && IF_INET6=/dev/null && write_compose nginx-proxy-manager 127.0.0.1 81 ${f%/*} && ! grep -q DISABLE_IPV6 $f'
 t "npm: not in the complete stack"         '[[ " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" nginx-proxy-manager "* && "$(apps_in access)" == *nginx-proxy-manager* ]]'
 t "npm: deploy says the first visitor is admin" "$P"'out=$(deploy_many nginx-proxy-manager 2>&1); [[ "$out" == *"first visitor creates the admin"*"ssh -L 8181:127.0.0.1:81"*"only ports 80 and 443"* ]]'
+
+# --- 19.9.0: Guacamole
+G='d=$DATA/guacamole; f=$d/docker-compose.yml; q=$d/initdb/001-guacamole.sql; '
+t "guacamole: web app, guacd and database"  "$P$G"'deploy_many guacamole >/dev/null 2>&1; python3 -c "import yaml,sys; c=yaml.safe_load(open(sys.argv[1])); s=c[\"services\"]
+assert sorted(s)==[\"guacamole\",\"guacamole-db\",\"guacamole-guacd\"]
+e=s[\"guacamole\"][\"environment\"]; assert e[\"POSTGRESQL_PASSWORD\"]==s[\"guacamole-db\"][\"environment\"][\"POSTGRES_PASSWORD\"] and e[\"WEBAPP_CONTEXT\"]==\"ROOT\"
+assert e[\"GUACD_HOSTNAME\"] in s and e[\"POSTGRESQL_HOSTNAME\"] in s
+assert s[\"guacamole\"][\"ports\"]==[\"127.0.0.1:8089:8080\"]
+for x in (\"guacamole-db\",\"guacamole-guacd\"): assert s[x][\"networks\"]==[\"guacamole_internal\"] and \"ports\" not in s[x]
+assert s[\"guacamole\"][\"depends_on\"][\"guacamole-db\"][\"condition\"]==\"service_healthy\"" $f'
+t "guacamole: images are pinned (latest has no ARM64)" 'for i in "${APP_IMAGE[guacamole]}" "$GUACD_IMAGE"; do [[ "$i" =~ :[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1; done; [[ "${APP_IMAGE[guacamole]##*:}" == "${GUACD_IMAGE##*:}" ]]'
+t "guacamole: default password is replaced" "$P$G"'deploy_many guacamole >/dev/null 2>&1; pw=$(grep -m1 ^GUACAMOLE_ADMIN_PASSWORD= "$CREDS_FILE" | cut -d= -f2); salt=$(grep -oP "password_salt = decode\(.\K[0-9A-F]{64}" $q)
+                                            h=$(printf "%s%s" "$pw" "$salt" | sha256sum | cut -d" " -f1); [[ ${#pw} -eq 32 ]] && grep -q "$h" $q && ! grep -q "$pw" $q && [[ "$(tail -1 $q)" == "COMMIT;" ]]'
+t "guacamole: existing database is left alone" "$P$G"'mkdir -p $d/postgres; echo 16 > $d/postgres/PG_VERSION; : > "$FAKE_LOG"; deploy_many guacamole >/dev/null 2>&1 && [[ ! -e $q ]] && ! grep -q initdb.sh "$FAKE_LOG"'
+t "guacamole: failed schema download stops the deploy" "$P$G"'export FAKE_GUAC_RC=1; ! out=$(deploy_many guacamole 2>&1) && [[ "$out" == *"database schema"* && ! -e $f && -z "$(ls $d/initdb)" && -z "$(deployed_apps)" ]]'
+t "guacamole: unexpected schema stops the deploy" "$P$G"'export FAKE_GUAC_SQL="Bad database type"; ! deploy_many guacamole >/dev/null 2>&1 && [[ ! -e $f && ! -e $q ]]'
+t "guacamole: passwords stay the same on redeploy" "$P$G"'deploy_many guacamole >/dev/null 2>&1; a=$(cat "$CREDS_FILE"); deploy_many guacamole >/dev/null 2>&1; [[ "$a" == "$(cat "$CREDS_FILE")" ]] && ! ls $d/*.bak-* 2>/dev/null'
+t "guacamole: password is not printed"      "$P"'out=$(deploy_many guacamole 2>&1); pw=$(get_secret GUACAMOLE_ADMIN_PASSWORD); [[ "$out" == *guacadmin* && "$out" != *"$pw"* ]] && ! grep -q "$pw" "$LOG_FILE"'
+t "guacamole: database is dumped in backups" 'docker() { case "$1 $2" in "inspect -f") [[ "$4" == patfixit_guacamole_db ]] && echo true ;; "exec patfixit_guacamole_db") echo "-- dump" ;; *) return 1 ;; esac; }
+                                            dump_databases $DATA && zcat $DATA/guacamole/dumps/guacamole_db.sql.gz | grep -q "^-- dump"'
+t "guacamole: local only, not in the complete stack" '[[ $(app_bind guacamole) == 127.0.0.1 && " $(apps_in "${CORE_CATEGORIES[@]}" | xargs) " != *" guacamole "* ]]'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
