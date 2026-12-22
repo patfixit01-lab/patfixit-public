@@ -18,6 +18,45 @@
 - Nothing to do. Existing apps keep their ports, data and settings; without `PROXY_BIND` in your settings file, the default applies.
 - Already running your own Nginx Proxy Manager? Keep it. See *Already running Nginx Proxy Manager?* in the README.
 
+## 19.8.2
+
+### Security
+- **Duplicati used the image's published password.** PatFixIt never set one, so a new install could be opened with `changeme` by anyone on your network, with access to your app data and to backups that hold every generated password. It now gets a generated one (`DUPLICATI_PASSWORD` in `secrets/credentials.env`). `diagnose` flags older installs.
+- The ntfy topic is no longer written to the log or shown by `health`; on `ntfy.sh`, the topic name is the only secret.
+
+### Fixed
+- **`restore` could overwrite your current data while saying it was kept.** If `data/`, `config/` or `secrets/` couldn't be moved aside (for example a disk mounted on `data/`), the backup was unpacked over it. Everything is now put back and the restore stops.
+- `restore` stops before changing anything when an app won't stop or there isn't room for both copies. It creates the Docker network, and updates the paths in compose files when the backup comes from another folder. Before, apps restored on a new server could start empty.
+- **A backup of a symlinked `data/`, `config/` or `secrets/` held only the link** and still passed every check. It now fails and says why.
+- **`update APP` updated every app.** It now updates only the ones you name.
+- **A mistyped option was ignored**: `cleanup --dryrun` really cleaned up. Unknown options now stop `cleanup`, `inventory` and commands that take none.
+- **An alert that couldn't be sent was lost.** The health check now sends it at the next run, and sending is retried.
+- **A failed nightly database dump sent no alert.** It does now. The nightly script and the health check also look for `docker` outside cron's short `PATH`; not finding it looked like "no databases running".
+- Two backups, or a backup and a restore, can no longer run at once and mix up their dumps. The nightly backup stops early when the disk is too full.
+- `health`, `diagnose` and the alerts notice when a helper container is down (Immich's database, Redis or ML).
+- `nettest tls` called a certificate that expired less than a day ago "expires in 0 day(s)" and exited 0.
+- `tools/release.sh`:
+  - a wrong name in `APPS` was skipped, and `verify` could report READY without checking anything;
+  - `rollback` failed after a cancelled or refused deploy, because it picked that attempt's empty folder;
+  - `rollback` dropped apps deployed since the snapshot from the app list, and deleted a compose file the snapshot didn't have;
+  - `preflight` accepted 5 GB free, but a deploy needs 10 GB;
+  - `HTTPS_URLS` with a port always warned about the certificate.
+
+### Added
+- `nettest tls` says whether this server trusts the certificate and whether it matches the host name. This doesn't change the exit code.
+- `proxmox storage` warns about inactive storage, and about storage or thin pools that are 85% full or more.
+- `tools/release.sh prune [KEEP]` deletes old snapshots with the images they hold on to (asks first).
+- Docs: restoring on a new server.
+- CI restores a real Postgres, recovers five apps into another folder, checks Duplicati's password, and runs weekly. A release now also waits for the `migrate-store` job.
+
+### Upgrading
+- **Duplicati:** run `sudo ./patfixit.sh deploy duplicati`, then log in with the new password. This replaces a password you set yourself.
+- No other app needs a redeploy. Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`): that also refreshes the installed nightly backup and health check scripts.
+- Cron jobs or scripts that pass extra words to commands like `backup` or `status` now fail.
+
+### Not tested
+- The Proxmox warnings were tested with stub commands, not on a real Proxmox host.
+
 ## 19.8.1
 
 ### Fixed

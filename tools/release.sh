@@ -7,6 +7,7 @@
 #   sudo tools/release.sh verify               # functional checks for every deployed app
 #   sudo tools/release.sh rollback [SNAPSHOT]  # put back the containers, compose files and settings of a snapshot
 #   sudo tools/release.sh snapshots            # list snapshots
+#   sudo tools/release.sh prune [KEEP]         # delete all but the newest KEEP snapshots and their images (default 3; asks first)
 #
 # Options (environment):
 #   APPS="immich activepieces"  limit deploy/verify to these apps (default: every deployed app)
@@ -49,13 +50,15 @@ print_summary() {
     else echo "${GREEN}${BOLD}READY: all critical checks passed.${NC}"; fi
 }
 
+check_selected_apps() {  # stops on a wrong name in APPS: selected_apps runs in a subshell and can't stop the tool itself
+    local a bad=()
+    for a in ${APPS:-}; do [[ -n "$(app_port_of "$a")" ]] || bad+=("$a"); done
+    [[ ${#bad[@]} -eq 0 ]] || { error "Not deployed: ${bad[*]}"; exit 2; }
+}
+
 selected_apps() {
-    if [[ -n "${APPS:-}" ]]; then
-        local a
-        for a in $APPS; do [[ -n "$(app_port_of "$a")" ]] || { error "Not deployed: $a"; exit 2; }; echo "$a"; done
-    else
-        deployed_apps
-    fi
+    # shellcheck disable=SC2086  # one app name per word
+    if [[ -n "${APPS:-}" ]]; then printf '%s\n' $APPS; else deployed_apps; fi
 }
 
 newest_backup() {  # full path of the newest backup, or nothing
@@ -168,12 +171,13 @@ wait_functional() {  # wait_functional NAME -> keeps trying until it works or VE
 }
 
 https_checks() {
-    local u host days end
+    local u host port days end
     [[ -n "${HTTPS_URLS:-}" ]] || { chk normal WARN "HTTPS endpoints" "not checked; set HTTPS_URLS=\"https://app.example.com ...\""; return; }
     for u in $HTTPS_URLS; do
         if ! curl -sS -o /dev/null -m 15 "$u" 2>/dev/null; then chk normal FAIL "HTTPS $u" "no valid TLS answer"; continue; fi
-        host=${u#https://}; host=${host%%/*}
-        end=$(echo | openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+        host=${u#https://}; host=${host%%/*}; port=443
+        [[ "$host" == *:* ]] && { port=${host##*:}; host=${host%:*}; }
+        end=$(echo | openssl s_client -servername "$host" -connect "$host:$port" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
         days=$(( ( $(date -d "$end" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
         if (( days < 14 )); then chk normal WARN "HTTPS $u" "certificate expires in ${days} days"
         else chk normal PASS "HTTPS $u" "valid certificate, $days days left"; fi
@@ -209,9 +213,9 @@ preflight() {
     if docker info >/dev/null 2>&1; then chk critical PASS "Docker daemon" "$(docker version --format '{{.Server.Version}}')"
     else chk critical FAIL "Docker daemon" "not reachable"; print_summary; return 1; fi
     n=$(df -BG --output=avail "$BASE" | tail -1 | tr -dc 0-9)
-    (( n >= 5 )) && chk critical PASS "Free disk ($BASE)" "${n}GB" || chk critical FAIL "Free disk ($BASE)" "${n}GB (< 5GB)"
+    (( n >= MIN_FREE_GB )) && chk critical PASS "Free disk ($BASE)" "${n}GB" || chk critical FAIL "Free disk ($BASE)" "${n}GB (< ${MIN_FREE_GB}GB)"
     n=$(df -BG --output=avail "$(docker info -f '{{.DockerRootDir}}')" | tail -1 | tr -dc 0-9)
-    (( n >= 5 )) && chk critical PASS "Free disk (Docker images)" "${n}GB" || chk critical FAIL "Free disk (Docker images)" "${n}GB (< 5GB)"
+    (( n >= MIN_FREE_GB )) && chk critical PASS "Free disk (Docker images)" "${n}GB" || chk critical FAIL "Free disk (Docker images)" "${n}GB (< ${MIN_FREE_GB}GB)"
 
     # 4. Settings and secrets
     out=$(read_env_file "$ENV_FILE" 2>&1 >/dev/null)
@@ -282,7 +286,7 @@ preflight() {
     # 6. Backups
     local newest age
     newest=$(newest_backup)
-    if [[ -z "$newest" ]]; then chk critical FAIL "Recent backup" "none — deploy creates one, or run: sudo ./patfixit.sh backup"
+    if [[ -z "$newest" ]]; then chk critical FAIL "Recent backup" "none — run: sudo ./patfixit.sh backup"
     else
         age=$(( ( $(date +%s) - $(stat -c %Y "$newest") ) / 3600 ))
         (( age <= 24 )) && chk normal PASS "Recent backup" "$(basename "$newest"), ${age}h old" \
@@ -343,12 +347,14 @@ rollback() {  # rollback SNAPSHOT_DIR
     FROM_VERSION=$(sed -n 's/^FROM_VERSION=//p' "$snap/meta"); FROM_COMMIT=$(sed -n 's/^FROM_COMMIT=//p' "$snap/meta")
     APPS_SNAP=$(sed -n 's/^APPS=//p' "$snap/meta")
     warn "⏪ Rolling back to the snapshot $(basename "$snap") (PatFixIt $FROM_VERSION)"
+    local later; later=$(awk 'NR == FNR {seen[$1] = 1; next} NF && !($1 in seen)' "$snap/apps.map" "$APPS_FILE")   # deployed since the snapshot
     cp -p "$snap/patfixit.env" "$ENV_FILE"; cp -p "$snap/apps.map" "$APPS_FILE"
+    [[ -z "$later" ]] || printf '%s\n' "$later" >> "$APPS_FILE"
     while IFS=$'\t' read -r c ref id; do
         docker tag "$id" "$ref" 2>/dev/null || { error "Image for $c is gone: $id"; rc=1; }
     done < "$snap/images.tsv"
     for a in $APPS_SNAP; do
-        rm -f "$DATA/$a/docker-compose.yml"
+        [[ -f "$snap/compose/$a/docker-compose.yml" ]] || { error "❌ $a: no compose file in the snapshot — left as it is"; rc=1; continue; }
         cp -p "$snap/compose/$a"/docker-compose*.yml "$DATA/$a/" 2>/dev/null
         if [[ -f "$DATA/$a/docker-compose.yml" ]]; then
             if (cd "$DATA/$a" && docker compose up -d --force-recreate --remove-orphans --pull never) >>"$LOG_FILE" 2>&1; then
@@ -365,6 +371,24 @@ rollback() {  # rollback SNAPSHOT_DIR
     warn "⚠️ App data was not rolled back. If an app changed its database during the deploy, restore the"
     warn "   pre-deploy backup: sudo $SCRIPT restore $(sed -n 's/^BACKUP=//p' "$snap/meta")"
     return $rc
+}
+
+list_snapshots() {  # newest first. A deploy that was cancelled or refused leaves only a log, which is no snapshot
+    find "$RELEASES" -mindepth 2 -maxdepth 2 -name meta -printf '%h\n' 2>/dev/null | sed 's|.*/||' | sort -r
+}
+
+prune_snapshots() {  # prune_snapshots KEEP -> deletes older snapshots with the images they hold on to
+    local keep=$1 ts tag
+    [[ "$keep" =~ ^[1-9][0-9]*$ ]] || { error "Keep count '$keep' must be 1 or more"; return 1; }
+    while IFS= read -r ts; do
+        [[ "$ts" =~ ^[0-9]{8}-[0-9]{6}$ ]] || continue
+        while IFS= read -r tag; do
+            [[ "$tag" == patfixit-rollback/*:"$ts" ]] || continue
+            docker rmi "$tag" >/dev/null 2>&1 || warn "⚠️ Could not remove $tag"
+        done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
+        rm -rf "${RELEASES:?}/$ts"
+        log "🗑️ Snapshot $ts deleted"
+    done < <(list_snapshots | tail -n +$((keep + 1)))
 }
 
 # ========================= DEPLOY =========================
@@ -431,22 +455,25 @@ deploy_release() {
     return 1
 }
 
-usage_release() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+usage_release() { sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; }
 
 release_main() {
 case "${1:-}" in
-    preflight|deploy|verify|rollback|snapshots) ;;
+    preflight|deploy|verify|rollback|snapshots|prune) ;;
     -h|--help|help|"") usage_release; exit 0 ;;
     *) usage_release >&2; exit 2 ;;
 esac
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0 $*" >&2; exit 2; }
 validate_base; ensure_layout; load_config
+case "$1" in preflight|deploy|verify) check_selected_apps ;; esac
 case "$1" in
     preflight) preflight ;;
     deploy)    deploy_release ;;
-    verify)    mapfile -t _apps < <(selected_apps); verify_all "${_apps[@]}"; rc=$?; print_summary; exit $rc ;;
-    snapshots) ls -1t "$RELEASES" 2>/dev/null || echo "No snapshots yet." ;;
-    rollback)  snap=${2:-$(find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR==1 {print $2}')}
+    verify)    mapfile -t _apps < <(selected_apps); (( ${#_apps[@]} )) || die "No apps deployed — nothing to verify."; verify_all "${_apps[@]}"; rc=$?; print_summary; exit $rc ;;
+    snapshots) snap=$(list_snapshots); echo "${snap:-No snapshots yet.}" ;;
+    prune)     ask_tty "Delete all but the newest ${2:-3} snapshots, with the old images they keep? You can't roll back to those any more." || die "Cancelled."
+               prune_snapshots "${2:-3}" ;;
+    rollback)  snap=${2:-$(list_snapshots | awk 'NR == 1')}
                [[ -n "$snap" ]] || die "No snapshots."
                [[ "$snap" == /* ]] || snap="$RELEASES/$snap"
                ask_tty "Roll back to $(basename "$snap")? Containers are recreated from the snapshot." || die "Cancelled."

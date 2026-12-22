@@ -5,6 +5,9 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"   # weekly: most apps use :latest, so an upstream change can break a deploy without a commit here
 
 # Read-only token; no secrets are used, so pull requests from forks can't reach anything sensitive
 permissions:
@@ -112,6 +115,18 @@ jobs:
           newest=$(sudo sh -c 'ls -t /opt/patfixit-ci/backups/patfixit_*.tar.gz | head -n 1')
           sudo sh -c "cd /opt/patfixit-ci/backups && sha256sum -c $(basename "$newest").sha256"
           sudo grep -q '^app=postgres ' "$newest.manifest"
+      - name: Restore brings a real database back
+        run: |
+          sql() { sudo docker exec patfixit_postgres psql -U postgres -tAc "$1"; }
+          sql "CREATE TABLE ci_restore (v text)"; sql "INSERT INTO ci_restore VALUES ('before')"; sql CHECKPOINT
+          $PF ./patfixit.sh backup
+          newest=$(sudo sh -c 'ls -t /opt/patfixit-ci/backups/patfixit_*.tar.gz | head -n 1')
+          sql "UPDATE ci_restore SET v = 'after'"
+          $PF ./patfixit.sh restore "$newest"
+          for _ in $(seq 1 30); do if sudo docker exec patfixit_postgres pg_isready -q; then break; fi; sleep 2; done
+          [[ "$(sql 'SELECT v FROM ci_restore')" == before ]]
+          sudo sh -c 'test -d /opt/patfixit-ci/pre-restore_*/data/postgres'
+          $PF tools/release.sh verify
       - name: Inventory, clean-up dry run and update (read-only / no-op on fresh images)
         run: |
           $PF ./patfixit.sh inventory
@@ -164,6 +179,17 @@ jobs:
           echo "preflight exit code: $rc"
           grep -q 'Summary:' <<< "$out" || { echo "preflight did not finish"; exit 1; }
           ! grep -qE 'syntax error|command not found|unbound variable|cannot stat' <<< "$out"
+      - name: Disaster recovery (no containers, no network, another PATFIXIT_HOME)
+        run: |
+          newest=$(sudo sh -c 'ls -t /opt/patfixit-ci/backups/patfixit_*.tar.gz | head -n 1')
+          $PF ./patfixit.sh remove it-tools uptime-kuma filebrowser activepieces postgres
+          sudo docker network rm patfixit_net
+          DR=${PF/patfixit-ci/patfixit-dr}
+          $DR ./patfixit.sh restore "$newest"
+          $DR tools/release.sh verify
+          [[ "$(sudo docker exec patfixit_postgres psql -U postgres -tAc 'SELECT v FROM ci_restore')" == before ]]
+          mounts=$(sudo docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' patfixit_postgres patfixit_uptime-kuma)
+          echo "$mounts"; if grep -q patfixit-ci <<< "$mounts"; then echo "still mounts the old folder"; exit 1; fi
       - name: Logs on failure
         if: failure()
         run: sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do sudo docker logs --tail 40 "$c"; done
@@ -317,6 +343,15 @@ jobs:
             sleep 5
           done
           exit 1
+      - name: Duplicati accepts the generated password and refuses the image's default
+        run: |
+          $PF ./patfixit.sh deploy duplicati
+          port=$(awk '$1 == "duplicati" {print $2}' "$CFG/apps.map")
+          pw=$(sudo grep -m1 '^DUPLICATI_PASSWORD=' /opt/patfixit-ci/secrets/credentials.env | cut -d= -f2-)
+          login() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"Password\":\"$1\"}" "http://127.0.0.1:$port/api/v1/auth/login" || true; }
+          for _ in $(seq 1 36); do code=$(login "$pw"); if [[ "$code" == 200 ]]; then break; fi; sleep 5; done
+          echo "generated password: $code"; [[ "$code" == 200 ]]
+          code=$(login changeme); echo "default password: $code"; [[ "$code" == 401 ]]
       - name: Watchtower runs on this Docker (no API version error)
         run: |
           sleep 10
@@ -423,7 +458,7 @@ jobs:
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, deploy-media, deploy-security, deploy-access]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -330,7 +330,10 @@ app_env() {
         mongodb)
             env_line MONGO_INITDB_ROOT_USERNAME "admin"
             env_line MONGO_INITDB_ROOT_PASSWORD "$(get_secret MONGODB_ROOT_PASSWORD)" ;;
-        duplicati)    env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)" ;;
+        duplicati)
+            env_line SETTINGS_ENCRYPTION_KEY "$(get_secret DUPLICATI_SETTINGS_KEY 32)"
+            # Without this a new install gets the image's published password, "changeme"
+            env_line DUPLICATI__WEBSERVICE_PASSWORD "$(get_secret DUPLICATI_PASSWORD)" ;;
         wazuh)
             # Replaces the image's published default API password. The API listens on ADMIN_BIND only.
             env_line API_USERNAME "wazuh-wui"
@@ -566,7 +569,7 @@ EOF
     [[ "$DOCKER_STORE" == classic || "$DOCKER_STORE" == default ]] || { warn "⚠️ DOCKER_STORE='$DOCKER_STORE' must be classic or default — using classic"; DOCKER_STORE=classic; }
     [[ -z "$JOURNAL_MAX" || "$JOURNAL_MAX" =~ ^[1-9][0-9]*[KMG]$ ]] || { warn "⚠️ JOURNAL_MAX='$JOURNAL_MAX' isn't a size like 500M or 1G — using 500M"; JOURNAL_MAX=500M; }
     if [[ -n "$NOTIFY_URL" ]] && ! [[ "$NOTIFY_URL" =~ ^https?://[A-Za-z0-9._~:/?#@!\$\&()*+,\;=%-]+$ ]]; then
-        warn "⚠️ NOTIFY_URL='$NOTIFY_URL' must be an http(s) URL without spaces or quotes — alerts disabled"; NOTIFY_URL=""
+        warn "⚠️ NOTIFY_URL must be an http(s) URL without spaces or quotes — alerts disabled"; NOTIFY_URL=""
     fi
     [[ "$NOTIFY_TOKEN" =~ ^[A-Za-z0-9_.-]*$ ]] || { warn "⚠️ NOTIFY_TOKEN has characters a token can't have — alerts sent without it"; NOTIFY_TOKEN=""; }
     [[ "$MEM_LIMIT" =~ ^[0-9]+[mMgG]$ ]] || { warn "⚠️ MEM_LIMIT='$MEM_LIMIT' isn't valid (e.g. 512m, 2g) — using 2g"; MEM_LIMIT=2g; }
@@ -1372,6 +1375,10 @@ app_state() {  # app_state NAME -> running, unhealthy, restarting, exited, missi
     esac
 }
 
+app_helpers() {  # app_helpers NAME -> the app's other containers without the prefix, e.g. immich_db (app_state takes these too)
+    docker ps -a --format '{{.Names}}' 2>/dev/null | sed -n "s/^patfixit_\\($1_.*\\)/\\1/p" | sort
+}
+
 # Menus only use emoji that whiptail measures correctly; newer ones push the box border out of line
 state_icon() { case "$1" in running) echo "✅" ;; starting) echo "⏳" ;; *) echo "🔴" ;; esac; }
 
@@ -1428,6 +1435,9 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
             info "      The full list of your app addresses: $0 urls" ;;
+        duplicati)
+            info "   ℹ️ Password: DUPLICATI_PASSWORD in $CREDS_FILE. It is set again on every start, so"
+            info "      one changed in Duplicati's own settings doesn't last." ;;
     esac
 }
 
@@ -1654,10 +1664,12 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     rollback_app_images "$name" "${saved[@]}"
 }
 
-update_containers() {  # one app at a time: pull, recreate, watch, roll back on failure
-    local name rc ok=0 rolled=() still_down=() skipped=()
+update_containers() {  # update_containers [APP...] -> one app at a time (default: all): pull, recreate, watch, roll back on failure
+    local name rc ok=0 rolled=() still_down=() skipped=() names=("$@")
+    for name in "$@"; do [[ -n "$(app_port_of "$name")" ]] || { error "❌ '$name' isn't deployed here (see: $0 status). Nothing was updated."; return 1; }; done
+    (( $# > 0 )) || mapfile -t names < <(deployed_apps)
     log "🔄 Updating apps one at a time. A failed update is rolled back to the previous image."
-    for name in $(deployed_apps); do
+    for name in "${names[@]}"; do
         update_app "$name"; rc=$?
         case $rc in
             0) ok=$((ok + 1)) ;;
@@ -1695,8 +1707,8 @@ update_os() {
 }
 
 # ========================= BACKUPS =========================
-backup_listing_ok() {  # backup_listing_ok [LISTING_FILE] -> a backup's file list has data/, config/ and secrets/
-    awk -F/ '{seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' "$@"
+backup_listing_ok() {  # backup_listing_ok [LISTING_FILE] -> a backup's file list has the folders data/, config/ and secrets/ (not just a link by that name)
+    awk -F/ 'NF > 1 {seen[$1] = 1} END {exit !(seen["data"] && seen["config"] && seen["secrets"])}' "$@"
 }
 
 backup_is_valid() {  # backup_is_valid FILE -> reads the whole archive, checks all three folders are in it
@@ -1874,11 +1886,24 @@ copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BA
     log "📤 Copied and verified: $dest/$base"
 }
 
-backup_now() {
-    local archive rc listing copy_rc=0
+with_backup_lock() {  # with_backup_lock CMD... -> one backup or restore at a time: two would write the same dump files
+    if ! have flock; then "$@"; return; fi
+    (
+        flock -n 9 || { error "❌ Another backup or restore is running. Try again when it has finished."; exit 1; }
+        "$@"
+    ) 9> "$BASE/.backup.lock"
+}
+
+backup_now() { with_backup_lock backup_run; }
+
+backup_run() {
+    local archive rc listing copy_rc=0 part
+    for part in data config secrets; do
+        [[ ! -L "$BASE/$part" ]] || { error "❌ $BASE/$part is a symbolic link, so a backup would hold only the link, not your files. Move the whole folder with PATFIXIT_HOME, or use a mount."; return 1; }
+    done
     backup_space_ok || return 1
     log "🗄️ Dumping databases..."
-    dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup still has its raw files. See $LOG_FILE"
+    dump_databases "$DATA" 2>> "$LOG_FILE" || warn "⚠️ A database dump failed — the backup has its raw files, and maybe an older dump. See $LOG_FILE"
     archive="$BACKUP/patfixit_$(date +%F_%H%M%S).tar.gz"
     log "💾 Creating backup (data, config, secrets)..."
     # Written as .partial and renamed once checked, so a bad backup never replaces a good one
@@ -1923,12 +1948,18 @@ list_backups() {
         | sort -rn | cut -d' ' -f2-
 }
 
+cron_path_line() {  # cron's PATH is only /usr/bin:/bin: a docker elsewhere would look like "no databases running"
+    # shellcheck disable=SC2016  # expanded by the generated script, not here
+    printf '%s\n' 'PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"'
+}
+
 nightly_backup_script() {
     cat <<EOF
 #!/usr/bin/env bash
 # Installed by PatFixIt $VERSION — nightly backup of $BASE
 set -uo pipefail
 umask 077
+$(cron_path_line)
 BASE="$BASE"
 BACKUP="$BACKUP"
 KEEP=$KEEP_BACKUPS
@@ -1946,7 +1977,20 @@ $(declare -f remove_backup_files)
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
 $(declare -f copy_backup_offsite)
-dump_databases "\$BASE/data" || echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up"
+if command -v flock >/dev/null 2>&1; then
+    exec 9> "\$BASE/.backup.lock"
+    flock -w 3600 9 || fail "another backup or restore was still running after an hour"
+fi
+# About as much room as the newest backup took; a full disk would stop the databases too
+last=\$(find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %s\n' | sort -rn | awk 'NR == 1 {print int(\$2 / 1024)}')
+avail=\$(df -Pk "\$BACKUP" 2>/dev/null | awk 'NR == 2 {print \$4}')
+if [[ -n "\$last" && "\$avail" =~ ^[0-9]+\$ ]] && (( avail < last + last / 10 + 1024 )); then
+    fail "not enough free space in \$BACKUP: \$((avail / 1024)) MiB free, the newest backup is \$((last / 1024)) MiB"
+fi
+if ! dump_databases "\$BASE/data"; then
+    echo "\$(date '+%F %T') WARNING: a database dump failed; raw files are still backed up, maybe with an older dump"
+    notify "database dump FAILED" "The nightly backup has the raw database files, and maybe an older dump. See $LOG_DIR/backup.log" high
+fi
 tar -czf "\$ARCHIVE.partial" -C "\$BASE" data config secrets
 rc=\$?
 (( rc > 1 )) && fail "tar exit \$rc"
@@ -1974,35 +2018,83 @@ setup_automated_backups() {
     deploy_app duplicati || true
 }
 
-restore_backup() {  # restore_backup FILE
-    local file stamp
+restore_backup() { with_backup_lock restore_run "$1"; }   # restore_backup FILE
+
+restore_undo() {  # restore_undo DIR -> puts the folders that were moved to DIR back in place
+    local part rc=0
+    for part in data config secrets; do
+        [[ -e "$1/$part" ]] || continue   # was never moved: don't touch the live one
+        if ! { rm -rf "${BASE:?}/$part" && mv "$1/$part" "$BASE/$part"; }; then error "❌ Could not put $part back — it is in $1"; rc=1; fi
+    done
+    rmdir "$1" 2>/dev/null
+    return "$rc"
+}
+
+rebase_compose_paths() {  # a backup from another PATFIXIT_HOME: its compose files would mount folders that aren't here
+    local f app old text n=0
+    for f in "$DATA"/*/docker-compose.yml; do
+        [[ -f "$f" ]] || continue
+        app=$(basename "$(dirname "$f")")
+        old=$(sed -nE "s|^ *- (/[^:]*)/data/$app/[^:]*:.*|\1|p" "$f" | sort -u)
+        [[ -n "$old" && "$old" != *$'\n'* && "$old" != "$BASE" ]] || continue
+        text=$(<"$f"); text=${text//"- $old/"/"- $BASE/"}
+        printf '%s\n' "$text" > "$f" || { error "❌ Could not update the paths in $f"; return 1; }
+        n=$((n + 1))
+        if grep -qF "$old/" "${f%.yml}.override.yml" 2>/dev/null; then warn "⚠️ ${f%.yml}.override.yml still points to $old — edit it yourself"; fi
+    done
+    (( n == 0 )) || info "ℹ️ This backup comes from another folder: updated the paths of $n app(s) to $BASE"
+}
+
+restore_run() {
+    local file old need avail running part
     file=$(find_backup "$1") || return 1
     file=$(realpath -- "$file")
     verify_backup "$file" || { error "Nothing was changed."; return 1; }
-    stamp=$(date +%F_%H%M%S)
+    old="$BASE/pre-restore_$(date +%F_%H%M%S)"
+
+    # The current data stays next to the restored data, so both have to fit
+    need=$(tar --numeric-owner -tvzf "$file" 2>/dev/null | awk '{s += $3} END {printf "%d", s / 1024}')
+    avail=$(df -Pk "$BASE" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need + 102400 )); then
+        error "❌ Not enough free space in $BASE: the backup unpacks to $((need / 1024)) MiB (+100 MiB spare), $((avail / 1024)) MiB free. Nothing was changed."
+        return 1
+    fi
 
     log "🛑 Stopping apps..."
     compose_each stop
-    log "📦 Moving current data to $BASE/pre-restore_$stamp ..."
-    mkdir -p "$BASE/pre-restore_$stamp"
-    local part
+    # A container that keeps running would go on using the old folder after the move
+    running=$(docker ps --filter name=^patfixit_ --format '{{.Names}}' 2>/dev/null) || running="(can't list containers)"
+    if [[ -n "$running" ]]; then
+        error "❌ Some containers are still running: $(xargs <<< "$running"). No data was changed; starting the apps again."
+        compose_each start
+        return 1
+    fi
+    log "📦 Moving current data to $old ..."
+    mkdir -p "$old" || { compose_each start; return 1; }
     for part in data config secrets; do
-        [[ -e "$BASE/$part" ]] && mv "$BASE/$part" "$BASE/pre-restore_$stamp/"
+        [[ -e "$BASE/$part" ]] || continue
+        if ! mv "$BASE/$part" "$old/"; then
+            error "❌ Could not move $BASE/$part (is it a mount point?) — putting everything back"
+            restore_undo "$old"; compose_each start
+            return 1
+        fi
     done
     if ! tar --numeric-owner -xzf "$file" -C "$BASE"; then
         error "❌ Restore failed — putting the previous data back"
-        rm -rf "${BASE:?}/data" "${BASE:?}/config" "${BASE:?}/secrets"
-        mv "$BASE/pre-restore_$stamp/"* "$BASE/"
+        for part in data config secrets; do rm -rf "${BASE:?}/$part"; done
+        restore_undo "$old"
         compose_each up -d
         return 1
     fi
+    rebase_compose_paths || return 1
+    ensure_network || warn "⚠️ Could not create the Docker network $NETWORK"
     log "🚀 Starting apps..."
     if ! compose_each up -d; then
         warn "⚠️ Data was restored, but some apps didn't start — check: sudo $0 status"
-        warn "   Previous data is in $BASE/pre-restore_$stamp"
+        warn "   Previous data is in $old"
         return 1
     fi
-    log "✅ Restored $(basename "$file"). Previous data kept in $BASE/pre-restore_$stamp"
+    log "✅ Restored $(basename "$file"). Previous data kept in $old"
 }
 
 # ========================= REPORTS =========================
@@ -2132,35 +2224,42 @@ notify() {  # notify TITLE MESSAGE [PRIORITY] -> push to NOTIFY_URL (ntfy). 0 = 
     local host; host=$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9.-')
     # The token goes through curl's config on stdin, so it never shows up in the process list
     printf '%s\n' ${NOTIFY_TOKEN:+"header = \"Authorization: Bearer $NOTIFY_TOKEN\""} \
-        | curl -fsS -m 15 -o /dev/null -K - \
+        | curl -fsS -m 15 --retry 2 --retry-delay 2 --retry-connrefused -o /dev/null -K - \
             -H "Title: PatFixIt ${host:-server}: $1" -H "Priority: ${3:-high}" -H "Tags: patfixit" \
             --data-binary "$2" "$NOTIFY_URL"
 }
 
+notify_target() {  # NOTIFY_URL without its last part: on ntfy.sh, whoever knows the topic can read the alerts
+    echo "${NOTIFY_URL%/*}/…"
+}
+
 health_problems() {  # one line per problem (app not running, disk low). Lines stay the same while nothing changes
-    local name state disk
+    local name c state disk
     for name in $(deployed_apps); do
-        state=$(app_state "$name")
-        case "$state" in running|starting) ;; *) echo "$name is $state" ;; esac
+        for c in "$name" $(app_helpers "$name"); do
+            state=$(app_state "$c")
+            case "$state" in running|starting) ;; *) echo "$c is $state" ;; esac
+        done
     done
     disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')
     (( ${disk:-0} > 10 )) || echo "disk: 10GB or less free in $BASE"
 }
 
 health_notify() {  # alerts only when the set of problems changes. Exit 1 while there are problems
-    local now prev state="$CFG/health.state"
+    local now prev sent=true state="$CFG/health.state"
     now=$(health_problems)
     prev=$(cat "$state" 2>/dev/null || true)
     if [[ "$now" != "$prev" ]]; then
-        printf '%s' "$now" > "$state.new" && mv "$state.new" "$state"
         if [[ -n "$now" ]]; then
             echo "$(date '+%F %T') PROBLEM: ${now//$'\n'/; }"
-            notify "health problem" "$now" high || echo "$(date '+%F %T') alert could not be sent to NOTIFY_URL"
+            notify "health problem" "$now" high || sent=false
         else
             echo "$(date '+%F %T') all clear"
-            notify "all clear" "Every app is running again and the disk has room." default \
-                || echo "$(date '+%F %T') alert could not be sent to NOTIFY_URL"
+            notify "all clear" "Every app is running again and the disk has room." default || sent=false
         fi
+        # Remembered only once the alert is out, so one that failed is sent at the next check
+        if [[ "$sent" == true ]]; then printf '%s' "$now" > "$state.new" && mv "$state.new" "$state"
+        else echo "$(date '+%F %T') alert could not be sent to NOTIFY_URL; trying again at the next check"; fi
     fi
     [[ -z "$now" ]]
 }
@@ -2170,12 +2269,13 @@ health_check_script() {
 #!/usr/bin/env bash
 # Installed by PatFixIt $VERSION — scheduled health check of $BASE. Logs and alerts only when something changes.
 set -uo pipefail
+$(cron_path_line)
 BASE="$BASE"
 CFG="$CFG"
 APPS_FILE="$APPS_FILE"
 NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
 NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
-$(declare -f deployed_apps app_state notify health_problems health_notify)
+$(declare -f deployed_apps app_state app_helpers notify health_problems health_notify)
 health_notify
 EOF
 }
@@ -2194,23 +2294,27 @@ health_schedule() {  # health_schedule MINUTES|off
     chmod 644 "$cron"
     command -v crontab >/dev/null 2>&1 || warn "⚠️ cron doesn't seem to be installed — install it so the checks run"
     log "✅ Health check every $every minutes. Changes are logged in $LOG_DIR/health.log"
-    if [[ -n "$NOTIFY_URL" ]]; then log "   Alerts go to $NOTIFY_URL (try: sudo $0 notify-test)"
+    if [[ -n "$NOTIFY_URL" ]]; then log "   Alerts go to $(notify_target) (try: sudo $0 notify-test)"
     else warn "⚠️ NOTIFY_URL is empty in $ENV_FILE, so problems are only logged, not pushed"; fi
 }
 
 notify_test() {
     [[ -n "$NOTIFY_URL" ]] || { error "❌ NOTIFY_URL is empty — set it in $ENV_FILE (e.g. https://ntfy.sh/your-secret-topic)"; return 1; }
-    if notify "test" "Alerts from PatFixIt $VERSION reach this topic." default; then log "✅ Test alert sent to $NOTIFY_URL"
-    else error "❌ Could not send to $NOTIFY_URL — check the URL, the token and that ntfy is reachable"; return 1; fi
+    if notify "test" "Alerts from PatFixIt $VERSION reach this topic." default; then log "✅ Test alert sent to $(notify_target)"
+    else error "❌ Could not send to $(notify_target) — check the URL, the token and that ntfy is reachable"; return 1; fi
 }
 
 health_report() {  # returns 1 if an app is down or the disk is nearly full (useful for monitoring)
-    local name state total=0 bad=() disk mem rc=0
+    local name h state total=0 bad=() bad_helpers=() disk mem rc=0
     for name in $(deployed_apps); do
         total=$((total + 1)); state=$(app_state "$name")
         case "$state" in running|starting) ;; *) bad+=("$name: $state") ;; esac
+        for h in $(app_helpers "$name"); do
+            state=$(app_state "$h")
+            case "$state" in running|starting) ;; *) bad_helpers+=("$h: $state") ;; esac
+        done
     done
-    disk=$(df -Pk "$BASE" | awk 'NR==2 {print int($4 / 1048576)}')
+    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'); disk=${disk:-0}
     mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
     echo "=== Health check — $(date '+%F %T') ==="
     echo
@@ -2218,12 +2322,13 @@ health_report() {  # returns 1 if an app is down or the disk is nearly full (use
     elif [[ ${#bad[@]} -eq 0 ]]; then echo "✅ Apps: $total/$total running"
     else echo "⚠️ Apps: $((total - ${#bad[@]}))/$total running"; printf '   %s\n' "${bad[@]}"; rc=1
     fi
+    if (( ${#bad_helpers[@]} > 0 )); then echo "⚠️ Helper containers not running:"; printf '   %s\n' "${bad_helpers[@]}"; rc=1; fi
     if (( disk > 10 )); then echo "✅ Disk: ${disk}GB free"; else echo "⚠️ Disk: only ${disk}GB free"; rc=1; fi
     if (( mem > 1024 )); then echo "✅ Memory: ${mem}MB available"; else echo "⚠️ Memory: only ${mem}MB available"; fi
     if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then echo "✅ Internet reachable"; else echo "⚠️ Internet not reachable"; fi
     if [[ -f /etc/cron.d/patfixit ]]; then echo "✅ Nightly backups enabled"; else echo "ℹ️ Nightly backups not set up"; fi
     if [[ -f "$HEALTH_CRON" ]]; then echo "✅ Scheduled health checks enabled"; else echo "ℹ️ Scheduled health checks not set up (sudo $0 health --schedule 15)"; fi
-    if [[ -n "$NOTIFY_URL" ]]; then echo "✅ Alerts go to $NOTIFY_URL"; else echo "ℹ️ No alerts (set NOTIFY_URL in $ENV_FILE)"; fi
+    if [[ -n "$NOTIFY_URL" ]]; then echo "✅ Alerts go to $(notify_target)"; else echo "ℹ️ No alerts (set NOTIFY_URL in $ENV_FILE)"; fi
     return "$rc"
 }
 
@@ -2255,7 +2360,7 @@ diag_fail() { printf '  ❌ %s\n' "$1"; DIAG_FAIL=$((DIAG_FAIL + 1)); }
 dns_ok() { timeout 5 getent hosts registry-1.docker.io >/dev/null 2>&1; }
 
 diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS, backups, permissions. Exit 1 if anything FAILs
-    local name state restarts disk mem newest sum mode
+    local name h state restarts disk mem newest sum mode
     DIAG_PASS=0; DIAG_WARN=0; DIAG_FAIL=0
     echo "=== PatFixIt $VERSION diagnostics — $(hostname) — $(date '+%F %T') (read-only) ==="
     echo
@@ -2281,6 +2386,14 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
                 unhealthy) diag_fail "$name: unhealthy (see: $0 logs $name)" ;;
                 *)         diag_fail "$name: $state (see: $0 logs $name)" ;;
             esac
+            for h in $(app_helpers "$name"); do
+                state=$(app_state "$h")
+                case "$state" in
+                    running)  ;;
+                    starting) diag_warn "$h: still starting" ;;
+                    *)        diag_fail "$h: $state (see: $0 logs $name --all)" ;;
+                esac
+            done
             stale_image_note "$name"
         done
     else
@@ -2332,6 +2445,10 @@ stale_image_note() {  # stale_image_note APP -> a warning when the running conta
             diag_warn "watchtower: still on containrrr/watchtower (archived, fails on Docker 29). Move to the maintained fork: sudo $0 deploy watchtower" ;;
         cadvisor:gcr.io/cadvisor/*)
             diag_warn "cadvisor: still on gcr.io, which gets no new releases. Move to ghcr.io/google/cadvisor: sudo $0 deploy cadvisor" ;;
+        duplicati:*)
+            img=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' patfixit_duplicati 2>/dev/null) || return 0
+            grep -q '^DUPLICATI__WEBSERVICE_PASSWORD=.' <<< "$img" \
+                || diag_warn "duplicati: deployed before 19.8.2, so its password is the published default (changeme) unless you changed it. Fix: sudo $0 deploy duplicati" ;;
         wazuh:*)
             [[ -d "$DATA/wazuh/etc" ]] || diag_warn "wazuh: deployed before 19.8.0, so agent keys live only inside the container and agents can't send events (port 1514). Redeploy: sudo $0 deploy wazuh, then re-enroll agents once" ;;
     esac
@@ -2803,6 +2920,7 @@ sysinfo_report() {  # read-only host overview; every optional tool is checked fi
     return 0
 }
 
+PVE_FULL=85   # percent used from which Proxmox storage gets a warning
 proxmox_report() {  # proxmox_report [info|guests|storage|snapshots|backups]: read-only; needs a Proxmox VE host
     local what=${1:-info} node id
     case "$what" in info|guests|storage|snapshots|backups) ;; *) error "❌ Unknown proxmox view '$what' (info|guests|storage|snapshots|backups)"; return 1 ;; esac
@@ -2819,8 +2937,15 @@ proxmox_report() {  # proxmox_report [info|guests|storage|snapshots|backups]: re
             echo "${BOLD}Containers${NC}"; have pct && pct list 2>&1 || echo "  pct not available" ;;
         storage)
             echo "${BOLD}Storage${NC}"; have pvesm && pvesm status 2>&1 || echo "  pvesm not available"
+            if have pvesm; then   # columns: Name Type Status Total Used Available %
+                pvesm status 2>/dev/null | awk -v max="$PVE_FULL" 'NR > 1 && $3 == "inactive" {print "  ⚠️ " $1 " is inactive"}
+                    NR > 1 && $3 == "active" && $7 + 0 >= max {print "  ⚠️ " $1 " is " $7 " full"}'
+            fi
             echo "${BOLD}Thin pools${NC}"
-            if have lvs; then lvs --noheadings -o vg_name,lv_name,lv_size,data_percent,metadata_percent --select 'lv_attr =~ ^t' 2>&1 || true
+            if have lvs; then
+                lvs --noheadings -o vg_name,lv_name,lv_size,data_percent,metadata_percent --select 'lv_attr =~ ^t' 2>&1 || true
+                lvs --noheadings -o vg_name,lv_name,lv_size,data_percent,metadata_percent --select 'lv_attr =~ ^t' 2>/dev/null \
+                    | awk -v max="$PVE_FULL" '$4 + 0 >= max || $5 + 0 >= max {print "  ⚠️ " $1 "/" $2 ": data " $4 "%, metadata " $5 "% used. A thin pool that fills up stops its guests"}'
             else echo "  lvs not available"; fi ;;
         snapshots)
             echo "${BOLD}Snapshots${NC}"
@@ -2837,7 +2962,7 @@ valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
 nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
-    local check=${1:-} host=${2:-} port=${3:-} url code secs cert issuer enddate san end_ts days
+    local check=${1:-} host=${2:-} port=${3:-} url code secs out cert issuer enddate san end_ts days now trust name=(-verify_hostname)
     case "$check" in
         dns)
             valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
@@ -2865,7 +2990,9 @@ nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [P
             valid_host "$host" || { error "❌ '$host' isn't a valid host name"; return 1; }
             port=${port:-443}; valid_port "$port" || { error "❌ '$port' isn't a port (1-65535)"; return 1; }
             have openssl || { error "❌ openssl isn't installed"; return 1; }
-            cert=$(timeout 10 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null | openssl x509 2>/dev/null)
+            if is_ipv4 "$host"; then name=(-verify_ip); fi
+            out=$(timeout 10 openssl s_client -connect "$host:$port" -servername "$host" "${name[@]}" "$host" </dev/null 2>/dev/null)
+            cert=$(openssl x509 <<< "$out" 2>/dev/null)
             [[ -n "$cert" ]] || { error "❌ No TLS certificate from $host:$port"; return 1; }
             issuer=$(openssl x509 -noout -issuer <<< "$cert" | sed 's/^issuer= *//')
             enddate=$(openssl x509 -noout -enddate <<< "$cert" | cut -d= -f2)
@@ -2875,12 +3002,14 @@ nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [P
             echo "  Expires:   $enddate"
             echo "  SAN:       ${san:-none}"
             end_ts=$(date -d "$enddate" +%s 2>/dev/null) || end_ts=0
-            days=$(( (end_ts - $(date +%s)) / 86400 ))
+            now=$(date +%s); days=$(( (end_ts - now) / 86400 ))
             if (( end_ts == 0 )); then warn "⚠️ Couldn't read the expiry date"
-            elif (( days < 0 )); then error "❌ Certificate EXPIRED $((-days)) day(s) ago"; return 1
+            elif (( end_ts <= now )); then error "❌ Certificate EXPIRED on $enddate"; return 1
             elif (( days < 14 )); then warn "⚠️ Certificate expires in $days day(s)"
             else log "✅ Certificate valid for $days more day(s)"; fi
-            info "   (This shows the certificate the server presents; it does not judge whether it is trusted.)" ;;
+            trust=$(sed -nE 's/^ *Verify return code: [0-9]+ \((.*)\)$/\1/p' <<< "$out" | tail -n 1)
+            if [[ "$trust" == ok ]]; then log "✅ Trusted by this server, and valid for $host"
+            else warn "⚠️ Not trusted for $host: ${trust:-unknown} (expected with a self-signed certificate)"; fi ;;
         *) error "❌ Unknown check '$check'. Use: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]"; return 1 ;;
     esac
 }
@@ -2933,7 +3062,7 @@ Commands:
                        Check a backup: checksum, contents, database dumps (default: newest);
                        --full also test-restores it into a scratch folder
   restore <file>       Restore a backup from $BACKUP (asks first)
-  update               Update apps one at a time; a failing update is rolled back
+  update [app]...      Update apps one at a time (default: all); a failing update is rolled back
   inventory [--tsv]    List every container on this host with its compose project (read-only)
   cleanup [--dry-run]  Remove images no container uses (keeps rollback images; asks first)
   health [--notify | --schedule MIN|off]
@@ -2942,7 +3071,7 @@ Commands:
   notify-test          Send a test alert to NOTIFY_URL (ntfy)
   diagnose             Read-only diagnostics: Docker, apps, restart loops, disk, DNS, backups (exit 1 = a failure)
   sysinfo              Read-only host overview: OS, kernel, load, memory, disk, network, ports, failed services
-  nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT]
+  nettest <check>      Read-only network checks: dns HOST | tcp HOST PORT | http URL | tls HOST [PORT] (expiry, trust, host name)
   proxmox [view]       Read-only Proxmox VE view (Proxmox host only): info|guests|storage|snapshots|backups
   unused               List dangling images, unused volumes/networks and Docker disk usage (deletes nothing)
   migrate-store [--cleanup]
@@ -2981,6 +3110,14 @@ main() {
         *) usage >&2; die "Unknown command: $cmd" ;;
     esac
     if [[ "$cmd" == "deploy" ]]; then check_app_names "$@" || exit 1; fi
+    # A mistyped option must not be ignored: "cleanup --dryrun" would really clean up
+    case "$cmd:$*" in
+        cleanup:|cleanup:--dry-run|inventory:|inventory:--tsv) ;;
+        cleanup:*)   die "Unknown option '$*' — use: cleanup [--dry-run]" ;;
+        inventory:*) die "Unknown option '$*' — use: inventory [--tsv]" ;;
+        menu:?*|install:?*|deploy-all:?*|status:?*|urls:?*|backup:?*|diagnose:?*|sysinfo:?*|unused:?*|notify-test:?*)
+            die "'$cmd' takes no options (got: $*)" ;;
+    esac
 
     require_root "$cmd" "$@"
     validate_base
@@ -3007,7 +3144,7 @@ main() {
         restore)    need_docker
                     ask_tty "Restore $1? Apps stop, and current data is moved aside (not deleted)." || die "Cancelled."
                     restore_backup "$1" ;;
-        update)     need_docker; update_containers ;;
+        update)     need_docker; update_containers "$@" ;;
         health)     case "${1:-}" in
                         "")         need_docker; health_report ;;
                         --notify)   need_docker; health_notify ;;

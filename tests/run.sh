@@ -446,6 +446,78 @@ t "fitting image deploys"                   "$D"'free_gb() { echo 16; }; free_gb
 t "image just too big is skipped"           "$D"'free_gb() { echo 14; }; free_gb_at() { echo 999; }; ! deploy_many ntfy >/dev/null 2>&1 && [[ ! -d $DATA/ntfy ]]'
 t "replaced images freed after each app"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; before=$(grep -c "image prune -f" "$FAKE_LOG"); deploy_many ntfy dozzle >/dev/null 2>&1; [[ $(( $(grep -c "image prune -f" "$FAKE_LOG") - before )) -eq 2 ]]'
 
+# --- 19.8.2: restore safety, backup gaps, lost alerts, ignored arguments, Duplicati's default password
+t "duplicati gets a generated password"     'mkdir -p $DATA/duplicati; write_compose duplicati 0.0.0.0 8200 $DATA/duplicati; p=$(grep -m1 "^DUPLICATI_PASSWORD=" "$CREDS_FILE" | cut -d= -f2-)
+                                            [[ ${#p} -ge 32 ]] && grep -q "DUPLICATI__WEBSERVICE_PASSWORD: \"$p\"" $DATA/duplicati/docker-compose.yml'
+t "duplicati deploy says where the password is" 'out=$(deploy_many duplicati 2>&1); [[ "$out" == *"DUPLICATI_PASSWORD"* ]]'
+S='diag_warn() { echo "WARN $1"; }; '
+t "diagnose: duplicati without our password" "$S"'docker() { echo PATH=/bin; }; [[ "$(stale_image_note duplicati)" == *changeme* ]]'
+t "diagnose: duplicati with our password"   "$S"'docker() { echo DUPLICATI__WEBSERVICE_PASSWORD=x; }; [[ -z "$(stale_image_note duplicati)" ]]'
+
+t "update APP only updates that app"        'record_app ntfy 1; record_app dozzle 2; update_app() { echo "$1" >> "$BASE/updated"; }; update_containers ntfy 2>/dev/null && [[ "$(cat "$BASE/updated")" == ntfy ]]'
+t "update of an app that isn't deployed fails" 'record_app ntfy 1; update_app() { echo "$1" >> "$BASE/updated"; }; ! update_containers ntfy nope 2>/dev/null && [[ ! -e "$BASE/updated" ]]'
+t "cleanup typo removes nothing"            ': > "$FAKE_LOG"; ! out=$(bash "$SCRIPT" cleanup --dryrun 2>&1) && [[ "$out" == *"--dryrun"* ]] && ! grep -qE "rmi|prune" "$FAKE_LOG"'
+t "commands without options refuse extras"  '! bash "$SCRIPT" backup now 2>/dev/null && [[ -z "$(list_backups)" ]] && ! bash "$SCRIPT" inventory --tvs 2>/dev/null'
+
+H='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; echo "immich 2283" > "$APPS_FILE"; df() { printf "x\nx 0 0 99999999 0 /\n"; }; '
+t "health: an alert that failed is sent later" "$H"'export FAKE_STATE_immich=exited FAKE_CURL_RC=7; health_notify >/dev/null; export FAKE_CURL_RC=0; : > "$TMP/curl.log"; health_notify >/dev/null; grep -q "immich is exited" "$TMP/curl.log" || exit 1
+                                            : > "$TMP/curl.log"; health_notify >/dev/null; [[ ! -s "$TMP/curl.log" ]]'
+I='docker() { case "$*" in "ps -a --format"*) printf "patfixit_immich\npatfixit_immich_db\npatfixit_ntfy\n" ;; *RestartCount*) echo 0 ;; *patfixit_immich_db) echo exited ;; inspect*) echo running ;; esac; }; '
+t "health sees a stopped helper container"  "$H$I"'! out=$(health_report) && [[ "$out" == *"immich_db: exited"* ]] && ! health_notify >/dev/null && grep -q "immich_db is exited" "$TMP/curl.log"'
+t "diagnose sees a stopped helper container" "$H$I"'dns_ok() { return 0; }; ! out=$(diagnose_report) && [[ "$out" == *"immich_db: exited"* ]]'
+t "scheduled health script sees helpers"    "$H"'HEALTH_CRON="$BASE/cron"; HEALTH_BIN="$BASE/hbin"; health_schedule 15 2>/dev/null; grep -q "^app_helpers ()" "$HEALTH_BIN" && grep -q "/usr/local/bin" "$HEALTH_BIN"'
+t "alert topic is not written to the log"   "$H"'notify_test 2>/dev/null; HEALTH_CRON="$BASE/cron"; HEALTH_BIN="$BASE/hbin"; health_schedule 15 2>/dev/null; grep -q "ntfy.example" "$LOG_FILE" && ! grep -q "ntfy.example/topic" "$LOG_FILE"'
+
+N='rm -f "$TMP/curl.log"; NOTIFY_URL=https://ntfy.example/topic; nightly_backup_script > "$BASE/nightly"; '
+t "nightly: a failed database dump alerts"  "$N"'mkdir -p "$BASE/b"; printf "#!/bin/sh\ncase \$1 in inspect) echo true ;; exec) exit 1 ;; esac\n" > "$BASE/b/docker"; chmod +x "$BASE/b/docker"
+                                            PATH="$BASE/b:$PATH" bash "$BASE/nightly" >/dev/null 2>&1; grep -q "database dump FAILED" "$TMP/curl.log" && [[ -n "$(list_backups)" ]]'
+t "nightly: finds docker outside cron's PATH" "$N"'grep -q "^PATH=.*/usr/local/bin.*/snap/bin" "$BASE/nightly"'
+t "nightly: stops early when space is short" "$N"'bash "$BASE/nightly" >/dev/null 2>&1; mkdir -p "$BASE/b"; printf "#!/bin/sh\nprintf \"x\\nx 0 0 50 0 /\\n\"\n" > "$BASE/b/df"; chmod +x "$BASE/b/df"; sleep 1
+                                            ! out=$(PATH="$BASE/b:$PATH" bash "$BASE/nightly" 2>&1) && [[ "$out" == *"not enough free space"* && $(list_backups | wc -l) -eq 1 ]]'
+t "two backups never run at once"           'command -v flock >/dev/null || exit 0; exec 8> "$BASE/.backup.lock"; flock 8; ! out=$(backup_now 2>&1) && [[ "$out" == *"Another backup or restore"* && -z "$(list_backups)" ]]'
+t "the lock is released after a backup"     'backup_now && sleep 1 && backup_now && [[ $(list_backups | wc -l) -eq 2 ]]'
+t "a symlinked data folder is no backup"    'mkdir "$BASE/real"; rmdir "$DATA"; ln -s "$BASE/real" "$DATA"; ! out=$(backup_now 2>&1) && [[ "$out" == *"symbolic link"* && -z "$(list_backups)" ]]'
+
+R='deploy_many ntfy >/dev/null 2>&1; echo one > $DATA/ntfy/f; backup_now >/dev/null 2>&1; echo two > $DATA/ntfy/f; b=$(list_backups); '
+t "restore stops if an app keeps running"   "$R"'docker() { case "$1" in ps) echo patfixit_ntfy ;; esac; }; ! out=$(restore_backup "$b" 2>&1) && [[ "$out" == *"still running"*patfixit_ntfy* && $(cat $DATA/ntfy/f) == two ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore stops if data can't be moved"    "$R"'mv() { [[ "$1" == "$BASE/config" ]] && return 1; command mv "$@"; }; ! out=$(restore_backup "$b" 2>&1) && [[ $(cat $DATA/ntfy/f) == two && -f "$CREDS_FILE" && -f "$APPS_FILE" ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore checks free space first"         "$R"'df() { printf "x\nx 0 0 50 0 /\n"; }; : > "$FAKE_LOG"; ! out=$(restore_backup "$b" 2>&1) && [[ "$out" == *"Not enough free space"* && $(cat $DATA/ntfy/f) == two ]] && ! grep -q "compose stop" "$FAKE_LOG"'
+t "restore creates the Docker network"      "$R"'docker() { echo "docker $*" >> "$FAKE_LOG"; [[ "$1 $2" == "network inspect" ]] && return 1; return 0; }; : > "$FAKE_LOG"; restore_backup "$b" >/dev/null 2>&1 && grep -q "network create patfixit_net" "$FAKE_LOG"'
+t "restore into another folder fixes paths" 'deploy_many ntfy duplicati it-tools >/dev/null 2>&1; echo one > $DATA/ntfy/f; backup_now >/dev/null 2>&1; b="$BACKUP/$(list_backups)"; new="$TMP/moved$$"
+                                            PATFIXIT_HOME="$new" bash -c "source \"$SCRIPT\"; ensure_layout; load_config; detect_compose; restore_backup \"$b\"" >/dev/null 2>&1
+                                            f="$new/data/ntfy/docker-compose.yml"; d="$new/data/duplicati/docker-compose.yml"
+                                            [[ $(cat "$new/data/ntfy/f") == one && $(stat -c %a "$f") == 600 ]] && grep -qF -- "- $new/data/ntfy/cache:" "$f" && grep -qF -- "- $new/backups:/backups" "$d" && grep -qF -- "- $new/data:/source:ro" "$d" && ! grep -rqF -- "- $BASE/" "$new/data"'
+
+# A certificate for "localhost" served on port 18767; the clock is moved past its end instead of making an expired one
+L='openssl req -x509 -newkey rsa:2048 -nodes -keyout "$BASE/k.pem" -out "$BASE/c.pem" -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
+   openssl s_server -accept 18767 -cert "$BASE/c.pem" -key "$BASE/k.pem" -quiet >/dev/null 2>&1 & p=$!; sleep 1; '
+t "nettest tls: expired an hour ago fails"  "$L"'date() { if [[ "$*" == +%s ]]; then echo $(( $(command date +%s) + 30 * 86400 + 3600 )); else command date "$@"; fi; }
+                                            out=$(nettest_run tls localhost 18767 2>&1); rc=$?; kill $p; [[ $rc -eq 1 && "$out" == *EXPIRED* ]]'
+t "nettest tls: self-signed isn't trusted"  "$L"'out=$(nettest_run tls localhost 18767 2>&1); rc=$?; kill $p; [[ $rc -eq 0 && "$out" == *"Not trusted"*self*signed* ]]'
+t "nettest tls: trusted and right name"     "$L"'export SSL_CERT_FILE="$BASE/c.pem"; out=$(nettest_run tls localhost 18767 2>&1); kill $p; [[ "$out" == *"Trusted"* && "$out" != *"Not trusted"* ]]'
+t "nettest tls: wrong host name is reported" "$L"'export SSL_CERT_FILE="$BASE/c.pem"; out=$(nettest_run tls 127.0.0.1 18767 2>&1); kill $p; [[ "$out" == *"Not trusted"*mismatch* ]]'
+
+t "proxmox storage flags full and offline"  'mkdir -p "$TMP/p2"; printf "#!/bin/sh\nhostname\n" > "$TMP/p2/pvesh"
+                                            printf "#!/bin/sh\nprintf \"Name Type Status Total Used Available %%%%\\nlocal dir active 100 91 9 91.20%%%%\\nnas nfs inactive 0 0 0 0.00%%%%\\nok dir active 100 20 80 20.00%%%%\\noff dir disabled 0 0 0 N/A\\n\"\n" > "$TMP/p2/pvesm"
+                                            printf "#!/bin/sh\necho \"  pve data 100.00g 88.10 12.00\"\n" > "$TMP/p2/lvs"; chmod +x "$TMP/p2/"*
+                                            out=$(PATH="$TMP/p2:$PATH" proxmox_report storage 2>&1); [[ "$out" == *"local is 91.20% full"* && "$out" == *"nas is inactive"* && "$out" == *"pve/data"*88.10* && "$out" != *"ok is"* && "$out" != *"off is"* ]]'
+
+R='source "${SCRIPT%/*}/tools/release.sh"; REPO=$BASE; ensure_layout; load_config'
+T='bash "${SCRIPT%/*}/tools/release.sh"'
+t "release: unknown name in APPS stops"     'record_app ntfy 1; export APPS="ntfy typo"; '"$T"' verify >/dev/null 2>&1; [[ $? -eq 2 ]]'
+t "release: verify with no apps isn't READY" '! out=$('"$T"' verify 2>&1) && [[ "$out" != *READY* ]]'
+t "release: a cancelled deploy is no snapshot" "$R"'; mkdir -p "$RELEASES/20260101-000000"; echo FROM_VERSION=1 > "$RELEASES/20260101-000000/meta"; mkdir "$RELEASES/20260102-000000"
+                                            [[ "$(list_snapshots)" == 20260101-000000 ]]'
+t "release: rollback keeps newer apps listed" "$R"'; record_app ntfy 1; mkdir -p $DATA/ntfy; echo old > $DATA/ntfy/docker-compose.yml; snapshot 20260101-000000 ntfy >/dev/null 2>&1
+                                            record_app dozzle 2; rollback "$RELEASES/20260101-000000" >/dev/null 2>&1; [[ "$(deployed_apps | sort | xargs)" == "dozzle ntfy" ]]'
+t "release: rollback never deletes a compose file it can't replace" "$R"'; record_app ntfy 1; mkdir -p $DATA/ntfy; echo old > $DATA/ntfy/docker-compose.yml; snapshot 20260101-000000 ntfy >/dev/null 2>&1
+                                            rm "$RELEASES"/20260101-000000/compose/ntfy/*; ! rollback "$RELEASES/20260101-000000" >/dev/null 2>&1 && [[ -f $DATA/ntfy/docker-compose.yml ]]'
+t "release: prune keeps the newest snapshots" "$R"'; for i in 1 2 3; do mkdir -p "$RELEASES/2026010$i-000000"; echo FROM_VERSION=1 > "$RELEASES/2026010$i-000000/meta"; done
+                                            docker() { case "$1" in images) printf "patfixit-rollback/ntfy:20260101-000000\npatfixit-rollback/ntfy:20260103-000000\nredis:20260101-000000\n" ;; rmi) echo "$2" >> "$BASE/rmi" ;; esac; }
+                                            prune_snapshots 2 2>/dev/null; [[ "$(list_snapshots | xargs)" == "20260103-000000 20260102-000000" && "$(cat "$BASE/rmi")" == patfixit-rollback/ntfy:20260101-000000 ]] && ! prune_snapshots 0 2>/dev/null'
+t "release: preflight wants the space a deploy needs" "$R"'; record_app ntfy 1; df() { printf "Avail\n7G\n"; }; out=$(preflight 2>&1); [[ "$out" == *"FAIL"*"Free disk"*"7GB (< ${MIN_FREE_GB}GB)"* ]]'
+t "release: HTTPS check accepts a port"     "$L$R"'; export SSL_CERT_FILE="$BASE/c.pem" HTTPS_URLS="https://localhost:18767"; curl() { return 0; }; out=$(https_checks); kill $p; [[ "$out" == *PASS*"29 days left"* || "$out" == *PASS*"30 days left"* ]]'
+
 # --- 19.9.0: port conflicts. L sets the fake listeners ("proto address:port"), OWN the container publishing them.
 P='L="tcp 0.0.0.0:1"; OWN=""; ss() { while read -r a b; do echo "$a LISTEN 0 128 $b 0.0.0.0:*"; done <<< "$L"; }
    docker() { case "$*" in "ps --filter publish="*) echo "$OWN" ;; *) command docker "$@" ;; esac; }; '
