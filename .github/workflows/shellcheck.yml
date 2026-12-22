@@ -71,12 +71,12 @@ jobs:
         run: bash tests/compose_validate.sh
 
   arm64-images:
-    # Which images have an ARM64 build? Fails when an app's "x86 only" mark is missing or out of date
+    # Does every image still have an ARM64 build? Also runs weekly, because most apps use :latest
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Compare the marks with the registries
+      - name: Ask the registries
         run: bash tests/arm64_images.sh
 
   secret-scan:
