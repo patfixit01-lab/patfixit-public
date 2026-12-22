@@ -13,6 +13,7 @@
 - **Remembered ports are checked again on every deploy.** If another program took an app's port, the app moves to the next free one and says so. Before, the deploy failed.
 - **Wazuh and RustDesk stop with a clear message when a port they need is taken.** Their main port no longer moves to another number on a new install, because agents and clients wouldn't find it. A number already in use on an existing install is kept.
 - No app is given a port that Nginx Proxy Manager, Wazuh or RustDesk needs.
+- Internal clean-up of `patfixit.sh`: repeated code replaced by small helpers, generated compose files unchanged. Health checks ask Docker for the container list once instead of once per app.
 
 ### Upgrading
 - Nothing to do. Existing apps keep their ports, data and settings; without `PROXY_BIND` in your settings file, the default applies.

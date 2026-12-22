@@ -86,6 +86,8 @@ pause() {
     read -rp "Press Enter to continue..." _ || true
 }
 
+have() { command -v "$1" >/dev/null 2>&1; }
+
 require_root() {
     [[ $EUID -eq 0 ]] || die "⛔ PatFixIt needs root. Run: sudo $0 ${*:-}"
 }
@@ -289,7 +291,7 @@ with_needed_apps() {  # with_needed_apps APP... -> the same apps, with requireme
 
 # ========================= PER-APP SETTINGS =========================
 # Extra environment variables (printed as compose map entries).
-env_line() { printf '      %s: "%s"\n' "$1" "$2"; }
+env_line() { while (( $# > 1 )); do printf '      %s: "%s"\n' "$1" "$2"; shift 2; done; }   # env_line KEY VALUE [KEY VALUE]...
 
 app_env() {
     local name=$1 port=$2
@@ -350,7 +352,15 @@ wazuh_api_password() {  # stored like other secrets; the Wz/.9 wrapper meets Waz
 
 # Volumes, commands and other service options. Every app keeps its data in
 # $DATA/<app>/ so it survives updates and is included in backups.
-vols() { echo "    volumes:"; local v; for v in "$@"; do printf '      - %s\n' "$v"; done; }
+vols() { echo "    volumes:"; printf '      - %s\n' "$@"; }
+ports() { printf '      - "%s"\n' "$@"; }
+healthcheck() {  # healthcheck TEST INTERVAL RETRIES [START_PERIOD]
+    printf '    healthcheck:\n      test: %s\n      interval: %s\n      timeout: 5s\n      retries: %s\n' "$1" "$2" "$3"
+    [[ -z "${4:-}" ]] || echo "      start_period: $4"
+}
+service() {  # service NAME IMAGE NETWORKS [CONTAINER] -> the first lines of a compose service
+    printf '  %s:\n    image: %s\n    container_name: patfixit_%s\n    restart: unless-stopped\n    networks: [%s]\n' "$1" "$2" "${4:-$1}" "$3"
+}
 
 app_opts() {
     local name=$1 d=$2
@@ -396,12 +406,7 @@ app_opts() {
         redis)        echo "    command: redis-server --appendonly yes"; vols "$d/data:/data" ;;
         mongodb)      vols "$d/data:/data/db" ;;
         nginx-proxy-manager)
-            echo "    healthcheck:"
-            echo "      test: [\"CMD\", \"/usr/bin/check-health\"]"
-            echo "      interval: 10s"
-            echo "      timeout: 5s"
-            echo "      retries: 6"
-            echo "      start_period: 60s"
+            healthcheck '["CMD", "/usr/bin/check-health"]' 10s 6 60s
             vols "$d/data:/data" "$d/letsencrypt:/etc/letsencrypt" ;;
         duplicati)    vols "$d/config:/config" "$BACKUP:/backups" "$DATA:/source:ro" ;;
     esac
@@ -453,7 +458,7 @@ ensure_layout() {
 
 detect_network() {
     SERVER_IP="${PATFIXIT_IP:-}"
-    if [[ -z "$SERVER_IP" ]] && command -v ip >/dev/null 2>&1; then
+    if [[ -z "$SERVER_IP" ]] && have ip; then
         SERVER_IP=$(ip -4 route get 1.1.1.1 2>/dev/null \
             | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
     fi
@@ -586,24 +591,15 @@ EOF
     return 0
 }
 
-refresh_nightly_script() {  # keeps an installed nightly backup script in step with this version
-    local f=/usr/local/bin/patfixit-backup
-    [[ -f "$f" && -w "$f" ]] || return 0
-    grep -qxF "BASE=\"$BASE\"" "$f" || return 0          # belongs to another PATFIXIT_HOME
-    refresh_installed_script "$f" nightly_backup_script "nightly backup script"
-}
-
-refresh_health_script() {  # same for the scheduled health check
-    local f=$HEALTH_BIN
-    [[ -f "$f" && -w "$f" ]] || return 0
-    grep -qxF "BASE=\"$BASE\"" "$f" || return 0
-    refresh_installed_script "$f" health_check_script "health check script"
-}
+# Keeps the installed cron scripts in step with this version and its settings
+refresh_nightly_script() { refresh_installed_script /usr/local/bin/patfixit-backup nightly_backup_script "nightly backup script"; }
+refresh_health_script()  { refresh_installed_script "$HEALTH_BIN" health_check_script "health check script"; }
 
 refresh_installed_script() {  # refresh_installed_script FILE GENERATOR LABEL -> rewrites FILE only if its content changed
     local f=$1 gen=$2 label=$3
-    if ! "$gen" > "$f.new"; then rm -f "$f.new"; return 0; fi
-    if cmp -s "$f" "$f.new"; then rm -f "$f.new"; return 0; fi
+    [[ -f "$f" && -w "$f" ]] || return 0
+    grep -qxF "BASE=\"$BASE\"" "$f" || return 0          # belongs to another PATFIXIT_HOME
+    if ! "$gen" > "$f.new" || cmp -s "$f" "$f.new"; then rm -f "$f.new"; return 0; fi
     # 700: the script can hold NOTIFY_TOKEN, and only root's cron runs it
     if chmod 700 "$f.new" && mv "$f.new" "$f"; then log "🔄 Updated the $label ($VERSION, current settings)"
     else rm -f "$f.new"; fi
@@ -613,7 +609,7 @@ refresh_installed_script() {  # refresh_installed_script FILE GENERATOR LABEL ->
 detect_pkg_manager() {
     local pm
     for pm in apt-get dnf yum pacman apk zypper; do
-        command -v "$pm" >/dev/null 2>&1 && { echo "$pm"; return; }
+        have "$pm" && { echo "$pm"; return; }
     done
     echo none
 }
@@ -633,7 +629,7 @@ pkg_install() {
 bootstrap_os() {
     local missing=() cmd
     for cmd in curl openssl tar whiptail ip ss; do
-        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+        have "$cmd" || missing+=("$cmd")
     done
     [[ ${#missing[@]} -eq 0 ]] && return 0
 
@@ -651,8 +647,7 @@ bootstrap_os() {
 
 check_prerequisites() {  # check_prerequisites [menu] -> the menu still opens on a full disk, so you can clean up
     local avail_gb mem_mb
-    avail_gb=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')
-    avail_gb=${avail_gb:-0}
+    avail_gb=$(free_gb); avail_gb=${avail_gb:-0}
     if (( avail_gb < 10 )) && [[ "${1:-}" == "menu" ]]; then
         warn "⚠️ Only ${avail_gb}GB free on $BASE — free up space before deploying (Maintenance → Clean up Docker)"
     elif (( avail_gb < 10 )); then
@@ -675,7 +670,7 @@ check_prerequisites() {  # check_prerequisites [menu] -> the menu still opens on
 detect_compose() {
     if docker compose version >/dev/null 2>&1; then
         COMPOSE=(docker compose)
-    elif command -v docker-compose >/dev/null 2>&1; then
+    elif have docker-compose; then
         COMPOSE=(docker-compose)
     else
         return 1
@@ -705,7 +700,7 @@ install_compose_plugin() {
 }
 
 install_docker() {
-    if command -v docker >/dev/null 2>&1; then
+    if have docker; then
         log "✅ Docker $(docker --version | awk '{print $3}' | tr -d ',') found"
     else
         log "📦 Installing Docker..."
@@ -798,12 +793,15 @@ apply_docker_store() {  # new hosts only: Docker 29's containerd store keeps a c
 # Moves a host that already has apps from Docker 29's containerd image store to the classic one.
 # Switching only HIDES the old images and containers, so until `migrate-store --cleanup` runs,
 # switching back brings everything back as it was.
-have_jq() { command -v jq >/dev/null 2>&1; }
+have_jq() { have jq; }
+
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 {print $4}'; }   # empty if unknown
+mem_free_mb() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null; }
 
 free_gb_at() {  # free_gb_at PATH -> whole GB free on the filesystem holding PATH (or its nearest existing parent)
-    local p=$1
+    local p=$1 kb
     while [[ ! -e "$p" && "$p" != / ]]; do p=$(dirname "$p"); done
-    df -Pk "$p" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'
+    kb=$(free_kb "$p"); [[ -z "$kb" ]] || echo $((kb / 1048576))
 }
 
 store_sizes_kb() {  # -> "UNPACKED_KB COMPRESSED_KB" of Docker's containerd image store
@@ -963,7 +961,7 @@ migrate_cleanup() {  # deletes the old containerd copies after migrate_store. Fr
     local imgs=() snaps=() left before unpacked compressed pass n
     [[ -f "$CFG/store-migrated" ]] || { error "❌ No finished migrate-store on record here ($CFG/store-migrated). Nothing was changed."; return 1; }
     [[ "$(docker_store_type)" == classic ]] || { error "❌ Docker isn't on the classic image store, so the old copies are in use. Nothing was changed."; return 1; }
-    command -v ctr >/dev/null 2>&1 || { error "❌ ctr (part of containerd) isn't installed. Nothing was changed."; return 1; }
+    have ctr || { error "❌ ctr (part of containerd) isn't installed. Nothing was changed."; return 1; }
     mapfile -t imgs < <(ctr -n moby images ls -q 2>/dev/null)
     read -r unpacked compressed < <(store_sizes_kb)
     info "Old containerd image store: ${#imgs[@]} image(s), about $(( (unpacked + compressed) / 1048576 ))GB"
@@ -991,7 +989,7 @@ migrate_cleanup() {  # deletes the old containerd copies after migrate_store. Fr
 
 apply_journal_cap() {  # cap the systemd journal; a crash-looping app can grow it by GBs
     [[ -n "$JOURNAL_MAX" ]] || return 0
-    command -v systemctl >/dev/null 2>&1 || return 0
+    have systemctl || return 0
     local want
     want=$(printf '# Written by PatFixIt from JOURNAL_MAX in %s. Delete this file to undo.\n[Journal]\nSystemMaxUse=%s' "$ENV_FILE" "$JOURNAL_MAX")
     [[ -f "$JOURNALD_DROPIN" && "$(cat "$JOURNALD_DROPIN" 2>/dev/null)" == "$want" ]] && return 0
@@ -1003,7 +1001,7 @@ apply_journal_cap() {  # cap the systemd journal; a crash-looping app can grow i
 }
 
 need_docker() {
-    command -v docker >/dev/null 2>&1 || die "Docker isn't installed yet. Run: sudo $0 install"
+    have docker || die "Docker isn't installed yet. Run: sudo $0 install"
     docker info >/dev/null 2>&1 || die "❌ Docker is installed but its daemon isn't reachable (try: sudo systemctl start docker)"
     detect_compose || die "Docker Compose not found. Run: sudo $0 install"
 }
@@ -1131,79 +1129,49 @@ app_port_of() { awk -v n="$1" '$1 == n {print $2; exit}' "$APPS_FILE"; }
 
 # ========================= DEPLOY =========================
 service_limits() {  # memory limit and log rotation, the same for every service
-    echo "    deploy:"
-    echo "      resources:"
-    echo "        limits:"
-    echo "          memory: $MEM_LIMIT"
-    echo "    logging:"
-    echo "      driver: json-file"
-    echo "      options:"
-    echo "        max-size: \"10m\""
-    echo "        max-file: \"3\""
+    cat <<EOF
+    deploy:
+      resources:
+        limits:
+          memory: $MEM_LIMIT
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+EOF
 }
 
 immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Postgres, as in Immich's own compose file
     local bind=$1 port=$2 d=$3 pw
     pw=$(get_secret IMMICH_DB_PASSWORD 16)   # hex only, as Immich requires
-    echo "  immich:"
-    echo "    image: ${APP_IMAGE[immich]}"
-    echo "    container_name: patfixit_immich"
-    echo "    restart: unless-stopped"
-    echo "    networks: [$NETWORK, immich_internal]"
-    echo "    ports:"
-    echo "      - \"$bind:$port:2283\""
+    service immich "${APP_IMAGE[immich]}" "$NETWORK, immich_internal"
+    echo "    ports:"; ports "$bind:$port:2283"
     echo "    environment:"
-    env_line TZ "$TZ"
-    env_line DB_HOSTNAME "immich-db"
-    env_line DB_USERNAME "postgres"
-    env_line DB_PASSWORD "$pw"
-    env_line DB_DATABASE_NAME "immich"
-    env_line REDIS_HOSTNAME "immich-redis"
-    env_line IMMICH_MACHINE_LEARNING_URL "http://immich-ml:3003"
+    env_line TZ "$TZ" DB_HOSTNAME immich-db DB_USERNAME postgres DB_PASSWORD "$pw" DB_DATABASE_NAME immich \
+        REDIS_HOSTNAME immich-redis IMMICH_MACHINE_LEARNING_URL "http://immich-ml:3003"
     vols "$d/library:/data" "/etc/localtime:/etc/localtime:ro"
     # "started" is not "ready": without these conditions Immich races Postgres on a cold start and crashes once
-    echo "    depends_on:"
-    echo "      immich-db:"
-    echo "        condition: service_healthy"
-    echo "      immich-redis:"
-    echo "        condition: service_healthy"
+    cat <<EOF
+    depends_on:
+      immich-db:
+        condition: service_healthy
+      immich-redis:
+        condition: service_healthy
+EOF
     service_limits
-    echo "  immich-ml:"
-    echo "    image: $IMMICH_ML_IMAGE"
-    echo "    container_name: patfixit_immich_ml"
-    echo "    restart: unless-stopped"
-    echo "    networks: [immich_internal]"
-    echo "    environment:"
-    env_line TZ "$TZ"
+    service immich-ml "$IMMICH_ML_IMAGE" immich_internal immich_ml
+    echo "    environment:"; env_line TZ "$TZ"
     vols "$d/model-cache:/cache"
     service_limits
-    echo "  immich-redis:"
-    echo "    image: $IMMICH_REDIS_IMAGE"
-    echo "    container_name: patfixit_immich_redis"
-    echo "    restart: unless-stopped"
-    echo "    networks: [immich_internal]"
-    echo "    healthcheck:"
-    echo "      test: redis-cli ping | grep -q PONG || exit 1"
-    echo "      interval: 5s"
-    echo "      timeout: 5s"
-    echo "      retries: 30"
+    service immich-redis "$IMMICH_REDIS_IMAGE" immich_internal immich_redis
+    healthcheck "redis-cli ping | grep -q PONG || exit 1" 5s 30
     service_limits
-    echo "  immich-db:"
-    echo "    image: $IMMICH_DB_IMAGE"
-    echo "    container_name: patfixit_immich_db"
-    echo "    restart: unless-stopped"
-    echo "    networks: [immich_internal]"
+    service immich-db "$IMMICH_DB_IMAGE" immich_internal immich_db
     echo "    shm_size: 128mb"
-    echo "    healthcheck:"
-    echo "      test: pg_isready --username=postgres --dbname=immich || exit 1"
-    echo "      interval: 5s"
-    echo "      timeout: 5s"
-    echo "      retries: 60"
+    healthcheck "pg_isready --username=postgres --dbname=immich || exit 1" 5s 60
     echo "    environment:"
-    env_line POSTGRES_PASSWORD "$pw"
-    env_line POSTGRES_USER "postgres"
-    env_line POSTGRES_DB "immich"
-    env_line POSTGRES_INITDB_ARGS "--data-checksums"
+    env_line POSTGRES_PASSWORD "$pw" POSTGRES_USER postgres POSTGRES_DB immich POSTGRES_INITDB_ARGS "--data-checksums"
     vols "$d/postgres:/var/lib/postgresql/data"
     service_limits
 }
@@ -1211,54 +1179,31 @@ immich_services() {  # immich_services BIND PORT DIR -> server + ML + Redis + Po
 guacamole_services() {  # guacamole_services BIND PORT DIR -> web app + guacd + Postgres
     local bind=$1 port=$2 d=$3 pw
     pw=$(get_secret GUACAMOLE_DB_PASSWORD 16)
-    echo "  guacamole:"
-    echo "    image: ${APP_IMAGE[guacamole]}"
-    echo "    container_name: patfixit_guacamole"
-    echo "    restart: unless-stopped"
-    echo "    networks: [$NETWORK, guacamole_internal]"
-    echo "    ports:"
-    echo "      - \"$bind:$port:8080\""
+    service guacamole "${APP_IMAGE[guacamole]}" "$NETWORK, guacamole_internal"
+    echo "    ports:"; ports "$bind:$port:8080"
     echo "    environment:"
-    env_line TZ "$TZ"
-    env_line WEBAPP_CONTEXT "ROOT"   # serve at / instead of /guacamole
-    env_line GUACD_HOSTNAME "guacamole-guacd"
-    env_line POSTGRESQL_HOSTNAME "guacamole-db"
-    env_line POSTGRESQL_DATABASE "guacamole"
-    env_line POSTGRESQL_USERNAME "guacamole"
-    env_line POSTGRESQL_PASSWORD "$pw"
-    # Behind a proxy, block the visitor who guesses passwords instead of the proxy (that would lock everyone out)
-    env_line REMOTE_IP_VALVE_ENABLED "true"
-    echo "    depends_on:"
-    echo "      guacamole-db:"
-    echo "        condition: service_healthy"
-    echo "      guacamole-guacd:"
-    echo "        condition: service_started"
+    # WEBAPP_CONTEXT ROOT: serve at / instead of /guacamole. REMOTE_IP_VALVE: behind a proxy, block the visitor
+    # who guesses passwords instead of the proxy (that would lock everyone out)
+    env_line TZ "$TZ" WEBAPP_CONTEXT ROOT GUACD_HOSTNAME guacamole-guacd POSTGRESQL_HOSTNAME guacamole-db \
+        POSTGRESQL_DATABASE guacamole POSTGRESQL_USERNAME guacamole POSTGRESQL_PASSWORD "$pw" REMOTE_IP_VALVE_ENABLED true
+    cat <<EOF
+    depends_on:
+      guacamole-db:
+        condition: service_healthy
+      guacamole-guacd:
+        condition: service_started
+EOF
     service_limits
     # guacd has no login of its own, so only the web app can reach it
-    echo "  guacamole-guacd:"
-    echo "    image: $GUACD_IMAGE"
-    echo "    container_name: patfixit_guacamole_guacd"
-    echo "    restart: unless-stopped"
-    echo "    networks: [guacamole_internal]"
-    echo "    environment:"
-    env_line TZ "$TZ"
+    service guacamole-guacd "$GUACD_IMAGE" guacamole_internal guacamole_guacd
+    echo "    environment:"; env_line TZ "$TZ"
     service_limits
-    echo "  guacamole-db:"
-    echo "    image: $GUACAMOLE_DB_IMAGE"
-    echo "    container_name: patfixit_guacamole_db"
-    echo "    restart: unless-stopped"
-    echo "    networks: [guacamole_internal]"
-    echo "    healthcheck:"
+    service guacamole-db "$GUACAMOLE_DB_IMAGE" guacamole_internal guacamole_db
     # Over TCP, which Postgres opens only after its first-time setup, and with a real table:
     # a setup that broke halfway must not count as healthy
-    echo "      test: psql -h 127.0.0.1 -U guacamole -d guacamole -tAc 'SELECT count(*) FROM guacamole_user' || exit 1"
-    echo "      interval: 5s"
-    echo "      timeout: 5s"
-    echo "      retries: 60"
+    healthcheck "psql -h 127.0.0.1 -U guacamole -d guacamole -tAc 'SELECT count(*) FROM guacamole_user' || exit 1" 5s 60
     echo "    environment:"
-    env_line POSTGRES_PASSWORD "$pw"
-    env_line POSTGRES_USER "guacamole"
-    env_line POSTGRES_DB "guacamole"
+    env_line POSTGRES_PASSWORD "$pw" POSTGRES_USER guacamole POSTGRES_DB guacamole
     vols "$d/postgres:/var/lib/postgresql/data" "$d/initdb:/docker-entrypoint-initdb.d:ro"
     service_limits
 }
@@ -1318,48 +1263,27 @@ write_compose() {
             echo "# Generated by PatFixIt $VERSION — redeploying the app overwrites this file."
             echo "# Your own changes go in docker-compose.override.yml next to it; Compose merges it in."
             echo "services:"
-            if [[ "$name" == immich ]]; then
-                immich_services "$bind" "$port" "$dir"
-            elif [[ "$name" == guacamole ]]; then
-                guacamole_services "$bind" "$port" "$dir"
-            else
-                echo "  $name:"
-                echo "    image: $image"
-                echo "    container_name: patfixit_$name"
-                echo "    restart: unless-stopped"
-                echo "    networks: [$NETWORK]"
-                if [[ "$port" != "-" ]]; then
-                    echo "    ports:"
-                    echo "      - \"$bind:$port:$internal\""
-                    # RustDesk clients also need the NAT-test and websocket ports
-                    if [[ "$name" == "wazuh" ]]; then
-                        echo "      - \"$bind:1514:1514\""
-                        echo "      - \"$ADMIN_BIND:$WAZUH_API_PORT:55000\""
+            case "$name" in
+                immich)    immich_services "$bind" "$port" "$dir" ;;
+                guacamole) guacamole_services "$bind" "$port" "$dir" ;;
+                *)
+                    service "$name" "$image" "$NETWORK"
+                    if [[ "$port" != "-" ]]; then
+                        echo "    ports:"; ports "$bind:$port:$internal"
+                        case "$name" in
+                            wazuh)    ports "$bind:1514:1514" "$ADMIN_BIND:$WAZUH_API_PORT:55000" ;;
+                            nginx-proxy-manager) ports "$PROXY_BIND:80:80" "$PROXY_BIND:443:443" ;;
+                            rustdesk) ports "$bind:21115:21115" "$bind:21116:21116/udp" "$bind:21118:21118" ;;   # NAT test and websocket
+                        esac
                     fi
-                    if [[ "$name" == "nginx-proxy-manager" ]]; then
-                        echo "      - \"$PROXY_BIND:80:80\""
-                        echo "      - \"$PROXY_BIND:443:443\""
-                    fi
-                    if [[ "$name" == "rustdesk" ]]; then
-                        echo "      - \"$bind:21115:21115\""
-                        echo "      - \"$bind:21116:21116/udp\""
-                        echo "      - \"$bind:21118:21118\""
-                    fi
-                fi
-                echo "    environment:"
-                env_line TZ "$TZ"
-                env_line PUID "$PUID"
-                env_line PGID "$PGID"
-                app_env "$name" "$port"
-                app_opts "$name" "$dir"
-                service_limits
-            fi
-            echo ""
-            echo "networks:"
-            echo "  $NETWORK:"
-            echo "    external: true"
-            if [[ "$name" == immich ]]; then echo "  immich_internal: {}"; fi
-            if [[ "$name" == guacamole ]]; then echo "  guacamole_internal: {}"; fi
+                    echo "    environment:"
+                    env_line TZ "$TZ" PUID "$PUID" PGID "$PGID"
+                    app_env "$name" "$port"
+                    app_opts "$name" "$dir"
+                    service_limits ;;
+            esac
+            printf '\nnetworks:\n  %s:\n    external: true\n' "$NETWORK"
+            case "$name" in immich|guacamole) echo "  ${name}_internal: {}" ;; esac
         } > "$dir/docker-compose.yml"
     )
 }
@@ -1375,8 +1299,20 @@ app_state() {  # app_state NAME -> running, unhealthy, restarting, exited, missi
     esac
 }
 
-app_helpers() {  # app_helpers NAME -> the app's other containers without the prefix, e.g. immich_db (app_state takes these too)
-    docker ps -a --format '{{.Names}}' 2>/dev/null | sed -n "s/^patfixit_\\($1_.*\\)/\\1/p" | sort
+container_names() { docker ps -a --format '{{.Names}}' 2>/dev/null; }
+
+app_helpers() {  # app_helpers NAME LIST -> the app's other containers in LIST (from container_names), without the prefix, e.g. immich_db
+    sed -n "s/^patfixit_\($1_.*\)/\1/p" <<< "$2" | sort
+}
+
+down_containers() {  # -> "NAME STATE" for each deployed app, and each of its helper containers, that isn't up
+    local name c state all; all=$(container_names)
+    for name in $(deployed_apps); do
+        for c in "$name" $(app_helpers "$name" "$all"); do
+            state=$(app_state "$c")
+            case "$state" in running|starting) ;; *) echo "$c $state" ;; esac
+        done
+    done
 }
 
 # Menus only use emoji that whiptail measures correctly; newer ones push the box border out of line
@@ -1407,6 +1343,8 @@ keep_edited_compose() {  # keep_edited_compose OLD NEW -> saves OLD if redeployi
     warn "⚠️ The compose file changed. Previous version, with any edits of yours: $saved"
     warn "   Put your own changes in $(dirname "$new")/docker-compose.override.yml — redeploys never touch it."
 }
+
+show_crash_log() { docker logs --tail 15 "patfixit_$1" 2>&1 | sed 's/^/    /' | log_lines; }
 
 app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, shown right after the deploy
     case "$1" in
@@ -1469,7 +1407,7 @@ deploy_app() {
         record_app "$name" "$port"
         if ! stays_up "$name"; then
             error "❌ $name started but keeps crashing. Its last log lines:"
-            docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' | log_lines
+            show_crash_log "$name"
             return 1
         fi
         log "✅ $name → $(app_url "$name" "$port")"
@@ -1481,7 +1419,7 @@ deploy_app() {
 }
 
 free_gb() {  # free_gb -> whole GB free on $BASE (empty if unknown)
-    df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'
+    local kb; kb=$(free_kb "$BASE"); [[ -z "$kb" ]] || echo $((kb / 1048576))
 }
 
 deploy_free_gb() {  # -> "GB PATH": the fuller of $BASE and Docker's image store, where a deploy writes ("" if unknown)
@@ -1659,7 +1597,7 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
         log "✅ $name updated"; return 0
     fi
     error "❌ $name failed after the update. Its last log lines:"
-    docker logs --tail 15 "patfixit_$name" 2>&1 | sed 's/^/    /' | log_lines
+    show_crash_log "$name"
     (( ${#saved[@]} > 0 )) || { error "   $name had no containers before the update, so there's nothing to roll back to"; return 2; }
     rollback_app_images "$name" "${saved[@]}"
 }
@@ -1794,7 +1732,7 @@ verify_backup() {  # verify_backup [FILE] [--full] -> newest backup by default; 
 
     if [[ "$full" == true && $rc -eq 0 ]]; then
         local need free
-        need=$(( $(stat -c %s "$file") * 3 / 1024 )); free=$(df -Pk "$BACKUP" | awk 'NR==2 {print $4}')
+        need=$(( $(stat -c %s "$file") * 3 / 1024 )); free=$(free_kb "$BACKUP"); free=${free:-0}
         if (( free < need )); then
             error "❌ Not enough space for a test restore in $BACKUP: ~$((need / 1048576 + 1))GB needed, $((free / 1048576))GB free"
             rm -rf "${tmp:?}"; rm -f "$listing"; return 1
@@ -1849,7 +1787,7 @@ dump_databases() {  # dump_databases DATA_DIR -> 1 if any running database faile
 backup_space_ok() {  # enough free space in $BACKUP for an uncompressed copy of data+config+secrets?
     local need avail
     need=$(du -sk "$BASE/data" "$BASE/config" "$BASE/secrets" 2>/dev/null | awk '{s += $1} END {print s + 0}')
-    avail=$(df -Pk "$BACKUP" 2>/dev/null | awk 'NR == 2 {print $4}')
+    avail=$(free_kb "$BACKUP")
     [[ "$avail" =~ ^[0-9]+$ ]] || return 0   # can't tell: don't block the backup
     if (( avail < need + 102400 )); then
         error "❌ Not enough free space in $BACKUP: need about $((need / 1024)) MiB (+100 MiB spare), have $((avail / 1024)) MiB. Nothing was written."
@@ -1868,7 +1806,7 @@ copy_backup_offsite() {  # copy_backup_offsite ARCHIVE -> copy + sidecars to $BA
     fi
     [[ ! -e "$dest/$base" ]] || { error "❌ $dest/$base already exists — refusing to overwrite it"; return 1; }
     need=$(( $(stat -c %s "$src") / 1024 + 1024 ))
-    avail=$(df -Pk "$dest" 2>/dev/null | awk 'NR == 2 {print $4}')
+    avail=$(free_kb "$dest")
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need )); then
         error "❌ Not enough free space in $dest for the copy"; return 1
     fi
@@ -1976,14 +1914,14 @@ $(declare -f write_backup_sidecars)
 $(declare -f remove_backup_files)
 BACKUP_COPY_DIR=$(printf '%q' "$BACKUP_COPY_DIR")
 log() { echo "\$(date '+%F %T') \$*"; }; warn() { log "\$@"; }; error() { log "\$@"; }
-$(declare -f copy_backup_offsite)
+$(declare -f free_kb copy_backup_offsite)
 if command -v flock >/dev/null 2>&1; then
     exec 9> "\$BASE/.backup.lock"
     flock -w 3600 9 || fail "another backup or restore was still running after an hour"
 fi
 # About as much room as the newest backup took; a full disk would stop the databases too
 last=\$(find "\$BACKUP" -maxdepth 1 -name 'patfixit_*.tar.gz' -printf '%T@ %s\n' | sort -rn | awk 'NR == 1 {print int(\$2 / 1024)}')
-avail=\$(df -Pk "\$BACKUP" 2>/dev/null | awk 'NR == 2 {print \$4}')
+avail=\$(free_kb "\$BACKUP")
 if [[ -n "\$last" && "\$avail" =~ ^[0-9]+\$ ]] && (( avail < last + last / 10 + 1024 )); then
     fail "not enough free space in \$BACKUP: \$((avail / 1024)) MiB free, the newest backup is \$((last / 1024)) MiB"
 fi
@@ -2012,7 +1950,7 @@ setup_automated_backups() {
     # /etc/cron.d is idempotent — re-running this never adds duplicate jobs
     echo "0 2 * * * root /usr/local/bin/patfixit-backup >> $LOG_DIR/backup.log 2>&1" > /etc/cron.d/patfixit
     chmod 644 /etc/cron.d/patfixit
-    command -v crontab >/dev/null 2>&1 || warn "⚠️ cron doesn't seem to be installed — install it so the nightly job runs"
+    have crontab || warn "⚠️ cron doesn't seem to be installed — install it so the nightly job runs"
 
     log "✅ Nightly backup at 02:00 (keeps $KEEP_BACKUPS). Log: $LOG_DIR/backup.log"
     deploy_app duplicati || true
@@ -2054,7 +1992,7 @@ restore_run() {
 
     # The current data stays next to the restored data, so both have to fit
     need=$(tar --numeric-owner -tvzf "$file" 2>/dev/null | awk '{s += $3} END {printf "%d", s / 1024}')
-    avail=$(df -Pk "$BASE" 2>/dev/null | awk 'NR == 2 {print $4}')
+    avail=$(free_kb "$BASE")
     if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need + 102400 )); then
         error "❌ Not enough free space in $BASE: the backup unpacks to $((need / 1024)) MiB (+100 MiB spare), $((avail / 1024)) MiB free. Nothing was changed."
         return 1
@@ -2233,15 +2171,10 @@ notify_target() {  # NOTIFY_URL without its last part: on ntfy.sh, whoever knows
     echo "${NOTIFY_URL%/*}/…"
 }
 
-health_problems() {  # one line per problem (app not running, disk low). Lines stay the same while nothing changes
-    local name c state disk
-    for name in $(deployed_apps); do
-        for c in "$name" $(app_helpers "$name"); do
-            state=$(app_state "$c")
-            case "$state" in running|starting) ;; *) echo "$c is $state" ;; esac
-        done
-    done
-    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')
+health_problems() {  # one line per problem (container not running, disk low). Lines stay the same while nothing changes
+    local disk
+    down_containers | sed 's/ / is /'
+    disk=$(free_gb)
     (( ${disk:-0} > 10 )) || echo "disk: 10GB or less free in $BASE"
 }
 
@@ -2275,7 +2208,7 @@ CFG="$CFG"
 APPS_FILE="$APPS_FILE"
 NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
 NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
-$(declare -f deployed_apps app_state app_helpers notify health_problems health_notify)
+$(declare -f deployed_apps app_state container_names app_helpers down_containers free_kb free_gb notify health_problems health_notify)
 health_notify
 EOF
 }
@@ -2292,7 +2225,7 @@ health_schedule() {  # health_schedule MINUTES|off
     chmod 700 "$bin"   # can hold NOTIFY_TOKEN
     echo "$spec root $bin >> $LOG_DIR/health.log 2>&1" > "$cron"
     chmod 644 "$cron"
-    command -v crontab >/dev/null 2>&1 || warn "⚠️ cron doesn't seem to be installed — install it so the checks run"
+    have crontab || warn "⚠️ cron doesn't seem to be installed — install it so the checks run"
     log "✅ Health check every $every minutes. Changes are logged in $LOG_DIR/health.log"
     if [[ -n "$NOTIFY_URL" ]]; then log "   Alerts go to $(notify_target) (try: sudo $0 notify-test)"
     else warn "⚠️ NOTIFY_URL is empty in $ENV_FILE, so problems are only logged, not pushed"; fi
@@ -2305,17 +2238,13 @@ notify_test() {
 }
 
 health_report() {  # returns 1 if an app is down or the disk is nearly full (useful for monitoring)
-    local name h state total=0 bad=() bad_helpers=() disk mem rc=0
-    for name in $(deployed_apps); do
-        total=$((total + 1)); state=$(app_state "$name")
-        case "$state" in running|starting) ;; *) bad+=("$name: $state") ;; esac
-        for h in $(app_helpers "$name"); do
-            state=$(app_state "$h")
-            case "$state" in running|starting) ;; *) bad_helpers+=("$h: $state") ;; esac
-        done
-    done
-    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'); disk=${disk:-0}
-    mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    local name state total bad=() bad_helpers=() disk mem rc=0
+    total=$(deployed_apps | wc -l)
+    while read -r name state; do   # only helper containers have a "_" in their name
+        if [[ "$name" == *_* ]]; then bad_helpers+=("$name: $state"); else bad+=("$name: $state"); fi
+    done < <(down_containers)
+    disk=$(free_gb); disk=${disk:-0}
+    mem=$(mem_free_mb); mem=${mem:-0}
     echo "=== Health check — $(date '+%F %T') ==="
     echo
     if (( total == 0 )); then echo "ℹ️ Apps: none deployed yet"
@@ -2360,12 +2289,12 @@ diag_fail() { printf '  ❌ %s\n' "$1"; DIAG_FAIL=$((DIAG_FAIL + 1)); }
 dns_ok() { timeout 5 getent hosts registry-1.docker.io >/dev/null 2>&1; }
 
 diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS, backups, permissions. Exit 1 if anything FAILs
-    local name h state restarts disk mem newest sum mode
+    local name h state all restarts disk mem newest sum mode
     DIAG_PASS=0; DIAG_WARN=0; DIAG_FAIL=0
     echo "=== PatFixIt $VERSION diagnostics — $(hostname) — $(date '+%F %T') (read-only) ==="
     echo
     echo "Docker"
-    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if have docker && docker info >/dev/null 2>&1; then
         diag_ok "Docker daemon is reachable"
         if detect_compose; then diag_ok "Compose: ${COMPOSE[*]}"; else diag_fail "Docker Compose not found (run: sudo $0 install)"; fi
         if docker network inspect "$NETWORK" >/dev/null 2>&1; then diag_ok "Network $NETWORK exists"
@@ -2373,6 +2302,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
         echo
         echo "Apps"
         if [[ -z "$(deployed_apps)" ]]; then echo "  ℹ️ none deployed yet"; fi
+        all=$(container_names)
         for name in $(deployed_apps); do
             state=$(app_state "$name")
             restarts=$(docker inspect -f '{{.RestartCount}}' "patfixit_$name" 2>/dev/null || echo 0)
@@ -2386,7 +2316,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
                 unhealthy) diag_fail "$name: unhealthy (see: $0 logs $name)" ;;
                 *)         diag_fail "$name: $state (see: $0 logs $name)" ;;
             esac
-            for h in $(app_helpers "$name"); do
+            for h in $(app_helpers "$name" "$all"); do
                 state=$(app_state "$h")
                 case "$state" in
                     running)  ;;
@@ -2401,7 +2331,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
     fi
     echo
     echo "Host"
-    disk=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'); disk=${disk:-0}
+    disk=$(free_gb); disk=${disk:-0}
     if (( disk < 2 )); then diag_fail "Disk: only ${disk}GB free in $BASE"
     elif (( disk <= 10 )); then diag_warn "Disk: only ${disk}GB free in $BASE"
     else diag_ok "Disk: ${disk}GB free"; fi
@@ -2409,7 +2339,7 @@ diagnose_report() {  # read-only: Docker, apps, restart loops, disk, memory, DNS
         local content; content=$(du -sh /var/lib/containerd/io.containerd.content.v1.content 2>/dev/null | cut -f1)
         diag_warn "Docker's containerd image store keeps an extra compressed copy of every image (${content:-size unknown}). To move: sudo $0 migrate-store"
     fi
-    mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null); mem=${mem:-0}
+    mem=$(mem_free_mb); mem=${mem:-0}
     if (( mem > 1024 )); then diag_ok "Memory: ${mem}MB available"; else diag_warn "Memory: only ${mem}MB available"; fi
     if dns_ok; then diag_ok "DNS resolves registry-1.docker.io"; else diag_warn "DNS lookup of registry-1.docker.io failed (image pulls will fail)"; fi
     echo
@@ -2854,10 +2784,7 @@ APPS THAT NEED EXTRA SETUP
 EOF
 }
 
-# ========================= CLI =========================
 # ========================= HOST & NETWORK DIAGNOSTICS (read-only) =========================
-have() { command -v "$1" >/dev/null 2>&1; }
-
 sysinfo_line() { printf '  %-12s %s\n' "$1" "$2"; }
 
 sysinfo_report() {  # read-only host overview; every optional tool is checked first
@@ -3014,34 +2941,33 @@ nettest_run() {  # nettest_run dns HOST | tcp HOST PORT | http URL | tls HOST [P
     esac
 }
 
-unused_report() {  # read-only: dangling images, unused volumes and networks, disk usage. Deletes nothing.
-    local line id name n any
-    echo "${BOLD}Dangling images${NC} (untagged; 'cleanup' handles unused images)"
-    any=false
-    while IFS= read -r line; do [[ -n "$line" ]] && { echo "  $line"; any=true; }; done \
-        < <(docker images -f dangling=true --format '{{.ID}}  {{.Size}}' 2>/dev/null)
-    [[ $any == true ]] || echo "  none"
-    echo "${BOLD}Unused volumes${NC} (no container uses them; may hold data — never removed automatically)"
-    any=false
-    while IFS= read -r line; do [[ -n "$line" ]] && { echo "  $line"; any=true; }; done \
-        < <(docker volume ls -q -f dangling=true 2>/dev/null)
-    [[ $any == true ]] || echo "  none"
-    echo "${BOLD}Unused networks${NC}"
-    any=false
+or_none() {  # or_none -> stdin indented, or "none" if it is empty
+    local out; out=$(cat)
+    if [[ -n "$out" ]]; then printf '  %s\n' "${out//$'\n'/$'\n'  }"; else echo "  none"; fi
+}
+
+unused_networks() {
+    local id name
     while read -r id name; do
-        [[ -n "$id" ]] || continue
-        case "$name" in bridge|host|none|"$NETWORK") continue ;; esac
-        n=$(docker network inspect -f '{{len .Containers}}' "$id" 2>/dev/null) || continue
-        [[ "$n" == 0 ]] && { echo "  $name"; any=true; }
+        case "$name" in ""|bridge|host|none|"$NETWORK") continue ;; esac
+        [[ "$(docker network inspect -f '{{len .Containers}}' "$id" 2>/dev/null)" == 0 ]] && echo "$name"
     done < <(docker network ls --format '{{.ID}} {{.Name}}' 2>/dev/null)
-    [[ $any == true ]] || echo "  none"
+}
+
+unused_report() {  # read-only: dangling images, unused volumes and networks, disk usage. Deletes nothing.
+    echo "${BOLD}Dangling images${NC} (untagged; 'cleanup' handles unused images)"
+    docker images -f dangling=true --format '{{.ID}}  {{.Size}}' 2>/dev/null | or_none
+    echo "${BOLD}Unused volumes${NC} (no container uses them; may hold data — never removed automatically)"
+    docker volume ls -q -f dangling=true 2>/dev/null | or_none
+    echo "${BOLD}Unused networks${NC}"
+    unused_networks | or_none
     echo "${BOLD}Docker disk usage${NC}"
     docker system df 2>/dev/null | sed 's/^/  /'
     info "Nothing was deleted. Review the lists, then remove items yourself (docker volume rm / docker network rm)."
     return 0
 }
 
-
+# ========================= CLI =========================
 usage() {
     cat <<EOF
 PatFixIt $VERSION — self-hosted homelab manager
