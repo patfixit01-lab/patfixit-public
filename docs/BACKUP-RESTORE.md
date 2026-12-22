@@ -45,13 +45,80 @@ After every backup (manual and nightly) PatFixIt copies the archive, its `.sha25
 - An existing file is never overwritten; the copy fails instead.
 - A missing, unwritable or full destination fails the run with a non-zero exit code. The local backup is kept.
 - If the destination is not a mount point you get a warning: an unmounted share would otherwise fill the local disk.
-- PatFixIt never deletes anything in `BACKUP_COPY_DIR`; prune it yourself.
-- The nightly script is generated. Since 19.8.0 PatFixIt rewrites it the next time it runs whenever its settings changed (`KEEP_BACKUPS`, `BACKUP_COPY_DIR`, `NOTIFY_URL`, `NOTIFY_TOKEN`), so there's no need to set it up again. It is `chmod 700` because it can hold `NOTIFY_TOKEN`.
+- PatFixIt deletes nothing in `BACKUP_COPY_DIR` unless you set `BACKUP_COPY_KEEP` ([below](#delete-old-copies-optional)).
+- Give each server a folder of its own: the file names don't say which server a copy came from.
+- The nightly script is generated. Since 19.8.0 PatFixIt rewrites it the next time it runs whenever its settings changed (`KEEP_BACKUPS`, `BACKUP_COPY_*`, `NOTIFY_URL`, `NOTIFY_TOKEN`), so there's no need to set it up again. It is `chmod 700` because it can hold `NOTIFY_TOKEN`.
 - With `NOTIFY_URL` set, a failed nightly backup, database dump or copy sends an alert; successful nights stay quiet.
 
 Check the copy the same way as a local backup: `sudo ./patfixit.sh verify-backup /mnt/nas/patfixit/patfixit_<date>.tar.gz --full`.
 
 Before writing, `backup` also checks that `~/patfixit/backups` has room for the data and stops with a message if not.
+
+### Encrypt the second copy (optional)
+
+A backup holds `secrets/` with every generated password. Encrypt the copy if others can read the share, or if it leaves your house. The local backup stays as it is.
+
+The server only gets the **public** key, so it can write copies but not open them. Whoever takes over the server or the share can't read older copies with it. They can still read the server's own data and local backups.
+
+**1. Make the key pair on another computer**, not on the server ([age](https://github.com/FiloSottile/age): `apt install age`, `brew install age`, `winget install FiloSottile.age`):
+
+```bash
+age-keygen -o patfixit-backup.key       # the private key
+age-keygen -y patfixit-backup.key       # prints the public key: age1...
+```
+
+**2. Store the private key away from the server** ([how](#where-to-keep-the-private-key)). Do this before step 3: without it, nobody can open the copies, you included.
+
+**3. On the server**, install age (`sudo apt install age`) and put the public key in `config/patfixit.env`:
+
+```bash
+BACKUP_COPY_DIR=/mnt/nas/patfixit
+BACKUP_COPY_ENCRYPT=age
+BACKUP_COPY_RECIPIENT=age1...
+```
+
+**4. Test it.** Run `sudo ./patfixit.sh backup`, then check the copy with the key, as below.
+
+Each copy is three files: `<backup>.tar.gz.age`, its `.sha256`, and `<backup>.tar.gz.manifest.age`. The manifest is encrypted too, because it names your apps, images and host. The names and sizes of the files stay visible.
+
+If encryption is set but can't work (tool missing, wrong or missing public key), **no** copy is made, not even a plain one. The backup then exits with an error, and the nightly backup sends an alert. Plain copies from before you turned encryption on stay on the share: delete those yourself.
+
+**With gpg:** set `BACKUP_COPY_ENCRYPT=gpg` and `BACKUP_COPY_RECIPIENT` to the key's full fingerprint (an e-mail address works too, but can match the wrong key). Import only the public key on the server, for root: `sudo -H gpg --import public.asc`.
+
+### Where to keep the private key
+
+- **Not on the server, not on the share with the copies, and not only in Vaultwarden on this server.** If the server is gone, that key is gone with it.
+- Keep **two copies in two places**, for example a password manager that doesn't run on this server, and a USB stick or a printout in a drawer or safe. An age key is a single line starting with `AGE-SECRET-KEY-`, short enough to print.
+- Name it so you recognise it in a few years: "PatFixIt backup key, made 2026-12, for server X".
+- Try it once a year: decrypt a copy with the key from its storage place, not from the computer where you made it.
+- Changing the key only affects new copies. Keep the old private key for as long as you keep copies made with it.
+
+### Check or restore an encrypted copy
+
+The key has to be readable while you do this. On a server that still works, use a USB stick, or copy the key there and delete it again afterwards. Better still, do the test on another machine.
+
+```bash
+f=/mnt/nas/patfixit/patfixit_<date>.tar.gz.age
+sudo ./patfixit.sh verify-backup "$f"                                      # without the key: only the file's checksum
+sudo ./patfixit.sh verify-backup "$f" --full --identity patfixit-backup.key # decrypts it and test-restores into a scratch folder
+sudo ./patfixit.sh restore "$f" --identity patfixit-backup.key             # decrypts it, then restores as usual
+```
+
+For gpg leave out `--identity`; root's keyring needs the private key (`sudo -H gpg --import private.asc`).
+
+PatFixIt decrypts into a root-only folder in `backups/` and removes that afterwards, so it needs room for one more archive. With a wrong key nothing is stopped or changed.
+
+Without PatFixIt, on any computer with age:
+
+```bash
+age -d -i patfixit-backup.key -o backup.tar.gz patfixit_<date>.tar.gz.age
+```
+
+### Delete old copies (optional)
+
+Off by default. `BACKUP_COPY_KEEP=30` keeps the 30 newest copies in `BACKUP_COPY_DIR` and deletes older ones with their checksum and manifest, each time a new copy has arrived and matches its checksum. After a failed copy nothing is deleted. Only files named like PatFixIt's backups are touched, going by the date in the name.
+
+Two servers writing to the same folder would delete each other's copies: use a folder per server.
 
 ## Check a backup
 
@@ -99,9 +166,9 @@ To undo a restore, stop the apps and move the folders from `pre-restore_<date>/`
 
 ## Limits you should know
 
-- **Backups stay on the same server** as your data. A lost disk loses both. Copy backups elsewhere (the Duplicati app is offered for this) and keep the `.sha256` file with each copy.
+- **Backups stay on the same server** as your data. A lost disk loses both. Copy backups elsewhere (`BACKUP_COPY_DIR`, or the Duplicati app) and keep the `.sha256` file with each copy.
 - **Database files in the archive are copied while the database runs**, so they may not always start cleanly. `restore` unpacks the files; it does not replay the SQL dumps for you. If a database refuses to start after a restore, load the dump from `data/<app>/dumps/` by hand.
 - **Other apps are still copied while they run**, for example Jellyfin, Navidrome, Grafana, Beszel, Portainer, File Browser, Termix and ntfy. They get no separate dump. For a copy that is certain to be consistent, stop the app before the backup: `sudo docker stop patfixit_jellyfin`, then `backup`, then `docker start`.
 - **Nextcloud's maintenance mode blocks new requests**, and PatFixIt waits 5 seconds for running ones. An upload that takes longer to finish could still write during the copy.
-- **Backups are not encrypted** and contain `secrets/`.
+- **Local backups are not encrypted** and contain `secrets/`. The second copy isn't either, unless you [turn that on](#encrypt-the-second-copy-optional).
 - **Rollbacks from `tools/release.sh` do not roll back data.** See [DEPLOYMENT.md](DEPLOYMENT.md).

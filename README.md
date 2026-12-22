@@ -220,7 +220,7 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 ## Backups
 
 - **Create now:** menu → Backup & Recovery, or `sudo ./patfixit.sh backup`
-- **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site. Or set `BACKUP_COPY_DIR` for a verified second copy ([details](docs/BACKUP-RESTORE.md)).
+- **Nightly:** menu → Backup & Recovery → *Set up nightly backups* (02:00, keeps the last 7, configurable with `KEEP_BACKUPS`). This also deploys Duplicati so you can copy backups off-site. Or set `BACKUP_COPY_DIR` for a verified second copy ([details](docs/BACKUP-RESTORE.md)), optionally encrypted with age or gpg ([how, and where to keep the key](docs/BACKUP-RESTORE.md#encrypt-the-second-copy-optional)).
 - **Check:** every new backup is checked before older ones are deleted, and gets two files next to it: `<backup>.sha256` and `<backup>.manifest` (PatFixIt version, apps, database dumps, images). `sudo ./patfixit.sh verify-backup [file]` checks the checksum, reads the whole archive and confirms each database dump decompresses. Add `--full` to also unpack it into a scratch folder next to the backups (needs about 3× the archive size free; removed afterwards). Copied a backup elsewhere? `sha256sum -c <backup>.sha256` checks it there.
 - **Restore:** checks the archive (and refuses one that doesn't match its checksum), then moves your current data to `pre-restore_<date>/`, so a restore can be undone. It needs room for both, and stops without changing anything if an app won't stop or the data can't be moved. Works on a new server too ([steps](docs/BACKUP-RESTORE.md#restore-on-a-new-server)).
 - **Databases:** before every backup (manual and nightly), PatFixIt dumps running databases — Postgres, Immich's and Guacamole's Postgres, MariaDB and MongoDB — to `data/<app>/dumps/`. Restore from the dump if the raw database files in the archive won't start.
@@ -230,7 +230,7 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
 
 Backups are stored on the same server as your data. Copy them to another machine or the cloud as well, for example with Duplicati.
 
-Backups include `secrets/`, so treat the archives as sensitive.
+Backups include `secrets/`, so treat the archives as sensitive. Only the second copy can be encrypted (`BACKUP_COPY_ENCRYPT`).
 
 ## Updates and clean-up
 
