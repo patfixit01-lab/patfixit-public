@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 20.0.0
 
 ### Security
 - **Homarr, Homepage, Dozzle and Glances could control Docker**, which is equivalent to root on the server. Each now gets a [filtered Docker socket](docs/DOCKER-SOCKET.md) through a proxy of its own, and can no longer change anything or take files out of containers. Homarr and Homepage can't read other containers' passwords or logs either. Dozzle and Glances still can read the passwords, because they need the container details. `SOCKET_PROXY=false` switches it off.
