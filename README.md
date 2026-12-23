@@ -196,7 +196,7 @@ Then add proxy hosts such as `patfixit_guacamole` port `8080`. This works only o
 ├── config/apps.map        # deployed apps and their ports
 ├── secrets/credentials.env# generated passwords (root-only)
 ├── backups/               # backup archives (root-only)
-└── logs/patfixit.log
+└── logs/                  # patfixit.log, backup.log, health.log; over 5 MB they are rotated, three older ones are kept
 ```
 
 To change an app beyond what PatFixIt offers, create `data/<app>/docker-compose.override.yml` and run `docker compose up -d` in that folder. Compose merges it with the generated file, and PatFixIt never touches it, so your changes survive redeploys and updates. For example, to publish Dozzle on the LAN:

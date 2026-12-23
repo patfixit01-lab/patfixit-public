@@ -56,6 +56,7 @@ BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; PROXY_BIND="0.
 AUTO_UPDATE="false"; SOCKET_PROXY="true"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
 BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; BACKUP_COPY_KEEP=""
 DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
+LOG_MAX_KB=5120; LOG_KEEP=3   # a log in logs/ over this size is moved to .1, and this many older ones are kept
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
 DOCKER_DAEMON_JSON="${PATFIXIT_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 JOURNALD_DROPIN="${PATFIXIT_JOURNALD_DROPIN:-/etc/systemd/journald.conf.d/patfixit.conf}"
@@ -554,8 +555,24 @@ set_config() {  # set_config KEY VALUE
     fi
 }
 
+rotate_logs() {  # rotate_logs -> each log in $LOG_DIR over LOG_MAX_KB becomes .1, .1 becomes .2 and so on; the oldest is deleted
+    # Renamed, not emptied: a job that is still writing keeps writing to the renamed file, so no line gets lost
+    (
+        if command -v flock >/dev/null 2>&1; then exec 8> "$LOG_DIR/.rotate.lock" && flock -n 8 || exit 0; fi
+        for f in "$LOG_DIR"/*.log; do
+            [[ -f "$f" ]] || continue   # a link stays: stat gives the size of the link itself
+            (( $(stat -c %s "$f") > LOG_MAX_KB * 1024 )) || continue
+            for (( i = LOG_KEEP - 1; i > 0; i-- )); do
+                [[ ! -e "$f.$i" ]] || mv -fT "$f.$i" "$f.$((i + 1))" || continue 2
+            done
+            mv -T "$f" "$f.1" && touch "$f" && chmod --reference="$f.1" "$f" && chown --reference="$f.1" "$f"
+        done
+    ) 2>/dev/null || true
+}
+
 ensure_layout() {
     mkdir -p "$DATA" "$CFG" "$LOG_DIR" "$BACKUP" "$SECRETS"
+    rotate_logs
     touch "$APPS_FILE" "$PORTS_FILE" "$LOG_FILE" "$CREDS_FILE"
     chmod 700 "$SECRETS" "$BACKUP"
     chmod 600 "$CREDS_FILE"
@@ -2472,6 +2489,9 @@ $(cron_path_line)
 BASE="$BASE"
 DATA="$DATA"
 BACKUP="$BACKUP"
+LOG_DIR="$LOG_DIR"; LOG_MAX_KB=$LOG_MAX_KB; LOG_KEEP=$LOG_KEEP
+$(declare -f rotate_logs)
+rotate_logs
 KEEP=$KEEP_BACKUPS
 ARCHIVE="\$BACKUP/patfixit_\$(date +%F_%H%M%S).tar.gz"
 LISTING=\$(mktemp) || exit 1
@@ -2809,6 +2829,9 @@ $(cron_path_line)
 BASE="$BASE"
 CFG="$CFG"
 APPS_FILE="$APPS_FILE"
+LOG_DIR="$LOG_DIR"; LOG_MAX_KB=$LOG_MAX_KB; LOG_KEEP=$LOG_KEEP
+$(declare -f rotate_logs)
+rotate_logs
 NOTIFY_URL=$(printf '%q' "$NOTIFY_URL")
 NOTIFY_TOKEN=$(printf '%q' "$NOTIFY_TOKEN")
 log() { echo "\$(date '+%F %T') \$*"; }; error() { log "\$@"; }
