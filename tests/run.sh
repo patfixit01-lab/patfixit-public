@@ -842,5 +842,40 @@ t "arm64 check: includes helpers and both MongoDB versions" "$A"'out=$(check); f
 t "arm64 check: an image without it fails"  "$A"'! out=$(check guacamole/guacd) && [[ "$out" == *"FAIL guacamole: guacamole/guacd"*"no ARM64"* ]]'
 t "arm64 check: a silent registry fails"    "$A"'! out=$(check none jc21/) && [[ "$out" == *"FAIL nginx-proxy-manager"*"answer"* ]]'
 
+# --- Docker access: four dashboards get a filtered socket. Real apps: tests/socket_proxy.sh, in CI
+SP='mk() { mkdir -p "$DATA/$1"; write_compose "$1" 0.0.0.0 1234 "$DATA/$1"; f=$DATA/$1/docker-compose.yml; }
+    ask() { python3 -c "
+import re, sys, yaml
+c = yaml.safe_load(open(sys.argv[1]))
+app = c[\"services\"][sys.argv[2]]; proxy = c[\"services\"].get(sys.argv[2] + \"-socket\", {})
+def allowed(method, path):   # the way the proxy reads its rules: whole path, one method per rule
+    return any(k.startswith(\"SP_ALLOW_\" + method) and re.fullmatch(v, path) for k, v in proxy[\"environment\"].items())
+sys.exit(0 if eval(sys.argv[3]) else 1)" "$f" "$1" "$2"; }; '
+for a in homarr homepage dozzle glances; do
+    t "socket: $a gets a filtered socket, only its proxy sees the real one" "$SP"'mk '$a'; ask '$a' "not any(\"docker.sock\" in v for v in app[\"volumes\"]) and \"/var/run/docker.sock:/var/run/docker.sock:ro\" in proxy[\"volumes\"] and \"socket:/run/patfixit:ro\" in app[\"volumes\"] and \"socket\" in c[\"volumes\"]"'
+    t "socket: $a's proxy has no network, ports or rights" "$SP"'mk '$a'; ask '$a' "proxy[\"network_mode\"] == \"none\" and \"ports\" not in proxy and \"networks\" not in proxy and proxy[\"read_only\"] is True and proxy[\"cap_drop\"] == [\"ALL\"] and proxy[\"security_opt\"] == [\"no-new-privileges:true\"] and proxy[\"container_name\"] == \"patfixit_'$a'_socket\""'
+    t "socket: $a waits for its proxy"      "$SP"'mk '$a'; ask '$a' "app[\"depends_on\"] == {\"'$a'-socket\": {\"condition\": \"service_healthy\"}} and proxy[\"healthcheck\"][\"test\"] == [\"CMD\", \"/healthcheck\"]"'
+    t "socket: $a can list containers and read their usage" "$SP"'mk '$a'; ask '$a' "all(allowed(\"GET\", p) for p in (\"/containers/json\", \"/v1.51/containers/json\", \"/containers/0a1b2c/stats\", \"/v1.51/containers/patfixit_homarr/stats\"))"'
+    t "socket: $a can't change anything"    "$SP"'mk '$a'; ask '$a' "not any(k.startswith(\"SP_ALLOW_\") and not k.startswith((\"SP_ALLOW_GET\", \"SP_ALLOW_HEAD\")) for k in proxy[\"environment\"])"'
+    t "socket: $a can't take files, images or secrets" "$SP"'mk '$a'; ask '$a' "not any(allowed(m, v + p) for m in (\"GET\", \"HEAD\") for v in (\"\", \"/v1.51\") for p in (\"/containers/x/archive\", \"/containers/x/export\", \"/containers/x/top\", \"/containers/x/attach/ws\", \"/images/x/get\", \"/images/get\", \"/secrets\", \"/configs\", \"/volumes\", \"/system/df\", \"/containers/../secrets/json\", \"/containers/x/../y/archive\", \"/\", \"\"))"'
+    t "socket: SOCKET_PROXY=false gives $a the direct socket back" "$SP"'SOCKET_PROXY=false; mk '$a'; ask '$a' "\"/var/run/docker.sock:/var/run/docker.sock:ro\" in app[\"volumes\"] and not proxy and \"volumes\" not in c and \"depends_on\" not in app and not {\"DOCKER_HOST\", \"DOCKER_ENDPOINTS\"} & set(app[\"environment\"])"'
+done
+for a in homarr homepage; do
+    t "socket: $a can't read passwords or logs" "$SP"'mk '$a'; ask '$a' "not any(allowed(\"GET\", v + p) for v in (\"\", \"/v1.51\") for p in (\"/containers/x/json\", \"/containers/x/logs\", \"/images/x/json\", \"/info\", \"/events\"))"'
+done
+t "socket: Dozzle gets details, logs and events" "$SP"'mk dozzle; ask dozzle "all(allowed(\"GET\", \"/v1.51\" + p) for p in (\"/containers/x/json\", \"/containers/x/logs\", \"/events\", \"/info\", \"/version\")) and allowed(\"HEAD\", \"/_ping\") and app[\"environment\"][\"DOCKER_HOST\"] == \"unix:///run/patfixit/docker.sock\""'
+t "socket: Glances gets details, but no logs" "$SP"'mk glances; ask glances "all(allowed(\"GET\", \"/v1.51\" + p) for p in (\"/containers/x/json\", \"/images/sha256:0a1b/json\", \"/images/0a1b/json\")) and allowed(\"GET\", \"/version\") and not allowed(\"GET\", \"/containers/x/logs\") and app[\"environment\"][\"DOCKER_HOST\"] == \"unix:///run/patfixit/docker.sock\""'
+t "socket: Homarr is told it can only look" "$SP"'mk homarr; ask homarr "[(e[\"capabilities\"], e[\"transport\"]) for e in __import__(\"json\").loads(app[\"environment\"][\"DOCKER_ENDPOINTS\"])] == [([\"inventory\"], {\"type\": \"socket\", \"path\": \"/run/patfixit/docker.sock\"})]"'
+t "socket: apps that manage Docker keep the direct socket" "$SP"'for a in portainer yacht dockhand watchtower; do mk $a; ask $a "not proxy and any(v.startswith(\"/var/run/docker.sock:\") for v in app[\"volumes\"])" || exit 1; done'
+t "socket: Homarr 0.x can't use it and says so" "$SP"'mkdir -p "$DATA/homarr"; echo "    image: ghcr.io/ajnart/homarr:latest" > "$DATA/homarr/docker-compose.yml"; out=$(mk homarr 2>&1); mk homarr 2>/dev/null; ask homarr "not proxy and any(\"docker.sock\" in v for v in app[\"volumes\"])" && [[ "$out" == *"direct Docker socket"* ]]'
+t "socket: a wrong SOCKET_PROXY stays on the safe side" 'echo SOCKET_PROXY=nope >> "$ENV_FILE"; out=$(load_config 2>&1); load_config 2>/dev/null; [[ $SOCKET_PROXY == true && "$out" == *SOCKET_PROXY* ]]'
+t "socket: SOCKET_PROXY=false is read from the settings" 'echo SOCKET_PROXY=false >> "$ENV_FILE"; load_config 2>/dev/null; [[ $SOCKET_PROXY == false ]]'
+t "socket: new settings files have it on"   'grep -qx "SOCKET_PROXY=true" "$ENV_FILE"'
+t "socket: switching off removes that app's proxy, nothing else" ': > "$FAKE_LOG"; SOCKET_PROXY=false; deploy_many dozzle && [[ "$(grep -E "docker (rm|stop|kill|volume)" "$FAKE_LOG")" == "docker rm -f patfixit_dozzle_socket" ]]'
+t "socket: a normal deploy removes nothing" ': > "$FAKE_LOG"; deploy_many dozzle it-tools && ! grep -qE "docker (rm|stop|kill|volume)" "$FAKE_LOG"'
+t "socket: Homepage says when its docker.yaml needs the new path" 'mkdir -p "$DATA/homepage/config"; y=$DATA/homepage/config/docker.yaml; printf "my-docker:\n  socket: /var/run/docker.sock\n" > "$y"; before=$(md5sum "$y"); out=$(deploy_many homepage 2>&1); [[ "$out" == *"/run/patfixit/docker.sock"* && "$(md5sum "$y")" == "$before" ]]'
+t "socket: Homepage is quiet about an unused docker.yaml" 'mkdir -p "$DATA/homepage/config"; printf "# my-docker:\n#   socket: /var/run/docker.sock\n" > "$DATA/homepage/config/docker.yaml"; out=$(deploy_many homepage 2>&1); [[ "$out" != *"docker.yaml"* ]]'
+t "socket: the proxies count as the app's helpers" 'out=$(app_helpers dozzle "$(printf "patfixit_dozzle\npatfixit_dozzle_socket\n")"); [[ "$out" == dozzle_socket ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

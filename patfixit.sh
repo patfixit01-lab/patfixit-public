@@ -53,7 +53,7 @@ SERVER_IP=""; NETWORK_TYPE=""
 # Defaults, overridden by $ENV_FILE
 TZ="UTC"; PUID=1000; PGID=1000
 BIND_ADDR="0.0.0.0"; DB_BIND="127.0.0.1"; ADMIN_BIND="127.0.0.1"; PROXY_BIND="0.0.0.0"; MEM_LIMIT="2g"; KEEP_BACKUPS=7
-AUTO_UPDATE="false"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
+AUTO_UPDATE="false"; SOCKET_PROXY="true"; SERVER_IP_OVERRIDE=""; BACKUP_COPY_DIR=""
 BACKUP_COPY_ENCRYPT=""; BACKUP_COPY_RECIPIENT=""; BACKUP_COPY_KEEP=""
 DOCKER_STORE="classic"; JOURNAL_MAX="500M"; NOTIFY_URL=""; NOTIFY_TOKEN=""
 MIN_FREE_GB=10   # each app's image is pulled only with at least this much free on $BASE
@@ -195,6 +195,7 @@ IMMICH_REDIS_IMAGE="docker.io/valkey/valkey:9"
 IMMICH_DB_IMAGE="ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
 # Pinned: Guacamole's :latest images are x86 only, and a new version can need a manual database upgrade
 GUACD_IMAGE="guacamole/guacd:1.6.0"
+SOCKET_PROXY_IMAGE="wollomatic/socket-proxy:1.14.0"   # fixed: the only container of its app that holds the real Docker socket
 GUACAMOLE_DB_IMAGE="postgres:16-alpine"
 HOMARR_LEGACY=false   # set by write_compose for the homarr app
 # Wazuh keeps agent keys, rules and alerts in these folders (wazuh-docker single-node list).
@@ -343,6 +344,13 @@ env_line() { while (( $# > 1 )); do printf '      %s: "%s"\n' "$1" "$2"; shift 2
 
 app_env() {
     local name=$1 port=$2
+    if uses_socket_proxy "$name"; then
+        case "$name" in
+            # Single quotes: the value is JSON. "inventory" alone tells Homarr it can only look
+            homarr) printf "      DOCKER_ENDPOINTS: '%s'\n" "[{\"id\": \"local\", \"name\": \"Local Docker\", \"transport\": {\"type\": \"socket\", \"path\": \"$APP_SOCKET\"}, \"capabilities\": [\"inventory\"]}]" ;;
+            dozzle|glances) env_line DOCKER_HOST "unix://$APP_SOCKET" ;;
+        esac
+    fi
     case "$name" in
         nginx-proxy-manager)
             # nginx in this image listens on [::] too, and won't start on a host with IPv6 turned off
@@ -410,23 +418,69 @@ service() {  # service NAME IMAGE NETWORKS [CONTAINER] -> the first lines of a c
     printf '  %s:\n    image: %s\n    container_name: patfixit_%s\n    restart: unless-stopped\n    networks: [%s]\n' "$1" "$2" "${4:-$1}" "$3"
     [[ "$REPORT_ONLY" != true ]] || printf '    labels:\n      %s: "true"\n' "$REPORT_ONLY_LABEL"
 }
+# Homarr, Homepage, Dozzle and Glances don't get the Docker socket, but one that a small proxy of their own
+# filters. The two share a volume and nothing else, so no other container can reach it.
+APP_SOCKET=/run/patfixit/docker.sock
+uses_socket_proxy() {  # uses_socket_proxy NAME (after write_compose has set HOMARR_LEGACY)
+    [[ "$SOCKET_PROXY" == true ]] || return 1
+    case "$1" in
+        homarr) [[ "$HOMARR_LEGACY" != true ]] ;;
+        homepage|dozzle|glances) ;;
+        *) return 1 ;;
+    esac
+}
+socket_rules() {  # socket_rules NAME -> the only Docker API paths it may GET, one per line. The proxy matches the whole path
+    local v='(/v[0-9.]+)?' id='[a-zA-Z0-9][a-zA-Z0-9_.-]*'
+    echo "$v/containers/json"
+    echo "$v/containers/$id/stats"
+    case "$1" in
+        dozzle)  printf '%s\n' /_ping "$v/version" "$v/info" "$v/events" "$v/containers/$id/json" "$v/containers/$id/logs" ;;
+        glances) printf '%s\n' "$v/version" "$v/containers/$id/json" "$v/images/(sha256:)?[a-f0-9]+/json" ;;
+    esac
+}
+socket_proxy_service() {  # socket_proxy_service NAME -> the proxy, as a second service of the app
+    local rule n=0
+    cat <<EOF
+  $1-socket:
+    image: $SOCKET_PROXY_IMAGE
+    container_name: patfixit_$1_socket
+    restart: unless-stopped
+    network_mode: none
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+EOF
+    healthcheck '["CMD", "/healthcheck"]' 5s 12
+    echo "    environment:"
+    env_line SP_PROXYSOCKETENDPOINT "$APP_SOCKET" SP_PROXYSOCKETENDPOINTFILEMODE 0666 SP_ALLOWHEALTHCHECK true SP_LOGLEVEL WARN
+    [[ "$1" != dozzle ]] || env_line SP_ALLOW_HEAD /_ping
+    while IFS= read -r rule; do env_line "SP_ALLOW_GET_$n" "$rule"; n=$((n + 1)); done < <(socket_rules "$1")
+    vols "/var/run/docker.sock:/var/run/docker.sock:ro" "socket:${APP_SOCKET%/*}"
+    service_limits
+}
 REPORT_ONLY_LABEL="com.centurylinklabs.watchtower.monitor-only"   # Watchtower reports new images of this container, but doesn't install them
 REPORT_ONLY=false   # set by write_compose
 
 app_opts() {
     local name=$1 d=$2
-    local sock="/var/run/docker.sock:/var/run/docker.sock"
+    local sock="/var/run/docker.sock:/var/run/docker.sock" look
+    look="$sock:ro"   # for the apps that only look
+    if uses_socket_proxy "$name"; then
+        look="socket:${APP_SOCKET%/*}:ro"
+        printf '    depends_on:\n      %s-socket:\n        condition: service_healthy\n' "$name"
+    fi
 
     case "$name" in
-        homarr)       if [[ "$HOMARR_LEGACY" == true ]]; then vols "$sock:ro" "$d/configs:/app/data/configs" "$d/icons:/app/public/icons" "$d/data:/data"
-                      else vols "$sock:ro" "$d/appdata:/appdata"; fi ;;
+        homarr)       if [[ "$HOMARR_LEGACY" == true ]]; then vols "$look" "$d/configs:/app/data/configs" "$d/icons:/app/public/icons" "$d/data:/data"
+                      else vols "$look" "$d/appdata:/appdata"; fi ;;
         portainer)    vols "$sock" "$d/data:/data" ;;
         yacht)        vols "$sock" "$d/config:/config" ;;
         dockhand)     vols "$sock" "$d/data:/app/data" ;;
-        homepage)     vols "$sock:ro" "$d/config:/app/config" ;;
-        dozzle)       vols "$sock:ro" ;;
+        homepage)     vols "$look" "$d/config:/app/config" ;;
+        dozzle)       vols "$look" ;;
         uptime-kuma)  vols "$d/data:/app/data" ;;
-        glances)      echo "    pid: host"; vols "$sock:ro" ;;
+        glances)      echo "    pid: host"; vols "$look" ;;
         beszel)       vols "$d/data:/beszel_data" ;;
         scrutiny)
             echo "    cap_add: [SYS_RAWIO]"
@@ -551,7 +605,7 @@ read_env_file() {  # read_env_file FILE -> sets known KEY=VALUE settings; never 
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}
         elif [[ "$val" == [\"\']* ]]; then die "❌ $1 line $n: unclosed quote in $key. Fix the file and run again."; fi
         case "$key" in
-            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
+            TZ|PUID|PGID|BIND_ADDR|ADMIN_BIND|DB_BIND|PROXY_BIND|MEM_LIMIT|KEEP_BACKUPS|SERVER_IP_OVERRIDE|AUTO_UPDATE|SOCKET_PROXY|BACKUP_COPY_DIR|BACKUP_COPY_ENCRYPT|BACKUP_COPY_RECIPIENT|BACKUP_COPY_KEEP|DOCKER_STORE|JOURNAL_MAX|NOTIFY_URL|NOTIFY_TOKEN)
                 printf -v "$key" '%s' "$val" ;;
             PIN_*) read_pin "$key" "$val" "$1 line $n" ;;
             *) warn "⚠️ $1 line $n: unknown setting $key — ignored" ;;
@@ -586,6 +640,9 @@ PROXY_BIND=0.0.0.0
 # Watchtower: false = only report new images, true = install them nightly
 # (apps with a database are only reported either way: "update" makes a backup first, Watchtower doesn't)
 AUTO_UPDATE=false
+# Homarr, Homepage, Dozzle and Glances: true = a filtered, read-only Docker socket for each,
+# false = the direct Docker socket, which gives the app full control over this server
+SOCKET_PROXY=true
 # Keep an app on one version: PIN_ and its name in capitals, with _ for -. Applied by the next update or deploy.
 #PIN_UPTIME_KUMA=1.23.16
 # Memory limit per container
@@ -628,6 +685,7 @@ EOF
         fi
     done
     [[ "$AUTO_UPDATE" == true || "$AUTO_UPDATE" == false ]] || { warn "⚠️ AUTO_UPDATE='$AUTO_UPDATE' must be true or false — using false"; AUTO_UPDATE=false; }
+    [[ "$SOCKET_PROXY" == true || "$SOCKET_PROXY" == false ]] || { warn "⚠️ SOCKET_PROXY='$SOCKET_PROXY' must be true or false — using true"; SOCKET_PROXY=true; }
     [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { warn "⚠️ KEEP_BACKUPS='$KEEP_BACKUPS' isn't a number above 0 — using 7"; KEEP_BACKUPS=7; }
     if [[ -n "$BACKUP_COPY_DIR" ]] && ! [[ "$BACKUP_COPY_DIR" == /* && "$BACKUP_COPY_DIR" != *..* && "$BACKUP_COPY_DIR" =~ ^[A-Za-z0-9_./@+:-]+$ ]]; then
         warn "⚠️ BACKUP_COPY_DIR='$BACKUP_COPY_DIR' must be a plain absolute path (no spaces or '..') — copy disabled"
@@ -1321,6 +1379,7 @@ write_compose() {
         warn "⚠️ Keeping Homarr 0.x (archived): your dashboards are in its old format. To move to Homarr 1.x:"
         warn "   sudo $0 remove homarr && sudo mv $dir $dir-0.x && sudo $0 deploy homarr"
         warn "   then import $dir-0.x/configs in Homarr's setup screen."
+        [[ "$SOCKET_PROXY" != true ]] || warn "   Until then it keeps the direct Docker socket: Homarr 0.x can't use a filtered one."
     fi
     image=$(app_image "$name")
     (
@@ -1347,8 +1406,10 @@ write_compose() {
                     env_line TZ "$TZ" PUID "$PUID" PGID "$PGID"
                     app_env "$name" "$port"
                     app_opts "$name" "$dir"
-                    service_limits ;;
+                    service_limits
+                    if uses_socket_proxy "$name"; then socket_proxy_service "$name"; fi ;;
             esac
+            if uses_socket_proxy "$name"; then printf '\nvolumes:\n  socket: {}\n'; fi
             printf '\nnetworks:\n  %s:\n    external: true\n' "$NETWORK"
             case "$name" in immich|guacamole) echo "  ${name}_internal: {}" ;; esac
         } > "$dir/docker-compose.yml"
@@ -1441,6 +1502,11 @@ app_hint() {  # app_hint NAME -> a one-time setup step that can't be automated, 
             info "   ℹ️ Homarr can't know this server's address: when it asks for the \"Usual server address\", enter http://$SERVER_IP"
             info "      (otherwise apps imported from Docker get http://localhost URLs). Already imported? Edit each app's address."
             info "      The full list of your app addresses: $0 urls" ;;
+        homepage)
+            if uses_socket_proxy homepage && grep -qsE '^[^#]*/var/run/docker\.sock' "$DATA/homepage/config/docker.yaml"; then
+                warn "   ⚠️ Homepage no longer gets the direct Docker socket. In $DATA/homepage/config/docker.yaml,"
+                warn "      change /var/run/docker.sock to $APP_SOCKET, then: docker restart patfixit_homepage"
+            fi ;;
         duplicati)
             info "   ℹ️ Password: DUPLICATI_PASSWORD in $CREDS_FILE. It is set again on every start, so"
             info "      one changed in Duplicati's own settings doesn't last." ;;
@@ -1553,6 +1619,8 @@ deploy_app() {
     [[ -f "$file.previous" ]] && keep_edited_compose "$file.previous" "$file"
     if (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1); then
         record_app "$name" "$port"
+        # Compose leaves the proxy running after it's gone from the file (its volume stays)
+        case "$name" in homarr|homepage|dozzle|glances) uses_socket_proxy "$name" || docker rm -f "patfixit_${name}_socket" >/dev/null 2>&1 ;; esac
         if ! stays_up "$name"; then
             error "❌ $name started but keeps crashing. Its last log lines:"
             show_crash_log "$name"

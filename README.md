@@ -220,7 +220,8 @@ Don't edit `docker-compose.yml` itself: redeploying regenerates it (your version
   - `DB_BIND` — databases (default `127.0.0.1`).
   - `PROXY_BIND` — ports 80 and 443 of Nginx Proxy Manager (default `0.0.0.0`). Separate from `BIND_ADDR`, so the proxy stays reachable when the apps behind it are local-only.
 - On your router, forward **only 80 and 443**. Never forward the Nginx Proxy Manager admin page (81) or Guacamole (8089): whoever gets into Guacamole can control the machines set up in it.
-- Mounting the Docker socket read-only (`:ro`) does **not** make the Docker API read-only. Homarr, Homepage, Dozzle and Glances can still control Docker, which is equivalent to root on the host. Only deploy the ones you use.
+- Homarr, Homepage, Dozzle and Glances get a **filtered Docker socket**: they can look, but not change anything. Dozzle and Glances can still read other containers' passwords. What each may ask, what stopped working and how to turn it off (`SOCKET_PROXY=false`): [docs/DOCKER-SOCKET.md](docs/DOCKER-SOCKET.md).
+- Portainer, Yacht, Dockhand and Watchtower control Docker, which is equivalent to root on the host. Only deploy the ones you use.
 - `config/patfixit.env` is read as `KEY=VALUE` settings, never run as code.
 - Most apps make the **first visitor the admin** — open them right after deploying.
 
@@ -314,6 +315,8 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | FileRise: "Apache has not been designed to serve pages while running as root" | `PUID`/`PGID` were 0. PatFixIt 19.2.0 fixes the setting on start; then redeploy: `sudo ./patfixit.sh deploy filerise` |
 | Filebrowser: "cp: can't create '/config/settings.json': Permission denied" | Redeploy with 19.2.0: `sudo ./patfixit.sh deploy filebrowser` |
 | MongoDB: "Illegal instruction" / "requires a CPU with AVX" | Redeploy with 19.2.0 (falls back to 4.4), or give the VM a CPU type with AVX (Proxmox: `host`) |
+| Homepage lost its container status after a redeploy | In `data/homepage/config/docker.yaml`, change `/var/run/docker.sock` to `/run/patfixit/docker.sock`, then `sudo docker restart patfixit_homepage`. [Why](docs/DOCKER-SOCKET.md) |
+| Homarr can't show logs or restart containers | By design: it can only look. Use Dozzle and Portainer, or [switch back](docs/DOCKER-SOCKET.md#switching-back) |
 | Homarr adds apps as `http://localhost:<port>` | Homarr can't know this server's address, so Docker imports get a `localhost` placeholder (0.x and 1.x). Set *Usual server address* to `http://<server IP>` in Homarr's setup *before* importing, or edit each app's address afterwards. `./patfixit.sh urls` lists the right addresses, and `deploy homarr` now prints this reminder |
 
 ## Uninstall
@@ -325,6 +328,7 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 - [SECURITY.md](SECURITY.md): reporting a problem, what PatFixIt protects and what it doesn't
 - [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md): backups, checksums, verifying and restoring, limits
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): updating, gated roll-outs and rollback
+- [docs/DOCKER-SOCKET.md](docs/DOCKER-SOCKET.md): what Homarr, Homepage, Dozzle and Glances can ask Docker
 - [docs/MIGRATIONS.md](docs/MIGRATIONS.md): plans for Uptime Kuma 2 and Wazuh 5 (not built in)
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
 
