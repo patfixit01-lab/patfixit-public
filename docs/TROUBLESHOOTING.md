@@ -12,7 +12,7 @@ sudo ./patfixit.sh health            # short check; exit code 1 = app down or di
 
 `diagnose` exits `1` if anything fails, so it also works from cron. Warnings don't change the exit code. None of these commands change your apps or data; like every PatFixIt command, the very first run creates the PatFixIt folder and settings file if they don't exist yet.
 
-Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`).
+Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`). Next to it are `backup.log` (nightly backup) and `health.log` (scheduled health check). A log over 5 MB is moved to `.1`, so older lines are in `patfixit.log.1` to `.3`. The oldest is deleted.
 
 ## Common situations
 

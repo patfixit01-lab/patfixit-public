@@ -15,6 +15,7 @@
 - **Second copies could be readable for everyone** when the folder has default rights of its own (for example an ACL). They are now always mode 600, where the share supports that.
 - **Watchtower with `AUTO_UPDATE=true` updated databases without a backup.** It now only reports new images of apps with a database, and still installs the others.
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
+- **The logs in `logs/` grew without limit.** A log over 5 MB is now moved to `.1`, and three older ones are kept. This runs with every command that needs `sudo`, the nightly backup and the scheduled health check.
 
 ### Added
 - **`update --check`** shows what `update` would change, and whether a backup would be made first. It pulls and changes nothing.
@@ -38,7 +39,7 @@
 - **Homarr can no longer start, stop, restart or remove containers, or show their logs**, from the next time you deploy it. Dozzle can no longer show disk usage, or network and volume details. Homepage with a `docker.yaml` of your own needs one changed line; the deploy tells you. Until you deploy them, these apps keep the direct Docker socket.
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
-- Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
+- Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly backup and health check scripts get the changes.
 - **`AUTO_UPDATE=true`?** Redeploy your apps once (`sudo ./patfixit.sh deploy <app>`), so Watchtower sees that it may only report them. `diagnose` lists the ones that still need it. Update them with `sudo ./patfixit.sh update`.
 - The first `update` after this makes a new backup, because older backups don't say how each app was copied.
 - `update` can take longer and take apps offline for a moment, for the backup.
