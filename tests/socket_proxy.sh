@@ -21,7 +21,7 @@ soon() {  # soon SECONDS COMMAND... -> retries until it works
 url()  { echo "http://127.0.0.1:$(awk -v n="$1" '$1 == n {print $2}' "$H/config/apps.map")"; }
 
 # --- the socket exactly as the app sees it, with curl as root next to it
-socket_of() { if docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "patfixit_$1" | grep -q /run/patfixit; then echo /run/patfixit/docker.sock; else echo /var/run/docker.sock; fi; }
+socket_of() { if docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "patfixit_$1" | grep /run/patfixit > /dev/null; then echo /run/patfixit/docker.sock; else echo /var/run/docker.sock; fi; }
 through() {  # through APP CURL_ARGS... PATH
     local app=$1; shift
     docker run --rm --user 0 --network none --volumes-from "patfixit_$app" "$CURL_IMAGE" -s -m 10 --unix-socket "$(socket_of "$app")" "${@:1:$#-1}" "http://docker${*: -1}"
@@ -33,9 +33,9 @@ refused() { local c; c=$(code "$@"); [[ "$c" == 403 || "$c" == 405 ]] || { echo 
 # --- what each app shows its user
 homepage_works() {
     local u; u=$(url homepage)
-    { curl -fsS -m 15 "$u/api/docker/status/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/statuses?server=my-docker"; } 2>/dev/null | grep -q running || return 1
-    { curl -fsS -m 15 "$u/api/docker/stats/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/stats?server=my-docker"; } 2>/dev/null | grep -q memory_stats || return 1
-    curl -fsS -m 15 "$u/api/services" 2>/dev/null | grep -q "CI canary service"   # found by its labels
+    { curl -fsS -m 15 "$u/api/docker/status/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/statuses?server=my-docker"; } 2>/dev/null | grep running > /dev/null || return 1
+    { curl -fsS -m 15 "$u/api/docker/stats/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/stats?server=my-docker"; } 2>/dev/null | grep memory_stats > /dev/null || return 1
+    curl -fsS -m 15 "$u/api/services" 2>/dev/null | grep "CI canary service" > /dev/null   # found by its labels
 }
 dozzle_works() {
     local u host id events; u=$(url dozzle); id=$(docker inspect -f '{{.Id}}' ci-canary | cut -c1-12)
@@ -43,7 +43,7 @@ dozzle_works() {
     grep -q ci-canary <<< "$events" || return 1
     host=$(grep -oE '"host":"[^"]+"' <<< "$events" | head -n 1 | cut -d'"' -f4)
     { curl -sN -m 8 "$u/api/hosts/$host/containers/$id/logs/stream?stdout=1&stderr=1"
-      curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1"; } | grep -q "canary says hello"
+      curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1"; } | grep "canary says hello" > /dev/null
 }
 glances_works() { curl -fsS -m 15 "$(url glances)/api/4/containers" 2>/dev/null | jq -e 'any(.[]; .name == "ci-canary" and (.image | tostring | test("busybox")) and (.memory.usage // .memory_usage // 0) > 0)' > /dev/null; }
 
