@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.." || exit 1
 APPS=(homarr homepage dozzle glances); H=$PATFIXIT_HOME; CURL_IMAGE=curlimages/curl:latest
 PW="Ci-$(openssl rand -hex 12)-Aa1"; SECRET="canary-$(openssl rand -hex 12)"; JAR=$(mktemp)
 trap 'rm -f "$JAR"' EXIT
-bad=0
+bad=0; DOZZLE_LOG=""
 ok()   { echo "ok   $*"; }
 fail() { echo "FAIL $*"; bad=$((bad + 1)); }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
@@ -38,12 +38,12 @@ homepage_works() {
     curl -fsS -m 15 "$u/services" 2>/dev/null | grep "CI canary service" > /dev/null   # found by its labels
 }
 dozzle_works() {
-    local u host id events logs; u=$(url dozzle); id=$(docker inspect -f '{{.Id}}' ci-canary | cut -c1-12)
+    local u host id events; DOZZLE_LOG=""; u=$(url dozzle); id=$(docker inspect -f '{{.Id}}' ci-canary | cut -c1-12)
     events=$(curl -sN -m 8 "$u/api/events/stream")
     grep -q ci-canary <<< "$events" || return 1
     host=$(grep -oE '"host":"[^"]+"' <<< "$events" | head -n 1 | cut -d'"' -f4)
-    logs=$(curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1")   # a stream: curl always ends by its time limit
-    grep -q "canary says hello" <<< "$logs"
+    DOZZLE_LOG=$(curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1&levels=info&levels=debug&levels=trace&levels=warn&levels=error&levels=fatal&levels=unknown")   # a stream: curl always ends by its time limit
+    grep -q "canary says hello" <<< "$DOZZLE_LOG"
 }
 glances_works() { curl -fsS -m 15 "$(url glances)/api/5/containers" 2>/dev/null | jq -e 'any(.. | objects; .name? == "ci-canary" and (.image | tostring | test("busybox")) and (.memory_usage // 0) > 0)' > /dev/null; }
 
@@ -72,7 +72,7 @@ show() {  # show APP -> the raw answers, when a check fails
     case "$1" in
         homarr)   homarr_list ;;
         homepage) for p in "docker/statuses?server=my-docker" "docker/stats?server=my-docker" services; do echo; echo "$p:"; curl -s -m 15 "$u/api/$p" | head -c 500; done ;;
-        dozzle)   curl -sN -m 5 "$u/api/events/stream" | head -c 800; docker logs --tail 5 patfixit_dozzle 2>&1 ;;
+        dozzle)   curl -sN -m 5 "$u/api/events/stream" | head -c 800; printf "\nlast log answer: %s\n" "$DOZZLE_LOG" ;;
         glances)  curl -s -m 15 "$u/api/5/containers" ;;
     esac | head -c 3000 | sed 's/^/     /'; echo
 }
