@@ -32,20 +32,20 @@ refused() { local c; c=$(code "$@"); [[ "$c" == 403 || "$c" == 405 ]] || { echo 
 
 # --- what each app shows its user
 homepage_works() {
-    local u; u=$(url homepage)
-    { curl -fsS -m 15 "$u/api/docker/status/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/statuses?server=my-docker"; } 2>/dev/null | grep running > /dev/null || return 1
-    { curl -fsS -m 15 "$u/api/docker/stats/ci-canary/my-docker" || curl -fsS -m 15 "$u/api/docker/stats?server=my-docker"; } 2>/dev/null | grep memory_stats > /dev/null || return 1
-    curl -fsS -m 15 "$u/api/services" 2>/dev/null | grep "CI canary service" > /dev/null   # found by its labels
+    local u; u="$(url homepage)/api"
+    curl -fsS -m 15 "$u/docker/statuses?server=my-docker" 2>/dev/null | jq -e '.statuses["ci-canary"].status == "running"' > /dev/null || return 1
+    curl -fsS -m 15 "$u/docker/stats?server=my-docker" 2>/dev/null | jq -e '.stats["ci-canary"].mem > 0' > /dev/null || return 1
+    curl -fsS -m 15 "$u/services" 2>/dev/null | grep "CI canary service" > /dev/null   # found by its labels
 }
 dozzle_works() {
-    local u host id events; u=$(url dozzle); id=$(docker inspect -f '{{.Id}}' ci-canary | cut -c1-12)
+    local u host id events logs; u=$(url dozzle); id=$(docker inspect -f '{{.Id}}' ci-canary | cut -c1-12)
     events=$(curl -sN -m 8 "$u/api/events/stream")
     grep -q ci-canary <<< "$events" || return 1
     host=$(grep -oE '"host":"[^"]+"' <<< "$events" | head -n 1 | cut -d'"' -f4)
-    { curl -sN -m 8 "$u/api/hosts/$host/containers/$id/logs/stream?stdout=1&stderr=1"
-      curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1"; } | grep "canary says hello" > /dev/null
+    logs=$(curl -sN -m 8 "$u/api/containers/logs/stream?container=$host/$id&stdout=1&stderr=1")   # a stream: curl always ends by its time limit
+    grep -q "canary says hello" <<< "$logs"
 }
-glances_works() { curl -fsS -m 15 "$(url glances)/api/4/containers" 2>/dev/null | jq -e 'any(.[]; .name == "ci-canary" and (.image | tostring | test("busybox")) and (.memory.usage // .memory_usage // 0) > 0)' > /dev/null; }
+glances_works() { curl -fsS -m 15 "$(url glances)/api/5/containers" 2>/dev/null | jq -e 'any(.. | objects; .name? == "ci-canary" and (.image | tostring | test("busybox")) and (.memory_usage // 0) > 0)' > /dev/null; }
 
 trpc() { curl -sS -m 30 -b "$JAR" -c "$JAR" -H 'Content-Type: application/json' "${@:2}" "$(url homarr)/api/trpc/$1"; }
 homarr_setup() {  # creates the first admin the way the setup screen does, then logs in
@@ -71,9 +71,9 @@ show() {  # show APP -> the raw answers, when a check fails
     local u; u=$(url "$1"); echo "     --- $1 answers:"
     case "$1" in
         homarr)   homarr_list ;;
-        homepage) for p in docker/status/ci-canary/my-docker docker/stats/ci-canary/my-docker "docker/statuses?server=my-docker" "docker/stats?server=my-docker" services; do echo; echo "$p:"; curl -s -m 15 "$u/api/$p" | head -c 500; done ;;
-        dozzle)   curl -sN -m 5 "$u/api/events/stream" | head -c 1500 ;;
-        glances)  curl -s -m 15 "$u/api/4/containers" ;;
+        homepage) for p in "docker/statuses?server=my-docker" "docker/stats?server=my-docker" services; do echo; echo "$p:"; curl -s -m 15 "$u/api/$p" | head -c 500; done ;;
+        dozzle)   curl -sN -m 5 "$u/api/events/stream" | head -c 800; docker logs --tail 5 patfixit_dozzle 2>&1 ;;
+        glances)  curl -s -m 15 "$u/api/5/containers" ;;
     esac | head -c 3000 | sed 's/^/     /'; echo
 }
 all_work() { local a; for a in "${APPS[@]}"; do if soon 60 "${a}_works"; then ok "$a works $1"; else fail "$a works $1"; show "$a"; fi; done; }
