@@ -877,5 +877,20 @@ t "socket: Homepage says when its docker.yaml needs the new path" 'mkdir -p "$DA
 t "socket: Homepage is quiet about an unused docker.yaml" 'mkdir -p "$DATA/homepage/config"; printf "# my-docker:\n#   socket: /var/run/docker.sock\n" > "$DATA/homepage/config/docker.yaml"; out=$(deploy_many homepage 2>&1); [[ "$out" != *"docker.yaml"* ]]'
 t "socket: the proxies count as the app's helpers" 'out=$(app_helpers dozzle "$(printf "patfixit_dozzle\npatfixit_dozzle_socket\n")"); [[ "$out" == dozzle_socket ]]'
 
+# --- log rotation
+RL='L=$LOG_DIR; LOG_MAX_KB=1; big() { head -c 2000 /dev/zero | tr "\0" "${2:-x}" > "$L/$1"; }; first() { head -c 1 "$L/$1"; }; '
+t "logs: every log over the limit is moved aside, small ones stay" "$RL"'big backup.log b; big health.log h; echo small > "$L/patfixit.log"; rotate_logs; [[ $(first backup.log.1)$(first health.log.1) == bh && -f $L/backup.log && ! -s $L/backup.log && $(cat "$L/patfixit.log") == small && ! -e $L/patfixit.log.1 ]]'
+t "logs: three older ones are kept"         "$RL"'for c in 1 2 3 4 5; do big backup.log $c; rotate_logs; done; [[ $(first backup.log.1)$(first backup.log.2)$(first backup.log.3) == 543 && $(ls "$L" | grep -c "^backup.log") -eq 4 ]]'
+t "logs: a job that is still writing loses nothing" "$RL"'big health.log h; exec 7>> "$L/health.log"; rotate_logs; echo "last line" >&7; exec 7>&-; grep -q "last line" "$L/health.log.1"'
+t "logs: the new file has the same rights"  "$RL"'big backup.log; chmod 640 "$L/backup.log"; rotate_logs; [[ $(stat -c %a "$L/backup.log") == 640 && $(stat -c %a "$L/backup.log.1") == 640 ]]'
+t "logs: links and other files are left alone" "$RL"'big real; ln -s "$L/real" "$L/link.log"; big notes.txt; mkdir "$L/dir.log"; rotate_logs; [[ -L $L/link.log && -d $L/dir.log && $(stat -c %s "$L/real" "$L/notes.txt" | sort -u) == 2000 && -z $(ls "$L" | grep "\.1$") ]]'
+t "logs: two at once don't rotate twice"    "$RL"'command -v flock >/dev/null || exit 0; big backup.log; exec 7> "$L/.rotate.lock"; flock 7; rotate_logs; [[ ! -e $L/backup.log.1 ]] || exit 1; exec 7>&-; rotate_logs; [[ -e $L/backup.log.1 ]]'
+t "logs: nothing outside logs/ is touched"  "$RL"'big backup.log; echo b > "$BACKUP/keep.log"; echo d > "$DATA/keep.log"; before=$(find "$BACKUP" "$DATA" -type f -exec md5sum {} + | sort); rotate_logs; [[ "$before" == "$(find "$BACKUP" "$DATA" -type f -exec md5sum {} + | sort)" ]]'
+t "logs: any command rotates them first"    'head -c 6000000 /dev/zero > "$LOG_FILE"; ensure_layout; log "after"; [[ $(stat -c %s "$LOG_FILE.1") -eq 6000000 ]] && grep -q after "$LOG_FILE"'
+t "logs: 4 MB is not yet too big"           'head -c 4000000 /dev/zero > "$LOG_FILE"; ensure_layout; [[ ! -e $LOG_FILE.1 ]]'
+t "logs: the nightly script rotates them too" 'nightly_backup_script > "$BASE/nightly"; head -c 6000000 /dev/zero > "$LOG_DIR/backup.log"; bash "$BASE/nightly" >> "$LOG_DIR/backup.log" 2>&1 && [[ -e $LOG_DIR/backup.log.1 && $(list_backups | wc -l) -eq 1 ]] && grep -aq "backup OK" "$LOG_DIR/backup.log.1"'
+t "logs: so does the scheduled health check" 'health_check_script > "$BASE/health"; head -c 6000000 /dev/zero > "$LOG_DIR/health.log"; bash "$BASE/health" >/dev/null 2>&1; [[ -e $LOG_DIR/health.log.1 && ! -s $LOG_DIR/health.log ]]'
+t "logs: a folder that can't be written doesn't stop anything" 'mv() { return 1; }; LOG_MAX_KB=1; head -c 2000 /dev/zero | tr "\0" x > "$LOG_FILE"; ensure_layout && [[ $(stat -c %s "$LOG_FILE") -eq 2000 ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
