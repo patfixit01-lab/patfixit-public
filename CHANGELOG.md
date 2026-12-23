@@ -51,6 +51,7 @@
 - An existing Homarr with its own data moving to the filtered socket (CI moves Dozzle back and forth).
 - A real Raspberry Pi. A Pi 5 uses 16 KB memory pages, the ARM64 server in CI 4 KB.
 - The migration plans, and Watchtower's nightly schedule (CI runs it once, by hand).
+- Log rotation by cron on a real server (the scripts that cron runs are tested directly).
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
 - An encrypted copy on a real NAS or USB share (CI uses a local folder), keys on a hardware token, and gpg keys with a passphrase.
 
