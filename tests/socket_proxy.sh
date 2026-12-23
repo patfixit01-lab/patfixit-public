@@ -24,7 +24,7 @@ url()  { echo "http://127.0.0.1:$(awk -v n="$1" '$1 == n {print $2}' "$H/config/
 socket_of() { if docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "patfixit_$1" | grep /run/patfixit > /dev/null; then echo /run/patfixit/docker.sock; else echo /var/run/docker.sock; fi; }
 through() {  # through APP CURL_ARGS... PATH
     local app=$1; shift
-    docker run --rm --user 0 --network none --volumes-from "patfixit_$app" "$CURL_IMAGE" -s -m 10 --unix-socket "$(socket_of "$app")" "${@:1:$#-1}" "http://docker${*: -1}"
+    docker run --rm --user 0 --network none --volumes-from "patfixit_$app" "$CURL_IMAGE" -s -m 10 --path-as-is --unix-socket "$(socket_of "$app")" "${@:1:$#-1}" "http://docker${*: -1}"
 }
 code()    { through "$1" -o /dev/null -w '%{http_code}' -X "$2" "$3"; }   # code APP METHOD PATH
 allowed() { [[ "$(code "$@")" == 200 ]]; }
@@ -67,7 +67,16 @@ homarr_cant_restart() {
     [[ "$(docker inspect -f '{{.State.StartedAt}}' ci-canary)" == "$before" ]]
 }
 
-all_work() { local a; for a in "${APPS[@]}"; do check "$a works $1" soon 120 "${a}_works"; done; }
+show() {  # show APP -> the raw answers, when a check fails
+    local u; u=$(url "$1"); echo "     --- $1 answers:"
+    case "$1" in
+        homarr)   homarr_list ;;
+        homepage) for p in docker/status/ci-canary/my-docker docker/stats/ci-canary/my-docker "docker/statuses?server=my-docker" "docker/stats?server=my-docker" services; do echo; echo "$p:"; curl -s -m 15 "$u/api/$p" | head -c 500; done ;;
+        dozzle)   curl -sN -m 5 "$u/api/events/stream" | head -c 1500 ;;
+        glances)  curl -s -m 15 "$u/api/4/containers" ;;
+    esac | head -c 3000 | sed 's/^/     /'; echo
+}
+all_work() { local a; for a in "${APPS[@]}"; do if soon 60 "${a}_works"; then ok "$a works $1"; else fail "$a works $1"; show "$a"; fi; done; }
 
 # --- a container to look at, with a password in its environment and a line in its log
 docker run -d --name ci-canary --restart unless-stopped -e "CANARY_PASSWORD=$SECRET" --label homepage.group=CI --label "homepage.name=CI canary service" \
