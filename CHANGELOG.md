@@ -32,9 +32,10 @@
 - `diagnose` points out apps that an interrupted backup left offline.
 - CI restores a real Postgres from an age copy and from a gpg copy.
 - CI writes data through all eight apps, backs up, restores and reads it back, checks every SQLite database in the archive, and interrupts a backup halfway (SIGTERM and SIGKILL).
+- CI runs the four apps on their filtered sockets, on x86 and ARM64: what they need works, also after restarts of the proxies and of Docker, and 20 kinds of other requests per app are refused.
 
 ### Upgrading
-- **Homarr loses its start, stop, restart, remove and log buttons** the next time you deploy it, and Dozzle its disk usage and network details. Homepage with a `docker.yaml` of your own needs one changed line; the deploy tells you. Until you deploy them, these apps keep the direct Docker socket.
+- **Homarr can no longer start, stop, restart or remove containers, or show their logs**, from the next time you deploy it. Dozzle can no longer show disk usage, or network and volume details. Homepage with a `docker.yaml` of your own needs one changed line; the deploy tells you. Until you deploy them, these apps keep the direct Docker socket.
 - Backups now cause short downtime for the apps above. While Nginx Proxy Manager is copied, every site behind it is unreachable.
 - Backups need more temporary space in `backups/`: as much as these apps' folders take together. A backup that doesn't fit stops before touching any app.
 - Run any command once with `sudo` after updating (`sudo ./patfixit.sh diagnose`), so the installed nightly script gets the change.
@@ -44,6 +45,9 @@
 - `restore` stops at an option it doesn't know. Before, extra words were ignored.
 
 ### Not tested
+- How Homarr's and Dozzle's pages look without the features they lost (CI asks the apps directly, not through a browser), and Docker Swarm.
+- The filtered sockets after a power loss or reboot (CI restarts Docker instead), with rootless Docker, or with SELinux. If Glances ever shows no containers after a reboot, `sudo docker restart patfixit_glances` makes it look again.
+- An existing Homarr with its own data moving to the filtered socket (CI moves Dozzle back and forth).
 - A real Raspberry Pi. A Pi 5 uses 16 KB memory pages, the ARM64 server in CI 4 KB.
 - The migration plans, and Watchtower's nightly schedule (CI runs it once, by hand).
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
