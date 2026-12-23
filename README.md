@@ -1,5 +1,10 @@
 # 💎 PatFixIt
 
+> [!IMPORTANT]
+> **PatFixIt has moved to [patfixit-homelab](https://github.com/patfixit01-lab/patfixit-homelab).** This repository is no longer updated. The new one has everything from here, plus a safer `restore`.
+>
+> `git pull` in an old clone doesn't bring in the new repository. Clone it into its own folder, and keep your old folder if it holds `data/`: your apps and passwords are in there.
+
 **One script to set up and run a self-hosted homelab.** PatFixIt installs Docker, then deploys and manages 30+ popular self-hosted apps — dashboards, media servers, file sync, monitoring, databases and backups — from a friendly terminal menu or straight from the command line.
 
 [![CI](https://github.com/patfixit01-lab/patfixit-public/actions/workflows/shellcheck.yml/badge.svg?branch=main)](https://github.com/patfixit01-lab/patfixit-public/actions/workflows/shellcheck.yml)
