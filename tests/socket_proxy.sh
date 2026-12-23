@@ -108,7 +108,7 @@ for a in "${APPS[@]}"; do
 done
 for a in homarr homepage; do
     for p in /containers/ci-canary/json /v1.51/containers/ci-canary/json /containers/ci-canary/logs?stdout=1 /events?until=1 /images/busybox/json; do check "$a: GET $p" refused "$a" GET "$p"; done
-    check "$a never sees the password" bash -c '! grep -q "$2" <<< "$1"' _ "$(through "$a" "/containers/json?all=1"; through "$a" /containers/ci-canary/json)" "$SECRET"
+    if grep -q "$SECRET" <<< "$(through "$a" "/containers/json?all=1"; through "$a" /containers/ci-canary/json)"; then fail "$a sees the password"; else ok "$a never sees the password"; fi
 done
 check "glances: no logs" refused glances GET "/containers/ci-canary/logs?stdout=1"
 # The documented remainder: these two need the details, and the details hold the environment
