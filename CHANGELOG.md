@@ -18,6 +18,7 @@
 - **A verified backup before an update.** `update`, `deploy` and the menu only give an app with data another image when there is a backup of it from the last 24 hours that passes `verify-backup`. Otherwise one is made. Without one, the app stays as it is and you get an alert.
 - **Pinned versions:** `PIN_<APP>=tag` in `config/patfixit.env`, applied by the next `update` or `deploy`. A value that isn't a tag stops the update of that app, it never falls back to the newest version.
 - After a rolled back update, PatFixIt names the backup to restore if the new version already changed the database.
+- **ARM64 in CI:** a check that every image has an ARM64 build (all of them do, so no app is marked), and a test on an ARM64 server that writes data, backs up, restores and reads it back, with Nginx Proxy Manager and Guacamole included. PatFixIt itself needed no change.
 - [Migration plans](docs/MIGRATIONS.md) for Uptime Kuma 2 and Wazuh 5. Plans only: PatFixIt keeps installing version 1 and 4.14.
 - **Encrypted second copy (optional).** `BACKUP_COPY_ENCRYPT=age` or `gpg` encrypts what goes to `BACKUP_COPY_DIR`, archive and manifest, to a public key (`BACKUP_COPY_RECIPIENT`). The private key never needs to be on the server. If encryption can't work, no copy is made, not even a plain one. The local backup doesn't change.
 - `verify-backup` and `restore` open encrypted copies: `--identity KEY_FILE` for age, root's keyring for gpg.
@@ -39,6 +40,7 @@
 - `restore` stops at an option it doesn't know. Before, extra words were ignored.
 
 ### Not tested
+- A real Raspberry Pi. A Pi 5 uses 16 KB memory pages, the ARM64 server in CI 4 KB.
 - The migration plans, and Watchtower's nightly schedule (CI runs it once, by hand).
 - A power loss during a backup (CI kills the process instead), a large Nextcloud library, and Homarr through its own interface (its database is tested directly).
 - An encrypted copy on a real NAS or USB share (CI uses a local folder), keys on a hardware token, and gpg keys with a passphrase.

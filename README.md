@@ -26,7 +26,7 @@
 | | Minimum | Recommended |
 |---|---|---|
 | OS | Debian, Ubuntu, Raspberry Pi OS, Fedora, CentOS/RHEL, Arch | Ubuntu 22.04+ / Debian 12+ |
-| CPU | 64-bit x86 or ARM (Raspberry Pi 4/5) | x86 with AVX (on a Proxmox VM: CPU type `host`) |
+| CPU | 64-bit x86 or ARM (Raspberry Pi 4/5, [see below](#arm64-and-raspberry-pi)) | x86 with AVX (on a Proxmox VM: CPU type `host`) |
 | RAM | 2 GB (Essentials) | 8 GB (full stack with Immich) |
 | Disk | 10 GB free | Depends on what you deploy (below), plus room for your files |
 | Access | `sudo` / root | |
@@ -43,6 +43,12 @@
 - On Docker 29+ installs, PatFixIt uses the classic image store on a new host (`DOCKER_STORE=classic`). Docker's default containerd store keeps an extra compressed copy of every image and needs noticeably more disk than the table shows. A host that already has apps can move with `sudo ./patfixit.sh migrate-store` ([how it works](docs/TROUBLESHOOTING.md#disk-space)).
 - Under 8 GB of RAM, skip what you don't use rather than running everything: Immich's ML, Paperless, Home Assistant, Activepieces and Nextcloud are the largest. With less RAM, keep swap enabled.
 - MongoDB 5+ needs AVX (x86) or ARMv8.2; without it PatFixIt falls back to `mongo:4.4` ([details](#apps-that-need-extra-setup)).
+
+### ARM64 and Raspberry Pi
+
+Every app in the catalog has an ARM64 image, helper containers included. CI asks the registries on every change and once a week, and runs Nginx Proxy Manager, Guacamole, Vaultwarden, Uptime Kuma, Home Assistant and MongoDB on an ARM64 server. The other apps have an ARM64 image, but aren't started on ARM64 in CI.
+
+CI doesn't run on a Raspberry Pi. On a **Raspberry Pi 5**, Raspberry Pi OS uses 16 KB memory pages (`getconf PAGESIZE` shows `16384`), while the CI server uses 4 KB. Some programs don't start with that, often with `Unsupported system page size` in `sudo docker logs`. If an app does that, add `kernel=kernel8.img` to `/boot/firmware/config.txt` and reboot to use the 4 KB kernel.
 
 Docker and Docker Compose are installed automatically if missing.
 

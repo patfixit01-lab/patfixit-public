@@ -828,5 +828,19 @@ t "watchtower: diagnose finds apps deployed before that" "$G"'kuma; record_app w
 # second copies stay private on a share that gives new files wider rights
 t "second copy: files are private whatever the folder's defaults" 'mkdir -p "$BASE/copy"; BACKUP_COPY_DIR="$BASE/copy"; cp() { command cp "$@"; [[ "${*: -1}" != "$BASE/copy"/* ]] || chmod 666 "${*: -1}"; }; backup_now && [[ $(ls "$BASE/copy" | wc -l) -eq 3 && $(stat -c %a "$BASE/copy"/* | sort -u) == 600 ]]'
 
+# --- the ARM64 check itself, with a fake registry: tests/arm64_images.sh asks the real ones in CI
+A='mkdir -p "$BASE/b"; printf "#!/bin/sh\nexit 0\n" > "$BASE/b/sleep"; cat > "$BASE/b/docker" <<'"'STUB'"'
+#!/usr/bin/env bash
+[[ "$*" == *imagetools* ]] || exit 0
+arm=arm64; [[ "${*: -1}" != "$NO_ARM"* ]] || arm=arm
+[[ "${*: -1}" != "$SILENT"* ]] || exit 1
+echo "{\"manifests\": [{\"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"platform\": {\"os\": \"linux\", \"architecture\": \"$arm\"}}]}"
+STUB
+   chmod +x "$BASE/b/"*; check() { NO_ARM="${1:-none}" SILENT="${2:-none}" PATH="$BASE/b:$PATH" bash "$(dirname "$SCRIPT")/tests/arm64_images.sh"; }; '
+t "arm64 check: passes when every image has it, and covers every app" "$A"'out=$(check) && for a in "${APP_ORDER[@]}"; do grep -q "^$a " <<< "$out" || exit 1; done'
+t "arm64 check: includes helpers and both MongoDB versions" "$A"'out=$(check); for i in "$GUACD_IMAGE" "$IMMICH_DB_IMAGE" "$IMMICH_ML_IMAGE" mongo:latest mongo:4.4.18; do grep -qF " $i " <<< "$out" || exit 1; done'
+t "arm64 check: an image without it fails"  "$A"'! out=$(check guacamole/guacd) && [[ "$out" == *"FAIL guacamole: guacamole/guacd"*"no ARM64"* ]]'
+t "arm64 check: a silent registry fails"    "$A"'! out=$(check none jc21/) && [[ "$out" == *"FAIL nginx-proxy-manager"*"answer"* ]]'
+
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

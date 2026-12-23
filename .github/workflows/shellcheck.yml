@@ -70,6 +70,15 @@ jobs:
       - name: Validate every app's compose file
         run: bash tests/compose_validate.sh
 
+  arm64-images:
+    # Does every image still have an ARM64 build? Also runs weekly, because most apps use :latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Ask the registries
+        run: bash tests/arm64_images.sh
+
   secret-scan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -620,10 +629,54 @@ jobs:
         if: failure()
         run: sudo docker ps -a; sudo tail -n 60 /opt/patfixit-ci/logs/patfixit.log
 
+  arm64-smoke:
+    # Real apps on an ARM64 server. GitHub's runner uses 4K memory pages; a Raspberry Pi 5 can use 16K, so this doesn't prove that
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    needs: [compose-validate]
+    env:
+      PF: sudo env PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=60 NON_INTERACTIVE=true VERIFY_TIMEOUT=240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: The runner
+        run: |
+          uname -m; getconf PAGESIZE; docker version --format '{{.Server.Version}} {{.Server.Arch}}'; docker compose version; df -h / | tail -1
+          [[ "$(uname -m)" == aarch64 ]]
+      - name: Unit tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq age gnupg > /dev/null
+          bash tests/run.sh
+      - name: Use one address if the runner itself holds port 443   # see deploy-access
+        run: |
+          if sudo ss -Hltnp | grep -E ':443 '; then
+            sudo env PATFIXIT_HOME=/opt/patfixit-ci bash -c 'source ./patfixit.sh; ensure_layout; load_config; set_config PROXY_BIND 127.0.0.1'
+          fi
+      - name: Nginx Proxy Manager and others - write, back up, restore, read back
+        run: sudo env CI=true PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=30 NON_INTERACTIVE=true bash tests/backup_apps.sh nginx-proxy-manager vaultwarden uptime-kuma homeassistant
+      - name: Guacamole, with its own Postgres, and MongoDB
+        run: |
+          $PF ./patfixit.sh deploy guacamole mongodb
+          $PF tools/release.sh verify
+          port=$(awk '$1 == "guacamole" {print $2}' /opt/patfixit-ci/config/apps.map)
+          pw=$(sudo grep -m1 '^GUACAMOLE_ADMIN_PASSWORD=' /opt/patfixit-ci/secrets/credentials.env | cut -d= -f2-)
+          login() { curl -s -o /dev/null -w '%{http_code}' --data-urlencode username=guacadmin --data-urlencode "password=$1" "http://127.0.0.1:$port/api/tokens"; }
+          [[ "$(login "$pw")" == 200 ]]
+          [[ "$(login guacadmin)" == 403 ]]
+      - name: Every image really is ARM64
+        run: |
+          for c in $(sudo docker ps -q --filter name=patfixit_); do
+            sudo docker inspect -f '{{.Name}} {{.Image}}' "$c" | while read -r name id; do echo "$name $(sudo docker image inspect -f '{{.Architecture}}' "$id")"; done
+          done | tee archs
+          [[ $(wc -l < archs) -ge 8 ]]
+          if grep -v ' arm64$' archs; then echo "not ARM64"; exit 1; fi
+      - name: Logs on failure
+        if: failure()
+        run: df -h /; sudo docker ps -a; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $c"; sudo docker logs --tail 40 "$c" 2>&1; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access, backup-apps, safe-updates]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access, backup-apps, safe-updates, arm64-images, arm64-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
