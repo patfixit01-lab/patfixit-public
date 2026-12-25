@@ -4,6 +4,7 @@
 
 ### Added
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
+- **PatFixIt Console** in `console/`: the Windows app for safe shutdown over SSH. Its logic is now a module without a window, with tests on Windows PowerShell 5.1 and PowerShell 7. Your own devices go in `console/devices.local.json`, which git ignores. **Its SAFE TO UNPLUG can still be wrong in known cases**, listed in `docs/ROADMAP.md`.
 
 ### Changed
 - `.gitattributes` keeps LF line endings in shell scripts, so a copy cloned on Windows also runs on Linux.
@@ -13,6 +14,7 @@
 
 ### Not tested
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
+- The Console against a real device, and a real power-off. The window was only started, with example devices.
 
 ## 20.0.0
 
