@@ -4,17 +4,26 @@
 
 ### Added
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
-- **PatFixIt Console** in `console/`: the Windows app for safe shutdown over SSH. Its logic is now a module without a window, with tests on Windows PowerShell 5.1 and PowerShell 7. Your own devices go in `console/devices.local.json`, which git ignores. **Its SAFE TO UNPLUG can still be wrong in known cases**, listed in `docs/ROADMAP.md`.
+- **PatFixIt Console** in `console/`: the Windows app for safe shutdown over SSH. Its logic is now a module without a window, with tests on Windows PowerShell 5.1 and PowerShell 7. Your own devices go in `console/devices.local.json`, which git ignores. Known limits are in `docs/ROADMAP.md`.
 
 ### Changed
 - `.gitattributes` keeps LF line endings in shell scripts, so a copy cloned on Windows also runs on Linux.
+
+### Fixed
+- Console: SAFE TO UNPLUG could be shown wrongly when this PC lost its network, when the SSH connection dropped while the power-off was being sent, and when the PC slept or its clock changed. Now the device must confirm the command (otherwise: "Not confirmed"), another device on the same network must answer all the time (otherwise: "Cannot verify"), and time is measured with a clock that a time change can't move. SAFE is taken away when this PC can no longer check it.
+- Console: a slow SD card no longer makes a power-off look failed while the device is shutting down. If writing the disk doesn't finish, nothing is powered off.
+- Console: a device that stopped answering while it waited its turn is no longer sent the command.
+- Console: two lost pings no longer count as a finished reboot.
+- Console: the second click acts on the devices you saw at the first click, never on more. Installing updates and other changing commands now ask first, and a slow double-click no longer confirms.
+- Console: the log no longer holds the full command text, and text from a device can't add lines to it.
+- Console: odd health data can't cause errors, addresses such as `192.0.2.010` are refused, and Posh-SSH is installed in a fixed version (4.0.0).
 
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
 
 ### Not tested
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
-- The Console against a real device, and a real power-off. The window was only started, with example devices.
+- The Console against a real device, and a real power-off. The power-off job was tested against an SSH server in a container with a fake `poweroff`. The window was only started, with example devices.
 
 ## 20.0.0
 
