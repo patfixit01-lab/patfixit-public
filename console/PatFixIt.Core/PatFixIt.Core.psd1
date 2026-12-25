@@ -7,11 +7,11 @@
     Description       = 'Logic of PatFixIt Console: device state, SSH jobs, network scan, health parsing and command checks.'
     PowerShellVersion = '5.1'
     FunctionsToExport = @(
-        'New-Device', 'Set-Phase', 'Update-DeviceState', 'Test-DeviceBusy', 'Test-CanPowerOff', 'Test-Confirm'
+        'Get-MonotonicSeconds', 'New-Device', 'Set-Phase', 'Test-ReferenceUp', 'Test-JustReplied', 'Update-DeviceState', 'Test-DeviceBusy', 'Test-CanPowerOff', 'Test-Confirm'
         'Start-Background', 'Start-ShutdownJob', 'Start-CommandJob', 'Test-SshUser'
         'Start-ScanJob', 'Test-IPv4', 'ConvertTo-ScanPrefix'
         'Get-HealthCommand', 'ConvertFrom-HealthText'
-        'Get-CommandPreset', 'Test-NeedsTerminal', 'Test-PowersOff', 'Test-ChangesDevice'
+        'Get-CommandPreset', 'Get-CommandLabel', 'ConvertTo-LogText', 'Test-NeedsTerminal', 'Test-PowersOff', 'Test-ChangesDevice'
         'Import-DeviceConfig'
     )
     CmdletsToExport   = @()
