@@ -23,6 +23,10 @@ Describe 'ConvertFrom-HealthText' {
         ConvertFrom-HealthText 'Error: Permission denied (password).' | Should -BeNullOrEmpty
         ConvertFrom-HealthText '' | Should -BeNullOrEmpty
     }
+    It 'survives nonsense from a device: <T>' -ForEach @(
+        @{ T = "U=60`nL=1`nC=0" }, @{ T = "U=60`nM=99999999999" }, @{ T = "U=60`nT=abc`nD=x" }
+        @{ T = "U=60`nV=0xFFFFFFFFFFFFFFFFFFFF" }, @{ T = 'U=1e400' }, @{ T = 'U=nope' }
+    ) { { ConvertFrom-HealthText $T } | Should -Not -Throw }
     It 'explains power flags <Flags>' -ForEach @(
         @{ Flags = '0x50005'; Text = 'LOW VOLTAGE NOW*' }
         @{ Flags = '0x50000'; Text = 'Low voltage since boot.' }
