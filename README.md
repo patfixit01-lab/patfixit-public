@@ -320,6 +320,12 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 | Homarr can't show logs or restart containers | By design: it can only look. Use Dozzle and Portainer, or [switch back](docs/DOCKER-SOCKET.md#switching-back) |
 | Homarr adds apps as `http://localhost:<port>` | Homarr can't know this server's address, so Docker imports get a `localhost` placeholder (0.x and 1.x). Set *Usual server address* to `http://<server IP>` in Homarr's setup *before* importing, or edit each app's address afterwards. `./patfixit.sh urls` lists the right addresses, and `deploy homarr` now prints this reminder |
 
+## PatFixIt Console
+
+A separate Windows app in [`console/`](console/README.md) that checks and shuts down several Linux devices over SSH, and says **SAFE TO UNPLUG** when the evidence supports it, for example before you cut the power of a PoE-powered Raspberry Pi. It is early and has not been tested on a real device yet: read [its warning](console/README.md) first.
+
+**Planned, not built yet:** a web version with a login, for a browser on Windows, Linux or a phone, on your own network or through a VPN. See the [roadmap](docs/ROADMAP.md).
+
 ## Uninstall
 
 Menu → Advanced Settings → **Uninstall**. You choose whether to keep or delete `~/patfixit` (deleting requires typing `DELETE`).
