@@ -5,6 +5,9 @@
 ### Added
 - `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
 
+### Changed
+- `.gitattributes` keeps LF line endings in shell scripts, so a copy cloned on Windows also runs on Linux.
+
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
 
