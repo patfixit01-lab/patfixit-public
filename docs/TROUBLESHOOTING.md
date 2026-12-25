@@ -28,7 +28,7 @@ Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`). Ne
 
 **`verify-backup`: "Checksum MISMATCH".** The archive changed after it was made. Use another backup and don't restore this one.
 
-**"needs port … which is used by …".** Nginx Proxy Manager, Wazuh and RustDesk use port numbers that can't change. See what has them: `sudo ss -ltnp '( sport = :80 or sport = :443 )'` and `sudo docker ps --filter publish=80`. If it's your own Nginx Proxy Manager, [keep it](../README.md#already-running-nginx-proxy-manager).
+**"needs port … which is used by …".** Nginx Proxy Manager, Wazuh and KuKu relay use port numbers that can't change. See what has them: `sudo ss -ltnp '( sport = :80 or sport = :443 )'` and `sudo docker ps --filter publish=80`. If it's your own Nginx Proxy Manager, [keep it](../README.md#already-running-nginx-proxy-manager).
 
 **Guacamole's database never becomes healthy on the first deploy.** Its first-time setup was interrupted, for example by a power cut. Check with `sudo ./patfixit.sh logs guacamole --all`. If you have never logged in, start over with `sudo ./patfixit.sh purge guacamole` and deploy it again. `purge` deletes its data, so don't do this once you have connections set up; restore a backup instead.
 

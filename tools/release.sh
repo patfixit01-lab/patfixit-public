@@ -130,6 +130,11 @@ functional_check() {
             code=$(http_code "$url/")
             [[ "$code" == 200 ]] && { echo "GET / -> 200; database and guacd running"; return 0; }
             echo "GET / -> $code"; return 1 ;;
+        rustdesk) echo "no web UI; container running"; return 0 ;;   # retired, but may still be deployed
+        kuku-relay)
+            body=$(http_body "$url/healthz")
+            [[ "$body" == *'"ok":true'* && "$body" == *'"mode":"self_hosted"'* ]] && { echo "GET /healthz -> ok, private mode"; return 0; }
+            echo "GET /healthz -> '${body:0:60}'"; return 1 ;;
         activepieces)
             code=$(http_code "$url/api/v1/flags")
             [[ "$code" == 200 ]] && { echo "GET /api/v1/flags -> 200"; return 0; }
