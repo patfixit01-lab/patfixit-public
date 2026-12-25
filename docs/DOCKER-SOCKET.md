@@ -55,6 +55,8 @@ sudo docker restart patfixit_homepage
 
 Set `SOCKET_PROXY=false` in `config/patfixit.env` and deploy the app again. It gets the direct socket and its proxy is removed. The empty volume `<app>_socket` stays. For Homepage, change the path in `docker.yaml` back.
 
+**Restoring a backup from before 20.0.0** also brings back the direct socket, because the old compose files come with it. Deploy the app again to filter it.
+
 ## Not covered
 
 - Portainer, Yacht, Dockhand and Watchtower manage containers, so they keep the direct socket.

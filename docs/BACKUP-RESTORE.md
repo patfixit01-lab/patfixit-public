@@ -142,7 +142,10 @@ sudo ./patfixit.sh restore patfixit_2026-01-01_020000.tar.gz
 2. Apps are stopped. If one keeps running, the restore stops there and starts the apps again.
 3. Your current `data/`, `config/` and `secrets/` are **moved** to `pre-restore_<date>/` inside your PatFixIt folder, not deleted. If one can't be moved (for example because `data/` is itself a mount point), everything is put back and the restore stops.
 4. The archive is unpacked and apps are started. If some don't start, you're told to check `status`, and where your previous data is.
-5. If unpacking fails, your previous folders are put back automatically.
+5. If unpacking fails, or the paths in a compose file can't be updated, your previous folders are put back automatically and the apps are started again. The same happens when the restore is interrupted (Ctrl-C, a lost SSH session). Once the data is complete and apps are starting, an interruption keeps the restored data; start the remaining apps with Maintenance → Start all apps.
+6. After a `kill -9` or a power loss nothing can be put back automatically. Your previous folders are then still in `pre-restore_<date>/`; see below for undoing a restore.
+
+**Apps you installed after the backup was made** aren't in it. They are stopped and no longer listed, and the restore names them. Their data is in `pre-restore_<date>/data/`. To get one back, copy its folder to `data/`, copy its passwords from `pre-restore_<date>/secrets/credentials.env` to `secrets/credentials.env`, and then deploy it again.
 
 ### Restore on a new server
 

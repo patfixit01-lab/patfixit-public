@@ -691,10 +691,28 @@ jobs:
         if: failure()
         run: df -h /; sudo docker ps -a; sudo tail -n 40 /opt/patfixit-ci/logs/patfixit.log; for c in $(sudo docker ps -aq --filter name=patfixit_); do echo "=== $(sudo docker inspect -f '{{.Name}}' "$c")"; sudo docker logs --tail 40 "$c" 2>&1; done
 
+  kuku-relay:
+    # The KuKu relay with its real image, and an existing RustDesk after it left the catalog
+    name: kuku-relay (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    needs: [compose-validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Real relay, and a RustDesk from before
+        run: sudo env CI=true PATFIXIT_HOME=/opt/patfixit-ci PATFIXIT_STARTUP_WAIT=20 NON_INTERACTIVE=true VERIFY_TIMEOUT=120 bash tests/kuku_relay.sh
+      - name: Logs on failure
+        if: failure()
+        run: sudo docker ps -a; sudo tail -n 40 /opt/patfixit-ci/logs/patfixit.log; for c in patfixit_kuku-relay patfixit_rustdesk; do echo "=== $c"; sudo docker logs --tail 40 "$c" 2>&1 | sed -E 's/(Access Key|Import Code).*/\1 hidden/'; done
+
   release:
     # Publishes a GitHub release for a v* tag, only after every other job has passed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access, backup-apps, safe-updates, arm64-images, arm64-smoke, socket-proxy]
+    needs: [lint-and-test, compose-validate, secret-scan, deploy-smoke, migrate-store, deploy-media, deploy-security, deploy-access, backup-apps, safe-updates, arm64-images, arm64-smoke, socket-proxy, kuku-relay]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

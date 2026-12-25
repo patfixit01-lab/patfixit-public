@@ -113,7 +113,7 @@ In a terminal, `purge`, `restore` and `cleanup` ask for confirmation. Scripts an
 
 Ports are the defaults. If one is taken, PatFixIt picks the next free port and remembers it. Each deploy checks the remembered port again: if another program has taken it since, the app moves to a free one and you get a warning with the new number.
 
-Some ports never move, because clients or your router expect exactly those numbers: 80 and 443 (Nginx Proxy Manager), 1514, 1515 and 55000 (Wazuh), and 21115, 21116 and 21118 (RustDesk). If one is taken, that app's deploy stops before changing anything and names what is using it. No other app is ever given one of these ports.
+Some ports never move, because clients or your router expect exactly those numbers: 80 and 443 (Nginx Proxy Manager), 1514, 1515 and 55000 (Wazuh), and 17690 (KuKu relay). If one is taken, that app's deploy stops before changing anything and names what is using it. No other app is ever given one of these ports.
 
 | App | Category | Port | Notes |
 |---|---|---|---|
@@ -142,7 +142,7 @@ Some ports never move, because clients or your router expect exactly those numbe
 | `homeassistant` | Automation | 8123 | Home automation |
 | `activepieces` | Automation | 8032 | Workflow automation |
 | `ntfy` | Communication | 8087 | Push notifications |
-| `rustdesk` | Communication | 21116 | Remote desktop ID server (hbbs) |
+| `kuku-relay` | Communication | 17690 | Relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app |
 | `watchtower` | Maintenance | — | Nightly check for new images (reports only; with `AUTO_UPDATE=true` it installs them for apps without a database) |
 | `grafana` | Metrics (Grafana + cAdvisor) | 3000 | Dashboards & graphs |
 | `cadvisor` | Metrics (Grafana + cAdvisor) | 8080 | Per-container resource usage |
@@ -160,7 +160,8 @@ Some ports never move, because clients or your router expect exactly those numbe
 - **Paperless-ngx** — needs the `redis` app (added automatically).
 - **Vaultwarden** — the web vault only works over **HTTPS**. Put it behind your own reverse proxy, or reach it through a VPN/tunnel that provides HTTPS.
 - **Scrutiny** — edit `data/scrutiny/docker-compose.yml` to pass your disks in (`devices:`).
-- **RustDesk** — this is the ID server (`hbbs`) only; add a relay (`hbbr`) if your clients need one.
+- **KuKu relay** — passes connections between devices that run KuKu Remote, when they can't reach each other directly. Install that app on your devices yourself. Add your server's address and port 17690 there, with `KUKU_RELAY_KEY` from `secrets/credentials.env` (the relay also writes this key to its own log). It runs in private mode, with self-updates off, no rights, and nothing stored. The project is new and, as far as we know, has had no independent security audit: use it on your own network or a VPN, and don't forward port 17690 on your router. The version is fixed, because new ones come out almost daily; `PIN_KUKU_RELAY` picks another.
+- **RustDesk** — no longer in the catalog. If you already have it, it keeps running, and `deploy`, `update`, `backup` and `remove` still work for it. A new one can't be deployed.
 - **Homarr** — new installs get Homarr 1.x. On first visit, set **Usual server address** to your server's IP, so apps imported from Docker don't get `http://localhost` URLs. Existing 0.x installs stay on 0.x, because 1.x can't read its data; the deploy output shows how to move to 1.x and import your old dashboards.
 - **Watchtower** — checks **every** container on the server each night at 04:00, including ones PatFixIt didn't create. By default it only reports new images; update when you're ready with `sudo ./patfixit.sh update`. Set `AUTO_UPDATE=true` in `config/patfixit.env` and redeploy your apps to install updates automatically. Apps with a database are only reported even then, because Watchtower makes no backup first. Since 19.8.0 PatFixIt uses the maintained fork `nickfedor/watchtower`; the original `containrrr/watchtower` was archived in December 2025 and fails on Docker 29. Existing installs move with `sudo ./patfixit.sh deploy watchtower` (`diagnose` reminds you).
 - **Wazuh** — the manager only (no indexer or dashboard, which need far more RAM). Agents enroll on port 1515 and send events on 1514; point them at your server's IP. Alerts are kept in `data/wazuh/logs/alerts/`. The API listens on `127.0.0.1:55000` only, as user `wazuh-wui` with a generated password in `secrets/credentials.env` (the image's published default is replaced). Filebeat inside the container logs connection errors because there is no indexer; that is expected. Installs from before 19.8.0 kept agent keys inside the container: redeploy once and re-enroll your agents.

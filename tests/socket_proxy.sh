@@ -139,9 +139,17 @@ check "its proxy is gone" bash -c '! docker inspect patfixit_dozzle_socket > /de
 check "the other proxies are not" docker inspect patfixit_homarr_socket patfixit_homepage_socket patfixit_glances_socket -f ' '
 check "no volume was deleted" test "$volumes" == "$(docker volume ls -q | sort)"
 check "dozzle works on the direct socket" soon 60 dozzle_works
+check "backup" ./patfixit.sh backup
+old=$(find "$H/backups" -name 'patfixit_*.tar.gz' -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
 sed -i 's/^SOCKET_PROXY=.*/SOCKET_PROXY=true/' "$H/config/patfixit.env"
 check "dozzle deploys with SOCKET_PROXY=true" ./patfixit.sh deploy dozzle
 check "dozzle works through its proxy again" soon 60 dozzle_works
 check "and can't restart anything" refused dozzle POST /containers/ci-canary/restart
+
+echo "== Restoring a backup from before dozzle had its proxy"
+check "restore" ./patfixit.sh restore "$old"
+check "dozzle's proxy is gone" bash -c '! docker inspect patfixit_dozzle_socket > /dev/null 2>&1'
+all_work "after the restore"
+check "health is happy after the restore" soon 120 ./patfixit.sh health
 
 echo; echo "$bad failed"; (( bad == 0 ))

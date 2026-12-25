@@ -488,6 +488,32 @@ t "restore into another folder fixes paths" 'deploy_many ntfy duplicati it-tools
                                             f="$new/data/ntfy/docker-compose.yml"; d="$new/data/duplicati/docker-compose.yml"
                                             [[ $(cat "$new/data/ntfy/f") == one && $(stat -c %a "$f") == 600 ]] && grep -qF -- "- $new/data/ntfy/cache:" "$f" && grep -qF -- "- $new/backups:/backups" "$d" && grep -qF -- "- $new/data:/source:ro" "$d" && ! grep -rqF -- "- $BASE/" "$new/data"'
 
+# The archive passes verify-backup, but unpacking it over the live folders goes wrong (disk full, Ctrl-C, a lost SSH session)
+X="$R"'unpack() { command tar "$@"; echo half > $DATA/ntfy/f; rm -rf "$SECRETS"; }; '
+t "restore: a failed unpack puts everything back" "$X"'tar() { if [[ "$*" == *"-C $BASE" ]]; then unpack "$@"; return 2; fi; command tar "$@"; }; : > "$FAKE_LOG"
+                                            ! restore_backup "$b" >/dev/null 2>&1 && [[ $(cat $DATA/ntfy/f) == two && -f "$CREDS_FILE" && -f "$APPS_FILE" ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null && grep -q "compose up -d" "$FAKE_LOG"'
+# during SIGNAL COMMAND...: runs a restore, waits until $BASE/now exists, then sends SIGNAL; the output is in $BASE/out
+K='during() { local sig=$1; shift; "$@" > "$BASE/out" 2>&1 & p=$!; for _ in $(seq 100); do [[ -e "$BASE/now" ]] && break; sleep 0.1; done; [[ -e "$BASE/now" ]] || { echo "never got there"; exit 1; }
+              : > "$FAKE_LOG"; kill -"$sig" $p; wait $p; [[ $? -eq 130 ]] || { echo "wrong exit code"; exit 1; }; }; '
+for sig in TERM HUP; do
+    t "restore: SIG$sig while unpacking puts everything back" "$X$K"'tar() { if [[ "$*" == *"-C $BASE" ]]; then unpack "$@"; touch "$BASE/now"; sleep 1; return 0; fi; command tar "$@"; }; during '"$sig"' restore_backup "$b"
+                                            [[ $(cat $DATA/ntfy/f) == two && -f "$CREDS_FILE" ]] && grep -q "compose up -d" "$FAKE_LOG" && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+done
+t "restore: a compose path that can't be updated puts everything back" "$R"'rebase_compose_paths() { return 1; }; : > "$FAKE_LOG"; ! restore_backup "$b" >/dev/null 2>&1 && grep -q "compose stop" "$FAKE_LOG" || exit 1
+                                            grep -qE "compose (up|start)" "$FAKE_LOG" || { echo "apps were left stopped"; exit 1; }
+                                            [[ $(cat $DATA/ntfy/f) == two ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore: stopped while checking the backup changes nothing" "$R$K"'verify_backup() { touch "$BASE/now"; sleep 1; }; during TERM restore_backup "$b"
+                                            [[ $(cat $DATA/ntfy/f) == two ]] && grep -q "Nothing was changed" "$BASE/out" && ! grep -q compose "$FAKE_LOG" && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "restore: stopped while stopping apps starts them again" "$R$K"'eval "real_$(declare -f compose_each)"; compose_each() { real_compose_each "$@"; [[ "$1" != stop ]] || { touch "$BASE/now"; sleep 1; }; }; during TERM restore_backup "$b"
+                                            [[ $(cat $DATA/ntfy/f) == two ]] && grep -q "compose up -d" "$FAKE_LOG"'
+t "restore: stopped while starting apps keeps the restored data" "$R$K"'ensure_network() { touch "$BASE/now"; sleep 1; }; during TERM restore_backup "$b"
+                                            [[ $(cat $DATA/ntfy/f) == one && $(cat "$BASE"/pre-restore_*/data/ntfy/f) == two ]] && grep -q "The data was restored" "$BASE/out"'
+t "restore: stopped with an encrypted copy leaves nothing decrypted" "$R$K"'age() { cp "$6" "$5"; }; cp "$BACKUP/$b" "$BASE/$b.age"; echo key > "$BASE/key"
+                                            compose_each() { [[ "$1" != stop ]] || { touch "$BASE/now"; sleep 1; }; }; during TERM restore_backup "$BASE/$b.age" --identity "$BASE/key"
+                                            [[ $(cat $DATA/ntfy/f) == two ]] && ! ls -d "$BACKUP"/.decrypt.* 2>/dev/null'
+t "restore: names apps that aren't in the backup" "$R"'deploy_many dozzle >/dev/null 2>&1; out=$(restore_backup "$b" 2>&1) && [[ "$out" == *"no longer listed: dozzle"* && -d "$(echo "$BASE"/pre-restore_*)/data/dozzle" ]]'
+t "restore: no such warning when every app is in it" "$R"'out=$(restore_backup "$b" 2>&1) && [[ "$out" != *"no longer listed"* ]]'
+
 # A certificate for "localhost" served on port 18767; the clock is moved past its end instead of making an expired one
 L='openssl req -x509 -newkey rsa:2048 -nodes -keyout "$BASE/k.pem" -out "$BASE/c.pem" -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
    openssl s_server -accept 18767 -cert "$BASE/c.pem" -key "$BASE/k.pem" -quiet >/dev/null 2>&1 & p=$!; sleep 1; '
@@ -531,9 +557,9 @@ t "port: other address isn't a conflict for a saved port" "$P"'echo dozzle:8888 
 t "port: two apps never get the same one"  "$P"'a=$(get_port one 9100); b=$(get_port two 9100); [[ $a == 9100 && $b == 9101 ]]'
 t "port: listener forms are understood"    "$P"'L="tcp [::]:81"; port_in_use 81 tcp 127.0.0.1 && ! port_in_use 81 udp && ! port_in_use 8 && L="udp 127.0.0.53%lo:53" && port_in_use 53 udp && ! port_in_use 53 tcp'
 t "port: no free port left is an error"    "$P"'port_in_use() { return 0; }; ! get_port demo 65530 2>/dev/null && [[ ! -s "$PORTS_FILE" ]]'
-t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 21115) == 21117 ]]'
+t "port: fixed ports are never handed out" "$P"'[[ $(get_port demo 1514) == 1516 && $(get_port demo2 17690) == 17691 ]]'
 t "port: taken fixed port stops the deploy" "$P"'L="tcp 0.0.0.0:1514"; OWN=siem; ! out=$(deploy_many wazuh 2>&1) && [[ "$out" == *"needs port 1514/tcp"*"container siem"* && ! -d $DATA/wazuh && ! -s "$PORTS_FILE" ]]'
-t "port: rustdesk checks UDP separately"   "$P"'L="udp 0.0.0.0:21116"; ! check_fixed_ports rustdesk 2>/dev/null && L="udp 0.0.0.0:21115" && check_fixed_ports rustdesk'
+t "port: kuku-relay checks UDP separately" "$P"'L="udp 0.0.0.0:17690"; ! check_fixed_ports kuku-relay 2>/dev/null && L="udp 0.0.0.0:17691" && check_fixed_ports kuku-relay'
 t "port: redeploy with fixed ports works"  "$P"'deploy_many wazuh >/dev/null 2>&1; L="tcp 0.0.0.0:1514
 tcp 0.0.0.0:1515
 tcp 127.0.0.1:55000"; OWN=patfixit_wazuh; deploy_many wazuh >/dev/null 2>&1 && [[ $(app_port_of wazuh) == 1515 ]]'
@@ -876,6 +902,36 @@ t "socket: a normal deploy removes nothing" ': > "$FAKE_LOG"; deploy_many dozzle
 t "socket: Homepage says when its docker.yaml needs the new path" 'mkdir -p "$DATA/homepage/config"; y=$DATA/homepage/config/docker.yaml; printf "my-docker:\n  socket: /var/run/docker.sock\n" > "$y"; before=$(md5sum "$y"); out=$(deploy_many homepage 2>&1); [[ "$out" == *"/run/patfixit/docker.sock"* && "$(md5sum "$y")" == "$before" ]]'
 t "socket: Homepage is quiet about an unused docker.yaml" 'mkdir -p "$DATA/homepage/config"; printf "# my-docker:\n#   socket: /var/run/docker.sock\n" > "$DATA/homepage/config/docker.yaml"; out=$(deploy_many homepage 2>&1); [[ "$out" != *"docker.yaml"* ]]'
 t "socket: the proxies count as the app's helpers" 'out=$(app_helpers dozzle "$(printf "patfixit_dozzle\npatfixit_dozzle_socket\n")"); [[ "$out" == dozzle_socket ]]'
+
+t "socket: restoring a backup from before the proxies removes only the proxy it no longer has" 'SOCKET_PROXY=false; deploy_many dozzle >/dev/null 2>&1; SOCKET_PROXY=true; deploy_many homepage >/dev/null 2>&1; backup_now >/dev/null 2>&1; b=$(list_backups | head -n 1)
+    deploy_many dozzle >/dev/null 2>&1; : > "$FAKE_LOG"; restore_backup "$b" >/dev/null 2>&1 && [[ "$(grep -E "docker (rm|volume)" "$FAKE_LOG")" == "docker rm -f patfixit_dozzle_socket" ]] || { echo "removed: $(grep "docker rm" "$FAKE_LOG")"; exit 1; }'
+
+# --- KuKu relay. Real relay: tests/kuku_relay.sh, in CI
+KR='mkdir -p "$DATA/kuku-relay"; write_compose kuku-relay 0.0.0.0 17690 "$DATA/kuku-relay"; f=$DATA/kuku-relay/docker-compose.yml
+    ask() { python3 -c "import re, sys, yaml; a = yaml.safe_load(open(sys.argv[1]))[\"services\"][\"kuku-relay\"]; e = a[\"environment\"]; sys.exit(0 if eval(sys.argv[2]) else 1)" "$f" "$1"; }; '
+t "kuku: private mode, no self-updates"     "$KR"'ask "e[\"RELAY_MODE\"] == \"self-hosted\" and str(e[\"RELAY_AUTO_UPDATE\"]).lower() == \"false\" and not any(\"ENROLL\" in k or \"CLOUD\" in k for k in e)"'
+t "kuku: gets a generated key that stays the same" "$KR"'k=$(grep -m1 "^KUKU_RELAY_KEY=" "$CREDS_FILE" | cut -d= -f2-); [[ ${#k} -ge 32 ]] && ask "e[\"KUKU_RELAY_KEY\"] == \"$k\"" && write_compose kuku-relay 0.0.0.0 17690 "$DATA/kuku-relay" && ask "e[\"KUKU_RELAY_KEY\"] == \"$k\""'
+t "kuku: a fixed version, TCP and UDP on 17690" "$KR"'ask "re.fullmatch(r\"ghcr.io/kukuvm/kuku-relay:v[0-9.]+\", a[\"image\"]) and sorted(a[\"ports\"]) == [\"0.0.0.0:17690:17690\", \"0.0.0.0:17690:17690/udp\"]"'
+t "kuku: no rights, no host folders, no Docker" "$KR"'ask "a[\"cap_drop\"] == [\"ALL\"] and a[\"read_only\"] is True and a[\"security_opt\"] == [\"no-new-privileges:true\"] and \"volumes\" not in a"'
+t "kuku: tells clients this server's address" "$KR"'ask "e[\"RELAY_PUBLIC_IP\"] == \"192.0.2.10\""'
+t "kuku: the deploy says where the key is, but not the key" 'out=$(deploy_many kuku-relay 2>&1); k=$(grep -m1 "^KUKU_RELAY_KEY=" "$CREDS_FILE" | cut -d= -f2-); [[ "$out" == *"KUKU_RELAY_KEY"*"$CREDS_FILE"* && "$out" != *"$k"* && "$out" == *"router"* ]]'
+t "kuku: keeps no data, so no backup is needed first" '! needs_backup kuku-relay'
+
+# --- RustDesk left the catalog: a new one can't be deployed, an existing one keeps working
+RD='mkdir -p "$DATA/rustdesk/data"; echo mykey > "$DATA/rustdesk/data/id_ed25519"; echo "rustdesk 21116" >> "$APPS_FILE"; echo "rustdesk:21116" >> "$PORTS_FILE"; f=$DATA/rustdesk/docker-compose.yml
+    printf "services:\n  rustdesk:\n    image: rustdesk/rustdesk-server:latest\n    container_name: patfixit_rustdesk\n" > "$f"; sum=$(cat "$f" "$DATA/rustdesk/data/id_ed25519" | md5sum)
+    same() { [[ "$(cat "$f" "$DATA/rustdesk/data/id_ed25519" | md5sum)" == "$sum" ]]; }; '
+t "retired: rustdesk isn't in the catalog"  '! is_known_app rustdesk && [[ " ${APP_ORDER[*]} " != *" rustdesk "* ]]'
+t "retired: a new one is refused, and the message names what to use" '! out=$(deploy_many rustdesk 2>&1) && [[ "$out" == *"rustdesk"*"kuku-relay"* && ! -d $DATA/rustdesk ]]'
+t "retired: an existing one is redeployed from its own file" "$RD"': > "$FAKE_LOG"; out=$(deploy_many rustdesk 2>&1) && [[ "$out" != *"unbound"* ]] && grep -q "compose pull" "$FAKE_LOG" && grep -q "compose up -d" "$FAKE_LOG" && same && [[ $(app_port_of rustdesk) == 21116 ]]'
+t "retired: it doesn't stop the other apps"  "$RD"'deploy_many rustdesk ntfy >/dev/null 2>&1 && [[ "$(deployed_apps | sort | xargs)" == "ntfy rustdesk" ]] && same'
+t "retired: update, urls, health and backup still know it" "$RD"'cmd_ok() { "$@" >/dev/null 2>&1 || { echo "failed: $*"; exit 1; }; }
+    cmd_ok update_app rustdesk; [[ "$(app_url rustdesk 21116)" == "http://192.0.2.10:21116" ]] || exit 1; export FAKE_STATE_rustdesk=exited; [[ "$(down_containers)" == "rustdesk exited" ]] || exit 1; unset FAKE_STATE_rustdesk
+    cmd_ok backup_now; tar -tzf "$BACKUP/$(list_backups | head -n 1)" | grep "rustdesk/data/id_ed25519" > /dev/null && same'
+t "retired: remove keeps its data, and it can come back" "$RD"'remove_app rustdesk >/dev/null 2>&1 && same && [[ -z "$(app_port_of rustdesk)" ]] && deploy_many rustdesk >/dev/null 2>&1 && same && [[ "$(app_port_of rustdesk)" == 21116 ]]'
+t "retired: migrate-store brings it back too" "$M"'eval "$(sed -n "/^deploy_many() {/,/^}/p" "$SCRIPT")"; mkdir -p "$DATA/rustdesk"; printf "services:\n  rustdesk:\n    image: rustdesk/rustdesk-server:latest\n    container_name: patfixit_rustdesk\n" > "$DATA/rustdesk/docker-compose.yml"
+    echo "rustdesk 21116" >> "$APPS_FILE"; migrate_store >/dev/null 2>&1 && [[ $(cat "$STORE") == classic && "$(deployed_apps | sort | xargs)" == "dozzle ntfy rustdesk" ]]'
+t "retired: a failed start is a failure"     "$RD"'export FAKE_CRASH=rustdesk; ! deploy_many rustdesk >/dev/null 2>&1 && same'
 
 # --- log rotation
 RL='L=$LOG_DIR; LOG_MAX_KB=1; big() { head -c 2000 /dev/zero | tr "\0" "${2:-x}" > "$L/$1"; }; first() { head -c 1 "$L/$1"; }; '

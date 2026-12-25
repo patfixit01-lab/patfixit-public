@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `kuku-relay`: a private relay for [KuKu Remote](https://github.com/kukuvm/kuku-remote), a remote desktop app you install on your own devices. Port 17690 (TCP and UDP), with a generated access key, self-updates off, no rights and no stored data. CI checks it on x86 and ARM64: the generated key is accepted, a wrong, missing or example key is refused, and UDP answers.
+
+### Removed
+- `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
+
+### Not tested
+- A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
+
 ## 20.0.0
 
 ### Security
@@ -15,6 +26,10 @@
 - **Second copies could be readable for everyone** when the folder has default rights of its own (for example an ACL). They are now always mode 600, where the share supports that.
 - **Watchtower with `AUTO_UPDATE=true` updated databases without a backup.** It now only reports new images of apps with a database, and still installs the others.
 - The scheduled health check doesn't raise an alert for an app that a running backup has taken offline.
+- **An interrupted `restore` left half-restored data and stopped apps**, for example after Ctrl-C or a lost SSH session. The previous data is now put back and the apps are started again.
+- `restore` left every app stopped when the paths in a compose file couldn't be updated. It now puts the previous data back and starts them.
+- Restoring a backup from before this version brings back the direct Docker socket for Homarr, Homepage, Dozzle and Glances, until you deploy them again. `restore` removes the proxies they no longer use, so `health` doesn't report them.
+- `restore` names the apps that aren't in the backup, because they were installed later. They are stopped and no longer listed.
 - **The logs in `logs/` grew without limit.** A log over 5 MB is now moved to `.1`, and three older ones are kept. This runs with every command that needs `sudo`, the nightly backup and the scheduled health check.
 
 ### Added
