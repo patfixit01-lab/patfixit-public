@@ -17,6 +17,8 @@
 - Console: the second click acts on the devices you saw at the first click, never on more. Installing updates and other changing commands now ask first, and a slow double-click no longer confirms.
 - Console: the log no longer holds the full command text, and text from a device can't add lines to it.
 - Console: odd health data can't cause errors, addresses such as `192.0.2.010` are refused, and Posh-SSH is installed in a fixed version (4.0.0).
+- Console: it starts faster on a PC with several network adapters, and shows "Starting..." while it loads.
+- Console: checking several devices at once, or powering one off during a health check, no longer fails with "hosts.json is being used by another process". Logins now take turns.
 
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
