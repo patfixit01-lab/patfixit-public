@@ -322,7 +322,7 @@ This updates the script only. Running apps aren't touched until you redeploy or 
 
 ## PatFixIt Console
 
-A separate Windows app in [`console/`](console/README.md) that checks and shuts down several Linux devices over SSH, and says **SAFE TO UNPLUG** when the evidence supports it, for example before you cut the power of a PoE-powered Raspberry Pi. It is early and has not been tested on a real device yet: read [its warning](console/README.md) first.
+A separate Windows app in [`console/`](console/README.md) that checks and shuts down several Linux devices over SSH, and says **SAFE TO UNPLUG** when the evidence supports it, for example before you cut the power of a PoE-powered Raspberry Pi. It is early and has only had one round of manual tests on a real device: read [its warning](console/README.md) first.
 
 **Planned, not built yet:** a web version with a login, for a browser on Windows, Linux or a phone, on your own network or through a VPN. See the [roadmap](docs/ROADMAP.md).
 
