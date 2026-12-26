@@ -1,5 +1,22 @@
 # SSH work. Every job runs in its own background runspace, so the window keeps pinging.
 
+# --------------------------------------------- Background: one login at a time
+# Posh-SSH keeps the known host keys in one file and fails when two logins open it at once.
+$ConnectFunction = @'
+function Connect-Device { param([string]$IP, [pscredential]$Credential)
+    $turn = New-Object Threading.Mutex($false, 'Local\PatFixIt.Console.Login')
+    $mine = $false
+    try {
+        # Abandoned: the previous owner was stopped halfway. The turn is ours then.
+        try { $mine = $turn.WaitOne(120000) } catch [Threading.AbandonedMutexException] { $mine = $true }
+        if (-not $mine) { throw 'Other SSH logins are still busy. Nothing was sent. Try again.' }
+        # Trusts a new host key on first use, but refuses a CHANGED key.
+        New-SSHSession -ComputerName $IP -Credential $Credential -AcceptKey -ConnectionTimeout 15 -WarningAction SilentlyContinue
+    }
+    finally { if ($mine) { $turn.ReleaseMutex() }; $turn.Dispose() }
+}
+'@
+
 # ------------------------------------------------- Background: SSH power-off
 # Result is Confirmed (the device accepted the command), Unconfirmed (sent, but no answer) or Failed.
 # Only Confirmed may ever lead to SAFE.
@@ -11,8 +28,7 @@ $ShutdownWorker = {
     function New-Result { param([string]$Result, [string]$Message) [pscustomobject]@{ Result = $Result; Message = $Message; LoggedIn = [bool]$session } }
     try {
         Import-Module Posh-SSH
-        # Trusts a new host key on first use, but refuses a CHANGED key.
-        $session = New-SSHSession -ComputerName $IP -Credential $Credential -AcceptKey -ConnectionTimeout 15 -WarningAction SilentlyContinue
+        $session = Connect-Device $IP $Credential
         if (-not $session) { throw 'SSH login failed' }
 
         if ($OS -eq 'Windows') {
@@ -69,7 +85,7 @@ $CommandWorker = {
     $session = $null
     try {
         Import-Module Posh-SSH
-        $session = New-SSHSession -ComputerName $IP -Credential $Credential -AcceptKey -ConnectionTimeout 15 -WarningAction SilentlyContinue
+        $session = Connect-Device $IP $Credential
         if (-not $session) { throw 'SSH login failed' }
         $r = Invoke-SSHCommand -SSHSession $session -Command $Command -TimeOut 90
         $text = (@($r.Output) + @($r.Error) | Where-Object { $_ }) -join "`n"
@@ -84,7 +100,7 @@ $CommandWorker = {
 function Start-Background {
     param([scriptblock]$Script, [object[]]$Arguments)
     $ps = [powershell]::Create()
-    $null = $ps.AddScript($Script.ToString())
+    $null = $ps.AddScript($ConnectFunction).AddStatement().AddScript($Script.ToString())
     foreach ($a in $Arguments) { $null = $ps.AddArgument($a) }
     [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke(); Device = $null; Login = $null }
 }
