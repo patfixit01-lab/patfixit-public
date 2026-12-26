@@ -8,6 +8,7 @@
 
 ### Changed
 - `.gitattributes` keeps LF line endings in shell scripts, so a copy cloned on Windows also runs on Linux.
+- **Termix comes from the project's own address**, `ghcr.io/termix-ssh/termix`, instead of its author's personal one. Both got the same image when this was written, so nothing is urgent. `update` keeps an existing install on the old address; `sudo ./patfixit.sh deploy termix` moves it and keeps its data. **Run Termix 26.12.2 or newer:** older versions have published security flaws. **Still on 2.8 or older?** Start 2.9 once first, see [Troubleshooting](docs/TROUBLESHOOTING.md#common-situations). The new address has no versions before 26.10.0, so a `PIN_TERMIX` below that no longer works. If you have a newer pin, run `deploy termix` once; until then `update` leaves Termix as it is and says so.
 
 ### Fixed
 - Console: SAFE TO UNPLUG could be shown wrongly when this PC lost its network, when the SSH connection dropped while the power-off was being sent, and when the PC slept or its clock changed. Now the device must confirm the command (otherwise: "Not confirmed"), another device on the same network must answer all the time (otherwise: "Cannot verify"), and time is measured with a clock that a time change can't move. SAFE is taken away when this PC can no longer check it.
@@ -26,6 +27,7 @@
 ### Not tested
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
 - The Console against a real device, and a real power-off. The power-off job was tested against an SSH server in a container with a fake `poweroff`. The window was only started, with example devices.
+- Upgrading a real Termix 2.8 through 2.9. The steps follow Termix's release notes.
 
 ## 20.0.0
 
