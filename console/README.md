@@ -2,7 +2,7 @@
 
 A Windows app that shuts down Linux devices over SSH and tells you when the evidence says it is safe to unplug them.
 
-> **SAFE TO UNPLUG is strong evidence, not a guarantee.** Ping cannot see the disk, and this has not been tested on a real device yet. Check the lights before you pull the cable.
+> **SAFE TO UNPLUG is strong evidence, not a guarantee.** Ping cannot see the disk, and it has only had one round of manual tests on a real device. Check the lights before you pull the cable.
 
 ## Start
 

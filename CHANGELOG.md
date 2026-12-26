@@ -26,7 +26,7 @@
 
 ### Not tested
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
-- The Console against a real device, and a real power-off. The power-off job was tested against an SSH server in a container with a fake `poweroff`. The window was only started, with example devices.
+- The Console on many kinds of device. The maintainer ran 8 manual tests on a real device on 25 December 2026, with a normal power-off, a reboot, a wrong password, a lost connection and a sleeping PC. All passed.
 - Upgrading a real Termix 2.8 through 2.9. The steps follow Termix's release notes.
 
 ## 20.0.0
