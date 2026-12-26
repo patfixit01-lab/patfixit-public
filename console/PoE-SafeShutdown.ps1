@@ -44,10 +44,17 @@ $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Write-Error 'This tool needs Windows.' -ErrorAction Continue; exit 1 }
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $Title = 'PoE Safe Shutdown'
+$splash = $null
 trap {
+    if ($splash) { $splash.Close() }
     $null = [Windows.MessageBox]::Show("Could not start:`n`n$($_.Exception.Message)`nLine $($_.InvocationInfo.ScriptLineNumber)", $Title, 'OK', 'Error')
     exit 2
 }
+# Loading takes a few seconds. Without this it looks as if nothing happened.
+$splash = New-Object Windows.Window -Property @{ Title = 'PatFixIt Console'; Width = 340; Height = 110; WindowStartupLocation = 'CenterScreen'; WindowStyle = 'None'; ResizeMode = 'NoResize'; Topmost = $true }
+$splash.Content = New-Object Windows.Controls.TextBlock -Property @{ Text = "Starting $Title..."; FontSize = 18; HorizontalAlignment = 'Center'; VerticalAlignment = 'Center' }
+$splash.Show()
+$splash.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::ApplicationIdle)
 Import-Module (Join-Path $PSScriptRoot 'PatFixIt.Core\PatFixIt.Core.psd1')
 
 # A mistake in the config file is reported, but must not stop the app.
@@ -77,15 +84,8 @@ $script:RunTargets = @()
 $script:NoticeUntil = [datetime]::MinValue
 $script:HaveSsh = [bool](Get-Module -ListAvailable -Name Posh-SSH)
 
-$gateways = @(); $prefix = '192.168.1'
-try {
-    $all = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway })
-    $gateways = @($all | ForEach-Object { $_.IPv4DefaultGateway } | ForEach-Object { [string]$_.NextHop } | Select-Object -Unique)
-    $cfg = $all | Select-Object -First 1
-    if ($cfg) {
-        $prefix = ([string]@($cfg.IPv4Address)[0].IPAddress) -replace '\.\d+$', ''
-    }
-} catch { $null = $_ }
+$network = Get-LocalNetwork
+$gateways = $network.Gateways; $prefix = $network.Prefix
 # Something else must answer on a device's own network before its silence means anything (Test-ReferenceUp).
 $script:Refs = @($gateways | ForEach-Object { [pscustomobject]@{ IP = $_; LastReplyAt = $null; Ping = [Net.NetworkInformation.Ping]::new(); Task = $null } })
 
@@ -1124,6 +1124,7 @@ if (-not $script:HaveSsh) { Show-Notice 'One-time setup: the Posh-SSH module is 
 if ($ConfigProblem) { Write-Log "Config: $ConfigProblem"; Show-Notice "Your device file was not used. $ConfigProblem" 60 }
 $timer.Start()
 $null = $ui.Pass.Focus()
+$splash.Close()
 $null = $window.ShowDialog()
 $timer.Stop()
 exit 0
