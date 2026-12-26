@@ -47,3 +47,18 @@ function ConvertTo-ScanPrefix { param([string]$Text)
     $prefix = $Matches[1]
     if (Test-IPv4 "$prefix.1") { $prefix }
 }
+
+# This PC's gateways (preferred one first) and the first three numbers of its network.
+# Get-NetIPConfiguration gives the same, but takes seconds on a PC with several adapters.
+function Get-LocalNetwork {
+    $gateways = @(); $prefix = '192.168.1'
+    try {
+        $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric })
+        $gateways = @($routes | ForEach-Object { [string]$_.NextHop } | Select-Object -Unique)
+        if ($routes.Count) {
+            $address = @(Get-NetIPAddress -InterfaceIndex $routes[0].InterfaceIndex -AddressFamily IPv4)[0].IPAddress
+            $prefix = ([string]$address) -replace '\.\d+$', ''
+        }
+    } catch { $null = $_ }
+    [pscustomobject]@{ Gateways = $gateways; Prefix = $prefix }
+}

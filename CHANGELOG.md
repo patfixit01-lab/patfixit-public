@@ -18,13 +18,15 @@
 - Console: the second click acts on the devices you saw at the first click, never on more. Installing updates and other changing commands now ask first, and a slow double-click no longer confirms.
 - Console: the log no longer holds the full command text, and text from a device can't add lines to it.
 - Console: odd health data can't cause errors, addresses such as `192.0.2.010` are refused, and Posh-SSH is installed in a fixed version (4.0.0).
+- Console: it starts faster on a PC with several network adapters, and shows "Starting..." while it loads.
+- Console: checking several devices at once, or powering one off during a health check, no longer fails with "hosts.json is being used by another process". Logins now take turns.
 
 ### Removed
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
 
 ### Not tested
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
-- The Console against a real device, and a real power-off. The power-off job was tested against an SSH server in a container with a fake `poweroff`. The window was only started, with example devices.
+- The Console on many kinds of device. The maintainer ran 8 manual tests on a real device on 25 December 2026, with a normal power-off, a reboot, a wrong password, a lost connection and a sleeping PC. All passed.
 - Upgrading a real Termix 2.8 through 2.9. The steps follow Termix's release notes.
 
 ## 20.0.0
