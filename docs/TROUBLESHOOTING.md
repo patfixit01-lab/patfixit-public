@@ -34,6 +34,18 @@ Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`). Ne
 
 **Nginx Proxy Manager shows "502 Bad Gateway".** Forward to the container name and the *container* port (`patfixit_guacamole`, `8080`), not to `127.0.0.1` or the port in `status`. Inside the proxy's container, `127.0.0.1` is the proxy itself.
 
+**Termix 2.8 or older: update in two steps.** Termix's release notes say a 2.8 install has to start 2.9 once before anything newer. `sudo ./patfixit.sh inventory` shows your version. If it's 2.8 or older, don't run `update` or `deploy` for Termix yet:
+
+1. `sudo ./patfixit.sh backup`
+2. Create `~/patfixit/data/termix/docker-compose.override.yml`. Version 2.9 only exists at the old address:
+   ```yaml
+   services:
+     termix:
+       image: ghcr.io/lukegus/termix:2.9.2
+   ```
+3. In that folder, run `sudo docker compose up -d`. Log in and check that your hosts are there.
+4. Delete the override file, then `sudo ./patfixit.sh deploy termix`.
+
 **Docker daemon not reachable.** `sudo systemctl start docker`, then `sudo ./patfixit.sh diagnose`.
 
 ## Disk space
