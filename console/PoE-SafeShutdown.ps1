@@ -72,18 +72,22 @@ $script:RunArmedText = ''
 $script:HealthJobs = New-Object System.Collections.ArrayList
 $script:NextHealth = [datetime]::MaxValue
 $script:BulkArmed = $null
+$script:BulkTargets = @()
+$script:RunTargets = @()
 $script:NoticeUntil = [datetime]::MinValue
 $script:HaveSsh = [bool](Get-Module -ListAvailable -Name Posh-SSH)
 
-$gateway = ''; $prefix = '192.168.1'
+$gateways = @(); $prefix = '192.168.1'
 try {
-    $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
+    $all = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway })
+    $gateways = @($all | ForEach-Object { $_.IPv4DefaultGateway } | ForEach-Object { [string]$_.NextHop } | Select-Object -Unique)
+    $cfg = $all | Select-Object -First 1
     if ($cfg) {
-        $gateway = [string]@($cfg.IPv4DefaultGateway)[0].NextHop
         $prefix = ([string]@($cfg.IPv4Address)[0].IPAddress) -replace '\.\d+$', ''
     }
 } catch { $null = $_ }
-$script:Ref = [pscustomobject]@{ IP = $gateway; EverUp = $false; Down = $false; Ping = [Net.NetworkInformation.Ping]::new(); Task = $null }
+# Something else must answer on a device's own network before its silence means anything (Test-ReferenceUp).
+$script:Refs = @($gateways | ForEach-Object { [pscustomobject]@{ IP = $_; LastReplyAt = $null; Ping = [Net.NetworkInformation.Ping]::new(); Task = $null } })
 
 # ---------------------------------------------------------------------- GUI
 $xaml = @'
@@ -524,7 +528,7 @@ function Set-Color { param($Element, [string]$Property, [string]$Name) $Element.
 
 function Write-Log {
     param([string]$Text)
-    $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f [datetime]::Now, $Text
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f [datetime]::Now, (ConvertTo-LogText $Text)
     $ui.Log.AppendText($line + "`r`n"); $ui.Log.ScrollToEnd()
     try { Add-Content -Path $LogFile -Value $line } catch { $null = $_ }
 }
@@ -538,6 +542,12 @@ function Show-Notice {
     $ui.Notice.Visibility = 'Visible'
     $script:NoticeUntil = if ($OfferInstall) { [datetime]::MaxValue } else { [datetime]::Now.AddSeconds($Seconds) }
 }
+
+# A 'safe to unplug' banner must not outlive the state it describes.
+function Hide-SafeNotice { if ($ui.NoticeText.Text -like 'Done. Safe to unplug*') { $ui.Notice.Visibility = 'Collapsed' } }
+
+# Any change to the selection takes back a first click that waits for its confirmation.
+function Reset-Armed { $script:BulkArmed = $null; $script:RunArmed = $null }
 
 # Runs a handler so that an error is reported instead of closing the window.
 function Invoke-Safe { param([scriptblock]$Do)
@@ -617,10 +627,10 @@ function Add-Device {
     [Windows.Automation.AutomationProperties]::SetName($parts.Reboot, "Reboot $Name")
     $parts.Name.Text = $Name
     $parts.User.Text = $User
-    $parts.Tick.Add_Click({ $s = $this; Invoke-Safe { $s.Tag.Keep = $true; $script:BulkArmed = $null; Save-Devices; Update-View } })
+    $parts.Tick.Add_Click({ $s = $this; Invoke-Safe { $s.Tag.Keep = $true; Reset-Armed; Save-Devices; Update-View } })
     $parts.Info.Add_MouseLeftButtonUp({ $s = $this; Invoke-Safe {
         $t = $s.Tag.UI.Tick
-        if ($t.IsEnabled) { $t.IsChecked = -not $t.IsChecked; $s.Tag.Keep = $true; $script:BulkArmed = $null; Save-Devices; Update-View }
+        if ($t.IsEnabled) { $t.IsChecked = -not $t.IsChecked; $s.Tag.Keep = $true; Reset-Armed; Save-Devices; Update-View }
     } })
     $parts.User.Add_LostKeyboardFocus({ Invoke-Safe { Save-Devices } })
     $parts.Ping.Add_Click({ $s = $this; Invoke-Safe { Start-Process -FilePath 'ping.exe' -ArgumentList '-t', $s.Tag.IP } })
@@ -629,9 +639,10 @@ function Add-Device {
     $parts.Reboot.Add_Click({ $s = $this; Invoke-Safe { Invoke-DeviceClick $s.Tag 'reboot' } })
     $parts.Del.Add_Click({ $s = $this; Invoke-Safe {
         $t = $s.Tag
-        if (-not $t.RemoveAt) { $t.RemoveAt = [datetime]::Now; Update-View; return }
+        if (-not $t.RemoveAt) { $t.RemoveAt = Get-MonotonicSeconds; Update-View; return }
         if (-not (Test-Confirm $t.RemoveAt)) { return }
-        $ui.Cards.Children.Remove($t.UI.Card); $script:Devices.Remove($t); $script:BulkArmed = $null
+        $ui.Cards.Children.Remove($t.UI.Card); $script:Devices.Remove($t); Reset-Armed
+        if ($t.Phase -eq 'Safe') { Hide-SafeNotice }
         Write-Log "$($t.Name) [$($t.IP)]: removed from the list"
         Save-Devices; Update-View
     } })
@@ -658,16 +669,22 @@ function Start-PowerOff {
 
 function Invoke-DeviceClick { param($D, [string]$Action)
     if (-not (Test-CanPowerOff $D)) { return }
-    if (-not $D.ArmedAt -or $D.ArmedFor -ne $Action) { $D.ArmedAt = [datetime]::Now; $D.ArmedFor = $Action }
+    if (-not $D.ArmedAt -or $D.ArmedFor -ne $Action) { $D.ArmedAt = Get-MonotonicSeconds; $D.ArmedFor = $Action }
     elseif (Test-Confirm $D.ArmedAt) { $D.ArmedAt = $null; Start-PowerOff @($D) $Action }
     Update-View
 }
 
+# The first click fixes the list. The second click can only make it shorter, when a device went away.
 function Invoke-BulkClick {
-    $t = @(Get-Ticked | Where-Object { Test-CanPowerOff $_ })
-    if (-not $t.Count) { return }
-    if (Test-Confirm $script:BulkArmed) { $script:BulkArmed = $null; Start-PowerOff $t }
-    elseif (-not $script:BulkArmed) { $script:BulkArmed = [datetime]::Now }
+    if (-not $script:BulkArmed) {
+        $script:BulkTargets = @(Get-Ticked | Where-Object { Test-CanPowerOff $_ })
+        if ($script:BulkTargets.Count) { $script:BulkArmed = Get-MonotonicSeconds }
+    }
+    elseif (Test-Confirm $script:BulkArmed) {
+        $script:BulkArmed = $null
+        $t = @($script:BulkTargets | Where-Object { Test-CanPowerOff $_ })
+        if ($t.Count) { Start-PowerOff $t }
+    }
     Update-View
 }
 
@@ -702,8 +719,10 @@ function Invoke-RunClick { param([switch]$Terminal)
     $t = @(Get-CommandTargets)
     if (-not $t.Count) { return }
     if (Test-ChangesDevice $cmd) {
-        if (-not $script:RunArmed -or $script:RunArmedText -cne $cmd) { $script:RunArmed = [datetime]::Now; $script:RunArmedText = $cmd; Update-View; return }
+        if (-not $script:RunArmed -or $script:RunArmedText -cne $cmd) { $script:RunArmed = Get-MonotonicSeconds; $script:RunArmedText = $cmd; $script:RunTargets = $t; Update-View; return }
         if (-not (Test-Confirm $script:RunArmed)) { return }
+        $t = @($script:RunTargets | Where-Object { Test-CanPowerOff $_ })
+        if (-not $t.Count) { $script:RunArmed = $null; Update-View; return }
     }
     $script:RunArmed = $null
     if ($Terminal -or (Test-NeedsTerminal $cmd)) { foreach ($d in $t) { Open-Terminal $d $cmd }; Update-View; return }
@@ -716,7 +735,7 @@ function Invoke-RunClick { param([switch]$Terminal)
         $job.Device = $d
         $job.Login = $cred
         $null = $script:CmdJobs.Add($job)
-        Write-Log "$($d.Name) [$($d.IP)]: run: $cmd"
+        Write-Log "$($d.Name) [$($d.IP)]: run: $(Get-CommandLabel $cmd)"
     }
     Update-View
 }
@@ -805,7 +824,7 @@ function Update-Health { param($D)
 
 function Update-Card { param($D)
     $u = $D.UI
-    $sec = [int]([datetime]::Now - $D.PhaseStart).TotalSeconds
+    $sec = [int]((Get-MonotonicSeconds) - $D.PhaseStart)
     $state = ''; $detail = ''; $tone = 'Dim'; $pill = 'Track'; $bg = 'Panel'; $edge = 'Line'; $bar = -1; $detailTone = 'Dim'
     switch ($D.Phase) {
         'Idle' {
@@ -824,7 +843,8 @@ function Update-Card { param($D)
         'Queued' { $state = 'Waiting its turn'; $tone = 'Warn'; $pill = 'WarnBg'; $detail = 'Do not unplug.' }
         'Sending' { $state = 'Connecting'; $tone = 'Warn'; $pill = 'WarnBg'; $detail = 'Sending the command. Do not unplug.' }
         'ShuttingDown' {
-            if ($sec -ge $SlowSeconds) { $state = "Still up after $sec s"; $tone = 'Bad'; $pill = 'BadBg'; $edge = 'Bad'; $detail = 'Check the device. Do not unplug.' }
+            if (-not $D.CanVerify) { $state = 'Cannot verify'; $tone = 'Bad'; $pill = 'BadBg'; $edge = 'Bad'; $detail = 'Nothing else on its network answers this PC, so silence proves nothing. Check the device yourself.' }
+            elseif ($sec -ge $SlowSeconds) { $state = "Still up after $sec s"; $tone = 'Bad'; $pill = 'BadBg'; $edge = 'Bad'; $detail = 'Check the device. Do not unplug.' }
             else { $state = "Shutting down  $sec s"; $tone = 'Warn'; $pill = 'WarnBg'; $edge = 'Warn'; $detail = 'Do not unplug.' }
         }
         'Settling' {
@@ -835,12 +855,13 @@ function Update-Card { param($D)
             $state = "Rebooting  $sec s"; $tone = 'Warn'; $pill = 'WarnBg'; $edge = 'Warn'
             $detail = if ($D.WentDown) { 'Offline, waiting for it to come back. Do not unplug.' } else { 'Shutting services down. Do not unplug.' }
         }
-        'Safe' { $state = 'SAFE TO UNPLUG'; $tone = 'Good'; $pill = 'GoodBg'; $bg = 'GoodBg'; $edge = 'Good'; $detail = 'Powered off. You can pull the PoE cable now.'; $detailTone = 'Text' }
+        'Unconfirmed' { $state = 'Not confirmed'; $tone = 'Bad'; $pill = 'BadBg'; $edge = 'Bad'; $detail = 'The command was sent, but the device did not confirm it. Check it yourself before you unplug it.'; $detailTone = 'Text' }
+        'Safe' { $state = 'SAFE TO UNPLUG'; $tone = 'Good'; $pill = 'GoodBg'; $bg = 'GoodBg'; $edge = 'Good'; $detail = 'It accepted the power-off and went quiet. Strong evidence, but ping cannot see the disk.'; $detailTone = 'Text' }
         'Failed' { $state = "$(if ($D.Action -eq 'reboot') { 'Reboot' } else { 'Power-off' }) failed"; $tone = 'Bad'; $pill = 'BadBg'; $edge = 'Bad'; $detail = $D.Detail; $detailTone = 'Text' }
     }
     $can = Test-CanPowerOff $D
     $busy = Test-DeviceBusy $D
-    if ($D.ArmedAt -and (-not $can -or ([datetime]::Now - $D.ArmedAt).TotalSeconds -gt 5)) { $D.ArmedAt = $null }
+    if ($D.ArmedAt -and (-not $can -or ((Get-MonotonicSeconds) - $D.ArmedAt) -gt 5)) { $D.ArmedAt = $null }
     if (-not $can -and $u.Tick.IsChecked -and $D.Phase -ne 'Idle') { $u.Tick.IsChecked = $false }
     if ($u.Tick.IsChecked) { $edge = 'Focus'; $bg = 'SelBg' }
     $armOff = $D.ArmedAt -and $D.ArmedFor -eq 'poweroff'
@@ -868,20 +889,23 @@ function Update-Card { param($D)
     Set-Color $u.Reboot Background $(if ($armBoot) { 'WarnBg' } else { 'Panel' })
     $u.User.IsEnabled = -not $busy
     $u.Del.IsEnabled = -not $busy
-    if ($D.RemoveAt -and ([datetime]::Now - $D.RemoveAt).TotalSeconds -gt 4) { $D.RemoveAt = $null }
+    if ($D.RemoveAt -and ((Get-MonotonicSeconds) - $D.RemoveAt) -gt 4) { $D.RemoveAt = $null }
     $u.Del.Content = if ($D.RemoveAt) { 'Remove?' } else { [string][char]0xD7 }
     Set-Color $u.Del Foreground $(if ($D.RemoveAt) { 'Bad' } else { 'Text' })
 }
 
 function Update-View {
     foreach ($d in $script:Devices) { Update-Card $d }
-    $sel = @(Get-Ticked | Where-Object { Test-CanPowerOff $_ })
+    $sel = @($(if ($script:RunArmed) { $script:RunTargets } else { Get-Ticked }) | Where-Object { Test-CanPowerOff $_ })
     $n = $sel.Count
-    if ($script:BulkArmed -and (-not $n -or ([datetime]::Now - $script:BulkArmed).TotalSeconds -gt 5)) { $script:BulkArmed = $null }
-    $ui.Bulk.IsEnabled = $n -gt 0
-    $ui.Bulk.Content = if ($script:BulkArmed) { "Confirm: power off $n now?" } elseif ($n) { "Power off $n selected" } else { 'Power off selected' }
+    $bulk = @($(if ($script:BulkArmed) { $script:BulkTargets } else { Get-Ticked }) | Where-Object { Test-CanPowerOff $_ })
+    $b = $bulk.Count
+    if ($script:BulkArmed -and (-not $b -or ((Get-MonotonicSeconds) - $script:BulkArmed) -gt 5)) { $script:BulkArmed = $null }
+    $ui.Bulk.IsEnabled = $b -gt 0
+    $ui.Bulk.ToolTip = if ($b) { ($bulk | ForEach-Object { "$($_.Name)  $($_.IP)" }) -join "`n" } else { $null }
+    $ui.Bulk.Content = if ($script:BulkArmed) { "Confirm: power off $b now?" } elseif ($b) { "Power off $b selected" } else { 'Power off selected' }
     Set-Color $ui.Bulk Background $(if ($script:BulkArmed) { 'DangerDeep' } else { 'Danger' })
-    if ($script:RunArmed -and ([datetime]::Now - $script:RunArmed).TotalSeconds -gt 5) { $script:RunArmed = $null }
+    if ($script:RunArmed -and ((Get-MonotonicSeconds) - $script:RunArmed) -gt 5) { $script:RunArmed = $null }
     $ui.Run.IsEnabled = $script:CmdJobs.Count -eq 0
     $ui.Run.Content = if ($script:CmdJobs.Count) { 'Running...' } elseif ($script:RunArmed) { "Confirm on $($n)?" } elseif ($n) { "Run on $n" } else { 'Run' }
     Set-Color $ui.Run Background $(if ($script:RunArmed) { 'DangerDeep' } else { 'Accent' })
@@ -901,32 +925,33 @@ function Update-View {
 
 # --------------------------------------------------------------- 1 s engine
 function Invoke-Tick {
-    # Reference host
-    $r = $script:Ref
-    if ($r.IP) {
+    $now = Get-MonotonicSeconds
+    # Gateways
+    foreach ($r in $script:Refs) {
         if ($r.Task -and $r.Task.IsCompleted) {
-            $up = $r.Task.Status -eq 'RanToCompletion' -and $r.Task.Result.Status -eq 'Success'
-            if ($up) { $r.EverUp = $true }
-            $r.Down = $r.EverUp -and -not $up
+            if ($r.Task.Status -eq 'RanToCompletion' -and $r.Task.Result.Status -eq 'Success') { $r.LastReplyAt = $now }
             $r.Task = $null
-            $ui.RefText.Text = if ($up) { "Network OK  ($($r.IP))" } elseif ($r.EverUp) { "This PC lost the network ($($r.IP))" } else { "Gateway $($r.IP) does not answer ping" }
-            Set-Color $ui.RefPill Background $(if ($up) { 'GoodBg' } elseif ($r.EverUp) { 'BadBg' } else { 'Track' })
         }
         if (-not $r.Task) { $r.Task = $r.Ping.SendPingAsync($r.IP, 900) }
     }
-    else { $ui.RefText.Text = 'No gateway found' }
+    $up = @($script:Refs | Where-Object { $null -ne $_.LastReplyAt -and $now - $_.LastReplyAt -le 4 })
+    $seen = @($script:Refs | Where-Object { $null -ne $_.LastReplyAt })
+    $names = ($script:Refs | ForEach-Object IP) -join ', '
+    $ui.RefText.Text = if ($up.Count) { "Network OK  ($(($up | ForEach-Object IP) -join ', '))" } elseif ($seen.Count) { "This PC lost the network ($names)" } elseif ($names) { "Gateway $names does not answer ping" } else { 'No gateway found' }
+    Set-Color $ui.RefPill Background $(if ($up.Count) { 'GoodBg' } elseif ($seen.Count) { 'BadBg' } else { 'Track' })
 
     # Device pings
+    $watched = @($script:Refs) + @($script:Devices)
     foreach ($d in @($script:Devices)) {
         if ($d.Task -and $d.Task.IsCompleted) {
             $ok = $d.Task.Status -eq 'RanToCompletion' -and $d.Task.Result.Status -eq 'Success'
             if ($ok) { $d.LastMs = $d.Task.Result.RoundtripTime }
             $d.Task = $null
-            $msg = Update-DeviceState -Device $d -Reply $ok -Now ([datetime]::Now) -ReferenceDown $r.Down -MissesRequired $MissesRequired -SettleSeconds $SettleSeconds
+            $wasSafe = $d.Phase -eq 'Safe'
+            $msg = Update-DeviceState -Device $d -Reply $ok -Now $now -ReferenceUp (Test-ReferenceUp $d $watched $now) -MissesRequired $MissesRequired -SettleSeconds $SettleSeconds
+            if ($msg -and $wasSafe) { Hide-SafeNotice }
             if ($msg) {
                 Write-Log "$($d.Name) [$($d.IP)]: $msg"
-                # A 'safe to unplug' banner must not outlive the state it describes.
-                if ($msg -eq 'Device is back online') { $ui.Notice.Visibility = 'Collapsed' }
                 if ($d.Phase -eq 'Safe') {
                     [Media.SystemSounds]::Asterisk.Play()
                     if (-not @($script:Devices | Where-Object { Test-DeviceBusy $_ }).Count) {
@@ -934,8 +959,8 @@ function Invoke-Tick {
                     }
                 }
             }
-            if ($d.Phase -eq 'Rebooting' -and ([datetime]::Now - $d.PhaseStart).TotalSeconds -ge $SlowSeconds) {
-                Set-Phase $d 'Failed' ([datetime]::Now) $(if ($d.WentDown) { "Did not come back within $SlowSeconds s." } else { "Did not go down within $SlowSeconds s." })
+            if ($d.Phase -eq 'Rebooting' -and $now - $d.PhaseStart -ge $SlowSeconds) {
+                Set-Phase $d 'Failed' $now $(if ($d.WentDown) { "Did not come back within $SlowSeconds s." } else { "No outage seen within $SlowSeconds s. Check if it rebooted." })
                 Write-Log "$($d.Name) [$($d.IP)]: $($d.Detail)"
             }
         }
@@ -946,21 +971,31 @@ function Invoke-Tick {
     if ($script:Job -and $script:Job.Handle.IsCompleted) {
         $d = $script:Job.Device
         try { $res = @($script:Job.PS.EndInvoke($script:Job.Handle))[-1] }
-        catch { $res = [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message } }
-        if (-not $res) { $res = [pscustomobject]@{ Ok = $false; Message = 'No result from SSH' } }
+        catch { $res = [pscustomobject]@{ Result = 'Failed'; LoggedIn = $false; Message = $_.Exception.Message } }
+        if (-not $res) { $res = [pscustomobject]@{ Result = 'Failed'; LoggedIn = $false; Message = 'No result from SSH' } }
         $script:Job.PS.Dispose(); $script:Job = $null
-        Save-Login $d $d.Credential $res.Ok $res.Message
+        Save-Login $d $d.Credential $res.LoggedIn $res.Message
         $d.Credential = $null
         if ($res.Message -match 'Permission denied') { $res.Message = "Wrong password for user '$($d.UI.User.Text.Trim())'. Type this device's password and try again." }
-        if ($res.Ok) { $d.Misses = 0; $d.WentDown = $false; Set-Phase $d $(if ($d.Action -eq 'reboot') { 'Rebooting' } else { 'ShuttingDown' }) } else { Set-Phase $d 'Failed' ([datetime]::Now) $res.Message }
+        # Only a confirmed power-off may lead to SAFE. An unconfirmed reboot is watched like any other.
+        $phase = if ($res.Result -eq 'Failed') { 'Failed' } elseif ($d.Action -eq 'reboot') { 'Rebooting' } elseif ($res.Result -eq 'Confirmed') { 'ShuttingDown' } else { 'Unconfirmed' }
+        $d.Misses = 0; $d.WentDown = $false
+        Set-Phase $d $phase (Get-MonotonicSeconds) $res.Message
         Write-Log "$($d.Name) [$($d.IP)]: $($res.Message)"
     }
     if (-not $script:Job -and $script:Queue.Count) {
         $d = $script:Queue.Dequeue()
-        Set-Phase $d 'Sending'
-        Write-Log "$($d.Name) [$($d.IP)]: connecting over SSH as $($d.Credential.UserName)"
-        $script:Job = Start-ShutdownJob $d.IP $d.Credential $d.OS $d.Action
-        $script:Job.Device = $d
+        if (Test-JustReplied $d) {
+            Set-Phase $d 'Sending'
+            Write-Log "$($d.Name) [$($d.IP)]: connecting over SSH as $($d.Credential.UserName)"
+            $script:Job = Start-ShutdownJob $d.IP $d.Credential $d.OS $d.Action
+            $script:Job.Device = $d
+        }
+        else {
+            $d.Credential = $null
+            Set-Phase $d 'Failed' (Get-MonotonicSeconds) 'It stopped answering ping before the command was sent. Nothing was sent.'
+            Write-Log "$($d.Name) [$($d.IP)]: $($d.Detail)"
+        }
     }
 
     Receive-CommandOutput
@@ -970,7 +1005,7 @@ function Invoke-Tick {
     if ($script:ScanJob -and $script:ScanJob.Handle.IsCompleted) {
         $job = $script:ScanJob; $script:ScanJob = $null
         $ui.Scan.Content = 'Scan network'; $ui.Scan.IsEnabled = $true
-        try { $found = @($job.PS.EndInvoke($job.Handle) | Where-Object { $_.IP -ne $script:Ref.IP }) } finally { $job.PS.Dispose() }
+        try { $found = @($job.PS.EndInvoke($job.Handle) | Where-Object { $_.IP -notin $gateways }) } finally { $job.PS.Dispose() }
         $before = $script:Devices.Count
         foreach ($f in ($found | Sort-Object @{ Expression = 'RaspberryPi'; Descending = $true }, @{ Expression = { [version]$_.IP } })) {
             Add-Device -Name (([string]$f.Name) -split '\.')[0] -IP $f.IP -User $(if ($f.RaspberryPi) { 'pi' } else { '' }) -IsPi $f.RaspberryPi -Keep $false
@@ -1045,15 +1080,15 @@ $ui.Install.Add_Click({ Invoke-Safe {
         $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         if ($PSVersionTable.PSVersion.Major -lt 6) { $null = Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force }
-        Install-Module -Name Posh-SSH -Scope CurrentUser -Force -AllowClobber
+        Install-Module -Name Posh-SSH -RequiredVersion 4.0.0 -Scope CurrentUser -Force -AllowClobber
     } @()
 } })
 
 $ui.PickPis.Add_Click({ Invoke-Safe {
     foreach ($d in $script:Devices) { if ($d.IsPi -and (Test-CanPowerOff $d)) { $d.UI.Tick.IsChecked = $true; $d.Keep = $true } }
-    $script:BulkArmed = $null; Save-Devices; Update-View
+    Reset-Armed; Save-Devices; Update-View
 } })
-$ui.PickNone.Add_Click({ Invoke-Safe { foreach ($d in $script:Devices) { $d.UI.Tick.IsChecked = $false }; $script:BulkArmed = $null; Update-View } })
+$ui.PickNone.Add_Click({ Invoke-Safe { foreach ($d in $script:Devices) { $d.UI.Tick.IsChecked = $false }; Reset-Armed; Update-View } })
 $ui.Preset.Add_SelectionChanged({ Invoke-Safe { if ($ui.Preset.SelectedItem) { $ui.Cmd.Text = $Presets[[string]$ui.Preset.SelectedItem] } } })
 $ui.Cmd.Add_TextChanged({ $script:RunArmed = $null })
 $ui.Cmd.Add_KeyDown({ if ($_.Key -eq 'Return') { Invoke-Safe { Invoke-RunClick } } })

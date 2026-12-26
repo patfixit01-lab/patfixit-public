@@ -26,7 +26,32 @@ function Test-NeedsTerminal { param([string]$Command)
 }
 
 function Test-PowersOff { param([string]$Command)
-    $Command -match '\b(poweroff|halt|init\s+0)\b' -or ($Command -match '\bshutdown\b' -and $Command -notmatch 'shutdown\s+(-r|-c|--reboot)')
+    foreach ($part in $Command -split '[;&|\r\n]+') {
+        if ($part -match '\b(poweroff|halt|(tel)?init\s+0)\b') { return $true }
+        if ($part -match '\bshutdown\b' -and $part -notmatch '\bshutdown\s+(-r|-c|--reboot)\b') { return $true }
+    }
+    $false
 }
 
-function Test-ChangesDevice { param([string]$Command) $Command -match '\b(reboot|shutdown|rm|dd|mkfs\S*|prune|stop|restart|kill|pkill|down)\b' }
+# Asks for a second click. It can't know every command: it is a reminder, not a protection.
+function Test-ChangesDevice { param([string]$Command)
+    $Command -match '\b(reboot|shutdown|kexec|(tel)?init\s+\d|rm|rmdir|mv|dd|truncate|shred|mkfs\S*|wipefs|fdisk|parted|prune|stop|restart|kill|pkill|killall|down)\b' -or
+    $Command -match '\b(systemctl|service)\b.*\b(start|disable|mask|isolate)\b' -or
+    $Command -match '\b(apt|apt-get|dnf|yum|pacman|snap|dpkg)\b.*\s(full-upgrade|upgrade|dist-upgrade|install|remove|purge|autoremove|-i|-S\S*|-R\S*)(\s|$)' -or
+    $Command -match '\b(chmod|chown|passwd|userdel|usermod|ufw|iptables|nft|crontab|tee|raspi-config)\b' -or
+    ($Command -replace '\d?>\s*(/dev/null|&\d)') -match '>'
+}
+
+# What the log may say about a command. The full text can hold a password.
+function Get-CommandLabel { param([string]$Command)
+    foreach ($k in $Presets.Keys) { if ($Presets[$k] -ceq $Command) { return $k } }
+    if ($Command -match '^(sudo\s+)?[A-Za-z][\w.-]*$') { return $Command }
+    if ($Command -match '^((sudo\s+)?[A-Za-z][\w.-]*)\s') { return "$($Matches[1]) (rest not logged)" }
+    'custom command (not logged)'
+}
+
+# Text from a device can't add its own lines to the log.
+function ConvertTo-LogText { param([string]$Text)
+    $t = ($Text -replace '[\x00-\x1F\x7F]+', ' ').Trim()
+    if ($t.Length -gt 500) { $t.Substring(0, 500) + ' (cut)' } else { $t }
+}

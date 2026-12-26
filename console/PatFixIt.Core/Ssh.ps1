@@ -1,11 +1,14 @@
 # SSH work. Every job runs in its own background runspace, so the window keeps pinging.
 
 # ------------------------------------------------- Background: SSH power-off
+# Result is Confirmed (the device accepted the command), Unconfirmed (sent, but no answer) or Failed.
+# Only Confirmed may ever lead to SAFE.
 $ShutdownWorker = {
     param([string]$IP, [pscredential]$Credential, [string]$OS, [string]$Action = 'poweroff')
     $label = if ($Action -eq 'reboot') { 'Reboot' } else { 'Power-off' }
     $ErrorActionPreference = 'Stop'
     $session = $null; $stream = $null; $sent = $false
+    function New-Result { param([string]$Result, [string]$Message) [pscustomobject]@{ Result = $Result; Message = $Message; LoggedIn = [bool]$session } }
     try {
         Import-Module Posh-SSH
         # Trusts a new host key on first use, but refuses a CHANGED key.
@@ -15,11 +18,17 @@ $ShutdownWorker = {
         if ($OS -eq 'Windows') {
             $sent = $true
             $r = Invoke-SSHCommand -SSHSession $session -Command $(if ($Action -eq 'reboot') { 'shutdown /r /t 0' } else { 'shutdown /s /t 0' }) -TimeOut 20
-            if ($null -ne $r.ExitStatus -and $r.ExitStatus -notin 0, -1) { throw "shutdown returned exit code $($r.ExitStatus)" }
-            return [pscustomobject]@{ Ok = $true; Message = "$label accepted" }
+            if ($r.ExitStatus -eq 0 -and $null -ne $r.ExitStatus) { return New-Result 'Confirmed' "$label accepted" }
+            if ($null -ne $r.ExitStatus -and $r.ExitStatus -ne -1) { return New-Result 'Failed' "shutdown returned exit code $($r.ExitStatus)" }
+            throw 'no exit status'
         }
 
-        $off = "sync; systemctl --no-block $Action || $Action"
+        # Write the disk first, with enough time for a slow SD card. Nothing is powered off if that hangs.
+        try { $null = Invoke-SSHCommand -SSHSession $session -Command 'sync' -TimeOut 120 }
+        catch { return New-Result 'Failed' "Writing the disk did not finish, so it was not powered off: $($_.Exception.Message)" }
+
+        # The split quotes stop an echoed command line from matching the marker.
+        $off = "{ systemctl --no-block $Action || $Action; } && echo PFX`"`"_OK"
         $probe = Invoke-SSHCommand -SSHSession $session -TimeOut 20 -Command 'echo "UID=$(id -u)"; sudo -n true >/dev/null 2>&1 && echo NOPASS; true'
         $text = $probe.Output -join "`n"
 
@@ -27,28 +36,25 @@ $ShutdownWorker = {
             $cmd = if ($text -match 'UID=0\b') { $off } else { "sudo -n sh -c '$off'" }
             $sent = $true
             $r = Invoke-SSHCommand -SSHSession $session -Command $cmd -TimeOut 20
-            # No exit status = the device dropped the connection while going down.
-            if ($null -ne $r.ExitStatus -and $r.ExitStatus -notin 0, -1) { $sent = $false; throw "$Action returned exit code $($r.ExitStatus)" }
+            if (($r.Output -join "`n") -match 'PFX_OK') { return New-Result 'Confirmed' "$label accepted" }
+            if ($null -ne $r.ExitStatus -and $r.ExitStatus -notin 0, -1) { return New-Result 'Failed' "$Action returned exit code $($r.ExitStatus)" }
+            throw 'no confirmation'
         }
-        else {
-            # sudo wants a password: answer its prompt, so it never appears in the process list.
-            # The split quotes stop the echoed command line from matching the markers.
-            $stream = New-SSHShellStream -SSHSession $session
-            $stream.WriteLine(" sudo -k -p 'PFX''_SUDO:' sh -c '{ $off; } && echo PFX`"`"_OK'")
-            if (-not $stream.Expect([regex]'PFX_SUDO:', [timespan]::FromSeconds(15))) { throw 'No sudo password prompt received' }
-            $sent = $true
-            $stream.WriteLine($Credential.GetNetworkCredential().Password)
-            $answer = $stream.Expect([regex]'PFX_OK|PFX_SUDO:|not in the sudoers|not allowed', [timespan]::FromSeconds(20))
-            if ($answer -and $answer -notmatch 'PFX_OK') { $sent = $false; throw 'sudo refused: wrong password or user has no sudo rights' }
-            if (-not $answer) { $sent = $false; throw 'No confirmation from sudo' }
-        }
-        [pscustomobject]@{ Ok = $true; Message = "$label accepted" }
+
+        # sudo wants a password: answer its prompt, so it never appears in the process list.
+        $stream = New-SSHShellStream -SSHSession $session
+        $stream.WriteLine(" sudo -k -p 'PFX''_SUDO:' sh -c '$off'")
+        if (-not $stream.Expect([regex]'PFX_SUDO:', [timespan]::FromSeconds(15))) { throw 'No sudo password prompt received' }
+        $sent = $true
+        $stream.WriteLine($Credential.GetNetworkCredential().Password)
+        $answer = $stream.Expect([regex]'PFX_OK|PFX_SUDO:|not in the sudoers|not allowed', [timespan]::FromSeconds(20))
+        if ($answer -match 'PFX_OK') { return New-Result 'Confirmed' "$label accepted" }
+        if ($answer) { return New-Result 'Failed' 'sudo refused: wrong password or user has no sudo rights' }
+        throw 'no confirmation from sudo'
     }
     catch {
-        $m = $_.Exception.Message
-        $dropped = $sent -and $m -match 'connection|aborted|closed|socket|not connected'
-        if ($dropped) { [pscustomobject]@{ Ok = $true; Message = "$label sent, connection closed by device" } }
-        else { [pscustomobject]@{ Ok = $false; Message = $m } }
+        if ($sent) { New-Result 'Unconfirmed' "$label sent, but the device did not confirm it: $($_.Exception.Message)" }
+        else { New-Result 'Failed' $_.Exception.Message }
     }
     finally {
         try { if ($stream) { $stream.Dispose() } } catch { $null = $_ }

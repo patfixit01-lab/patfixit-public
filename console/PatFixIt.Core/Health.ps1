@@ -9,24 +9,32 @@ echo "V=$(vcgencmd get_throttled 2>/dev/null)"; echo "N=$(tr -d '\0' 2>/dev/null
 
 function Get-HealthCommand { $HealthCommand }
 
+# A number from a device, or nothing. Text from a device can be anything.
+function ConvertTo-Number { param([string]$Text, [double]$Min, [double]$Max)
+    $n = 0.0
+    if ([double]::TryParse($Text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -ge $Min -and $n -le $Max) { $n }
+}
+
 function ConvertFrom-HealthText { param([string]$Text)
     $v = @{}
     foreach ($line in $Text -split "`r?`n") { if ($line -match '^([TLCMDUVN])=(.+)$') { $v[$Matches[1]] = $Matches[2].Trim() } }
-    if (-not $v.U) { return $null }
-    $inv = [Globalization.CultureInfo]::InvariantCulture
-    $up = [timespan]::FromSeconds([double]$v.U)
+    $seconds = ConvertTo-Number $v.U 0 1e10
+    if ($null -eq $seconds) { return $null }
+    $up = [timespan]::FromSeconds($seconds)
+    $temp = ConvertTo-Number $v.T -100000 200000; $load = ConvertTo-Number $v.L 0 100000; $cores = ConvertTo-Number $v.C 1 10000
+    $mem = ConvertTo-Number $v.M 0 100; $disk = ConvertTo-Number $v.D 0 100
     $power = ''
-    if ($v.V -match '0x([0-9a-fA-F]+)') {
+    if ($v.V -match '0x([0-9a-fA-F]{1,8})\b') {
         $bits = [Convert]::ToInt64($Matches[1], 16)
         if ($bits -band 0x1) { $power = 'LOW VOLTAGE NOW: check PoE power.' }
         elseif ($bits -band 0x10000) { $power = 'Low voltage since boot.' }
         elseif ($bits -band 0x4) { $power = 'CPU is throttled now.' }
     }
     [pscustomobject]@{
-        Temp  = if ($v.T) { [int]([double]$v.T / 1000) } else { $null }
-        Cpu   = if ($v.L -and $v.C) { [int](100 * [double]::Parse($v.L, $inv) / [double]$v.C) } else { $null }
-        Mem   = if ($v.M) { [int]$v.M } else { $null }
-        Disk  = if ($v.D) { [int]$v.D } else { $null }
+        Temp  = if ($null -ne $temp) { [int]($temp / 1000) } else { $null }
+        Cpu   = if ($null -ne $load -and $cores) { [int](100 * $load / $cores) } else { $null }
+        Mem   = if ($null -ne $mem) { [int]$mem } else { $null }
+        Disk  = if ($null -ne $disk) { [int]$disk } else { $null }
         Up    = if ($up.Days) { "$($up.Days) d $($up.Hours) h" } elseif ($up.Hours) { "$($up.Hours) h $($up.Minutes) min" } else { "$($up.Minutes) min" }
         Power = $power
         Model = ([string]$v.N) -replace 'Raspberry Pi (\w+) Model (\S+) Rev.*', 'Raspberry Pi $1 $2'

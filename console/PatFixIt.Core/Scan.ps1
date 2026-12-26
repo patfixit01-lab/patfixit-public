@@ -37,7 +37,8 @@ function Start-ScanJob { param([string]$Prefix) Start-Background $ScanWorker @($
 
 function Test-IPv4 { param([string]$Text)
     $ip = $null
-    ($Text -match '^\d{1,3}(\.\d{1,3}){3}$') -and [Net.IPAddress]::TryParse($Text, [ref]$ip)
+    # No leading zeros: Windows reads 010 as 8.
+    ($Text -match '^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$') -and [Net.IPAddress]::TryParse($Text, [ref]$ip)
 }
 
 # Accepts 192.0.2, 192.0.2.1, 192.0.2.0/24 and similar. Returns the first three numbers, or nothing.
