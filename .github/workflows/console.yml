@@ -1,0 +1,44 @@
+name: Console
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell = Windows PowerShell 5.1, pwsh = PowerShell 7
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+
+      - name: Lint
+        run: |
+          $found = @('console', 'tests/console' | ForEach-Object { Invoke-ScriptAnalyzer $_ -Recurse -Settings PSScriptAnalyzerSettings.psd1 })
+          $found | Format-Table Severity, RuleName, ScriptName, Line, Message -AutoSize -Wrap
+          if ($found.Count) { throw "$($found.Count) finding(s)" }
+
+      - name: Test
+        run: |
+          Import-Module Pester -RequiredVersion 6.3.0
+          $c = New-PesterConfiguration
+          $c.Run.Path = 'tests/console'
+          $c.Run.Throw = $true
+          $c.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $c

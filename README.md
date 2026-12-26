@@ -332,6 +332,8 @@ Menu → Advanced Settings → **Uninstall**. You choose whether to keep or dele
 - [docs/DOCKER-SOCKET.md](docs/DOCKER-SOCKET.md): what Homarr, Homepage, Dozzle and Glances can ask Docker
 - [docs/MIGRATIONS.md](docs/MIGRATIONS.md): plans for Uptime Kuma 2 and Wazuh 5 (not built in)
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): where to look first, common problems
+- [docs/ROADMAP.md](docs/ROADMAP.md): what is planned
+- [console/README.md](console/README.md): PatFixIt Console, a Windows app for safe shutdown (early, read its warning first)
 
 ## Contributing
 

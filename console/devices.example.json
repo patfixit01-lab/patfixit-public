@@ -1,0 +1,6 @@
+{
+  "devices": [
+    { "name": "pi-1", "ip": "192.0.2.11", "user": "pi" },
+    { "name": "server", "ip": "192.0.2.20", "user": "admin" }
+  ]
+}

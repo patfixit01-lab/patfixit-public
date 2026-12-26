@@ -13,3 +13,6 @@ pre-restore_*/
 .idea/
 *.swp
 .DS_Store
+
+# PatFixIt Console: your own devices
+console/*.local.json
