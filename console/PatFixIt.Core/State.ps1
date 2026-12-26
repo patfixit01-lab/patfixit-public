@@ -12,9 +12,9 @@ function New-Device {
         Name = $Name; IP = $IP; OS = $OS
         Phase = 'Idle'; Detail = ''; LastReply = $null; LastMs = $null
         LastSeen = $null; LastReplyAt = $null; CanVerify = $true
-        Misses = 0; QuietMisses = 0; TotalLost = 0; Action = 'poweroff'; WentDown = $false
+        Misses = 0; QuietMisses = 0; Action = 'poweroff'; WentDown = $false
         PhaseStart = Get-MonotonicSeconds
-        Ping = $null; Task = $null; Row = $null
+        Ping = $null; Task = $null
     }
 }
 
@@ -58,7 +58,7 @@ function Update-DeviceState {
         return $null
     }
 
-    if ($Reply) { $Device.Misses = 0; $Device.LastReplyAt = $Now } else { $Device.Misses++; $Device.TotalLost++ }
+    if ($Reply) { $Device.Misses = 0; $Device.LastReplyAt = $Now } else { $Device.Misses++ }
 
     switch ($Device.Phase) {
         'ShuttingDown' {
