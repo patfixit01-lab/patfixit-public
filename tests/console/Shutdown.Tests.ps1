@@ -4,7 +4,11 @@ BeforeAll {
     $script:OldPath = $env:PSModulePath
     $dir = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'Posh-SSH')
     Set-Content -Path (Join-Path $dir 'Posh-SSH.psm1') -Encoding ASCII -Value @'
-function New-SSHSession { param($ComputerName, $Credential, [switch]$AcceptKey, $ConnectionTimeout) [pscustomobject]@{ Id = 1 } }
+function New-SSHSession { param($ComputerName, $Credential, [switch]$AcceptKey, $ConnectionTimeout)
+    # Like the real one: the file with known host keys can be open only once.
+    if ($env:FAKE_KEYS) { $f = [IO.File]::Open($env:FAKE_KEYS, "OpenOrCreate", "ReadWrite", "None"); Start-Sleep -Milliseconds 300; $f.Dispose() }
+    [pscustomobject]@{ Id = 1 }
+}
 function Remove-SSHSession { param($SSHSession) }
 function Invoke-SSHCommand { param($SSHSession, [string]$Command, $TimeOut)
     Add-Content -Path $env:FAKE_LOG -Value $Command
@@ -48,7 +52,7 @@ function New-SSHShellStream { param($SSHSession)
 }
 AfterAll {
     $env:PSModulePath = $script:OldPath
-    'FAKE_LOG', 'FAKE_CASE', 'FAKE_UID', 'FAKE_NOPASS' | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+    'FAKE_LOG', 'FAKE_KEYS', 'FAKE_CASE', 'FAKE_UID', 'FAKE_NOPASS' | ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
 }
 
 Describe 'Power-off job as <Login>' -ForEach @( @{ Login = 'root' }, @{ Login = 'nopass' }, @{ Login = 'password' } ) {
@@ -75,5 +79,16 @@ Describe 'Power-off job' {
     It 'sends a reboot as a reboot' {
         (Invoke-Job 'ok' 'root' 'Linux' 'reboot').Result | Should -Be 'Confirmed'
         (Get-Content $env:FAKE_LOG) -join ' ' | Should -Not -Match 'poweroff'
+    }
+}
+
+Describe 'Several SSH logins at once' {
+    BeforeAll { $env:FAKE_KEYS = Join-Path $TestDrive 'hosts.json'; $env:FAKE_CASE = 'ok'; $env:FAKE_UID = '0' }
+    AfterAll { Remove-Item Env:FAKE_KEYS }
+    It 'take turns with the file of known host keys' {
+        $jobs = @(1..4 | ForEach-Object { Start-CommandJob "192.0.2.$_" $Cred 'uptime' }) + @(Start-ShutdownJob '192.0.2.9' $Cred 'Linux' 'poweroff')
+        $results = foreach ($j in $jobs) { $null = $j.Handle.AsyncWaitHandle.WaitOne(20000); @($j.PS.EndInvoke($j.Handle))[-1]; $j.PS.Dispose() }
+        ($results | ForEach-Object { "$($_.Text)$($_.Message)" }) -join ' ' | Should -Not -Match 'another process'
+        @($results | Where-Object { $_.LoggedIn }).Count | Should -Be 5
     }
 }

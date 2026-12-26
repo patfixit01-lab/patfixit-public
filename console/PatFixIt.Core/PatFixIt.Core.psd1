@@ -9,7 +9,7 @@
     FunctionsToExport = @(
         'Get-MonotonicSeconds', 'New-Device', 'Set-Phase', 'Test-ReferenceUp', 'Test-JustReplied', 'Update-DeviceState', 'Test-DeviceBusy', 'Test-CanPowerOff', 'Test-Confirm'
         'Start-Background', 'Start-ShutdownJob', 'Start-CommandJob', 'Test-SshUser'
-        'Start-ScanJob', 'Test-IPv4', 'ConvertTo-ScanPrefix'
+        'Start-ScanJob', 'Get-LocalNetwork', 'Test-IPv4', 'ConvertTo-ScanPrefix'
         'Get-HealthCommand', 'ConvertFrom-HealthText'
         'Get-CommandPreset', 'Get-CommandLabel', 'ConvertTo-LogText', 'Test-NeedsTerminal', 'Test-PowersOff', 'Test-ChangesDevice'
         'Import-DeviceConfig'

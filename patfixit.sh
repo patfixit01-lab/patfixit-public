@@ -153,7 +153,7 @@ app immich        ghcr.io/immich-app/immich-server:release          2283  2283  
 # Tools
 app it-tools      corentinth/it-tools:latest                        8085  80    tools         "Developer utilities"
 app stirling-pdf  stirlingtools/stirling-pdf:latest                 8088  8080  tools         "PDF toolbox"
-app termix        ghcr.io/lukegus/termix:latest                     9292  8080  tools         "Web SSH terminal"
+app termix        ghcr.io/termix-ssh/termix:latest                  9292  8080  tools         "Web SSH terminal"
 # Automation
 app homeassistant ghcr.io/home-assistant/home-assistant:stable      8123  8123  automation    "Home automation"
 app activepieces  activepieces/activepieces:latest                  8032  80    automation    "Workflow automation"

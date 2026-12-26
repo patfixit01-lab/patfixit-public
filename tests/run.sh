@@ -299,6 +299,7 @@ t "sysinfo reports SMART health from smartctl" 'mkdir -p "$TMP/s1"; printf "#!/b
 
 # --- 19.7.1: pinned Wazuh tag, crash logs in the log file, no deploys on a nearly full disk
 t "wazuh uses a pinned version tag"        '[[ "${APP_IMAGE[wazuh]}" =~ ^wazuh/wazuh-manager:[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+t "termix comes from the project's own address" '[[ "${APP_IMAGE[termix]}" == ghcr.io/termix-ssh/termix:latest ]]'
 t "crash log lines go to the log file too" 'export FAKE_CRASH=ntfy; deploy_many ntfy >/dev/null 2>&1; grep -q "fatal: example crash" "$LOG_FILE"'
 t "deploy refuses on a nearly full disk"   'free_gb_at() { echo 999; }; free_gb() { echo 3; }; before=$(grep -vc "^docker info" "$FAKE_LOG"); ! out=$(deploy_many ntfy 2>&1) && [[ "$out" == *"Only 3GB free"* ]] && [[ $(grep -vc "^docker info" "$FAKE_LOG") == "$before" && ! -d $DATA/ntfy ]]'
 t "deploy goes ahead with enough space"    'free_gb_at() { echo 999; }; free_gb() { echo 50; }; deploy_many ntfy >/dev/null 2>&1'
@@ -836,6 +837,9 @@ t "pin: Guacamole moves the web app and guacd together" 'APP_PINS[guacamole]=1.5
 t "pin: update applies it"                  "$G"'kuma; APP_PINS[uptime-kuma]=1.23.0; update_containers && runs uptime-kuma $K:1.23.0 old && grep -q "image: $K:1.23.0$" "$DATA/uptime-kuma/docker-compose.yml"'
 t "pin: a pinned app stays on its version"  "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; publish $K:1 b; update_containers && runs uptime-kuma $K:1.23.0 old && [[ $(ups) -eq 0 ]]'
 t "pin: without it, update goes back to the usual version" "$G"'APP_PINS[uptime-kuma]=1.23.0; kuma; unset "APP_PINS[uptime-kuma]"; update_containers && runs uptime-kuma $K:1 a && ! grep -qi pinned "$DATA/uptime-kuma/docker-compose.yml"'
+t "termix: update keeps the old address, deploy moves it with its data" "$G"'old=ghcr.io/lukegus/termix:latest; new=${APP_IMAGE[termix]}; publish $old a; publish $new a
+   APP_IMAGE[termix]=$old; deploy_many termix; mkdir -p "$DATA/termix/data"; echo x > "$DATA/termix/data/db.sqlite"; APP_IMAGE[termix]=$new
+   publish $old b; publish $new b; update_containers termix && runs termix $old b && [[ $(backups) -eq 1 ]] && deploy_many termix && runs termix $new b && [[ $(cat "$DATA/termix/data/db.sqlite") == x ]]'
 t "pin: your edits in the compose file survive an update" "$G"'kuma; f=$DATA/uptime-kuma/docker-compose.yml; sed -i "s/memory: 2g/memory: 3g/" "$f"; APP_PINS[uptime-kuma]=1.23.0; update_containers && grep -q "memory: 3g" "$f"'
 t "pin: an image in your override file goes first, for helpers too" 'mkdir -p "$DATA/immich"; f="$DATA/immich/docker-compose.yml"; write_compose immich 0.0.0.0 1 "$DATA/immich"; [[ "$(next_ref patfixit_immich_db old/db:1 "$f")" == "$IMMICH_DB_IMAGE" ]] || exit 1; printf "services:\n  immich-db:\n    image: mine/db:1\n" > "${f%.yml}.override.yml"; [[ "$(next_ref patfixit_immich_db mine/db:1 "$f")" == mine/db:1 ]]'
 t "pin: a version that doesn't exist changes nothing" "$G"'kuma; cp "$DATA/uptime-kuma/docker-compose.yml" "$BASE/before"; APP_PINS[uptime-kuma]=0.0.1; ! update_containers && runs uptime-kuma $K:1 a && cmp "$BASE/before" "$DATA/uptime-kuma/docker-compose.yml" && [[ $(ups) -eq 0 ]]'

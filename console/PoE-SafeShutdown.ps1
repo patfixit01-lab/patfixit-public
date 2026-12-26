@@ -44,10 +44,17 @@ $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Write-Error 'This tool needs Windows.' -ErrorAction Continue; exit 1 }
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $Title = 'PoE Safe Shutdown'
+$splash = $null
 trap {
+    if ($splash) { $splash.Close() }
     $null = [Windows.MessageBox]::Show("Could not start:`n`n$($_.Exception.Message)`nLine $($_.InvocationInfo.ScriptLineNumber)", $Title, 'OK', 'Error')
     exit 2
 }
+# Loading takes a few seconds. Without this it looks as if nothing happened.
+$splash = New-Object Windows.Window -Property @{ Title = 'PatFixIt Console'; Width = 340; Height = 110; WindowStartupLocation = 'CenterScreen'; WindowStyle = 'None'; ResizeMode = 'NoResize'; Topmost = $true }
+$splash.Content = New-Object Windows.Controls.TextBlock -Property @{ Text = "Starting $Title..."; FontSize = 18; HorizontalAlignment = 'Center'; VerticalAlignment = 'Center' }
+$splash.Show()
+$splash.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::ApplicationIdle)
 Import-Module (Join-Path $PSScriptRoot 'PatFixIt.Core\PatFixIt.Core.psd1')
 
 # A mistake in the config file is reported, but must not stop the app.
@@ -77,15 +84,8 @@ $script:RunTargets = @()
 $script:NoticeUntil = [datetime]::MinValue
 $script:HaveSsh = [bool](Get-Module -ListAvailable -Name Posh-SSH)
 
-$gateways = @(); $prefix = '192.168.1'
-try {
-    $all = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway })
-    $gateways = @($all | ForEach-Object { $_.IPv4DefaultGateway } | ForEach-Object { [string]$_.NextHop } | Select-Object -Unique)
-    $cfg = $all | Select-Object -First 1
-    if ($cfg) {
-        $prefix = ([string]@($cfg.IPv4Address)[0].IPAddress) -replace '\.\d+$', ''
-    }
-} catch { $null = $_ }
+$network = Get-LocalNetwork
+$gateways = $network.Gateways; $prefix = $network.Prefix
 # Something else must answer on a device's own network before its silence means anything (Test-ReferenceUp).
 $script:Refs = @($gateways | ForEach-Object { [pscustomobject]@{ IP = $_; LastReplyAt = $null; Ping = [Net.NetworkInformation.Ping]::new(); Task = $null } })
 
@@ -533,6 +533,8 @@ function Write-Log {
     try { Add-Content -Path $LogFile -Value $line } catch { $null = $_ }
 }
 
+function Write-DeviceLog { param($D, [string]$Text) Write-Log "$($D.Name) [$($D.IP)]: $Text" }
+
 function Show-Notice {
     param([string]$Text, [int]$Seconds = 10, [switch]$OfferInstall, [switch]$Good)
     $ui.NoticeText.Text = $Text
@@ -643,7 +645,7 @@ function Add-Device {
         if (-not (Test-Confirm $t.RemoveAt)) { return }
         $ui.Cards.Children.Remove($t.UI.Card); $script:Devices.Remove($t); Reset-Armed
         if ($t.Phase -eq 'Safe') { Hide-SafeNotice }
-        Write-Log "$($t.Name) [$($t.IP)]: removed from the list"
+        Write-DeviceLog $t "removed from the list"
         Save-Devices; Update-View
     } })
     $null = $script:Devices.Add($d)
@@ -703,13 +705,29 @@ function Open-Terminal { param($D, [string]$Command)
     }
     Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-NoExit', '-Command', $run
     $D.Keep = $true
-    Write-Log "$($D.Name) [$($D.IP)]: opened SSH terminal as $user"
+    Write-DeviceLog $D "opened SSH terminal as $user"
 }
 
 function Get-CommandTargets {
     $t = @(Get-Ticked | Where-Object { Test-CanPowerOff $_ })
     if (-not $t.Count) { Show-Notice 'Tick at least one online device first.' }
     $t
+}
+
+function Start-DeviceCommand { param($D, [string]$Command)
+    $cred = Get-Login $D
+    $job = Start-CommandJob $D.IP $cred $Command
+    $job.Device = $D
+    $job.Login = $cred
+    $job
+}
+
+# The answer of a finished job, as text. Also remembers whether the login worked.
+function Receive-DeviceCommand { param($Job)
+    try { $res = @($Job.PS.EndInvoke($Job.Handle))[-1] } catch { $res = [pscustomobject]@{ Text = "Error: $($_.Exception.Message)" } }
+    $Job.PS.Dispose()
+    Save-Login $Job.Device $Job.Login $res.LoggedIn ([string]$res.Text)
+    [string]$res.Text
 }
 
 function Invoke-RunClick { param([switch]$Terminal)
@@ -730,12 +748,8 @@ function Invoke-RunClick { param([switch]$Terminal)
     if (-not (Test-Logins $t)) { return }
     $ui.Out.Clear()
     foreach ($d in $t) {
-        $cred = Get-Login $d
-        $job = Start-CommandJob $d.IP $cred $cmd
-        $job.Device = $d
-        $job.Login = $cred
-        $null = $script:CmdJobs.Add($job)
-        Write-Log "$($d.Name) [$($d.IP)]: run: $(Get-CommandLabel $cmd)"
+        $null = $script:CmdJobs.Add((Start-DeviceCommand $d $cmd))
+        Write-DeviceLog $d "run: $(Get-CommandLabel $cmd)"
     }
     Update-View
 }
@@ -743,10 +757,7 @@ function Invoke-RunClick { param([switch]$Terminal)
 function Receive-CommandOutput {
     foreach ($job in @($script:CmdJobs | Where-Object { $_.Handle.IsCompleted })) {
         $script:CmdJobs.Remove($job)
-        try { $res = @($job.PS.EndInvoke($job.Handle))[-1] } catch { $res = [pscustomobject]@{ Text = "Error: $($_.Exception.Message)"; Exit = -1 } }
-        $job.PS.Dispose()
-        Save-Login $job.Device $job.Login $res.LoggedIn ([string]$res.Text)
-        $text = [string]$res.Text
+        $text = Receive-DeviceCommand $job
         if ($text.Length -gt 60000) { $text = $text.Substring(0, 60000) + "`n(output cut)" }
         $ui.Out.AppendText("=== $($job.Device.Name)  $($job.Device.IP) ===`r`n" + ($text -replace "`r?`n", "`r`n").TrimEnd() + "`r`n`r`n")
     }
@@ -756,11 +767,7 @@ function Receive-CommandOutput {
 
 function Start-HealthCheck { param([object[]]$Targets)
     foreach ($d in $Targets) {
-        $cred = Get-Login $d
-        $job = Start-CommandJob $d.IP $cred (Get-HealthCommand)
-        $job.Device = $d
-        $job.Login = $cred
-        $null = $script:HealthJobs.Add($job)
+        $null = $script:HealthJobs.Add((Start-DeviceCommand $d (Get-HealthCommand)))
     }
     $script:NextHealth = [datetime]::Now.AddSeconds(60)
 }
@@ -783,15 +790,13 @@ function Receive-Health {
     foreach ($job in @($script:HealthJobs | Where-Object { $_.Handle.IsCompleted })) {
         $script:HealthJobs.Remove($job)
         $d = $job.Device
-        try { $res = @($job.PS.EndInvoke($job.Handle))[-1] } catch { $res = [pscustomobject]@{ Text = "Error: $($_.Exception.Message)" } }
-        $job.PS.Dispose()
-        Save-Login $d $job.Login $res.LoggedIn ([string]$res.Text)
-        $h = ConvertFrom-HealthText ([string]$res.Text)
+        $text = Receive-DeviceCommand $job
+        $h = ConvertFrom-HealthText $text
         if ($h) {
-            if ($h.Power -and (-not $d.Health -or $d.Health.Power -ne $h.Power)) { Write-Log "$($d.Name) [$($d.IP)]: $($h.Power)" }
+            if ($h.Power -and (-not $d.Health -or $d.Health.Power -ne $h.Power)) { Write-DeviceLog $d $h.Power }
             $d.Health = $h; $d.HealthError = ''; Update-Health $d
         }
-        else { $d.HealthError = if ($res.Text -match 'Permission denied') { "wrong password for user '$($job.Login.UserName)'" } else { (([string]$res.Text) -replace '^Error: ', '').Trim() }; Write-Log "$($d.Name) [$($d.IP)]: health check failed: $($d.HealthError)" }
+        else { $d.HealthError = if ($text -match 'Permission denied') { "wrong password for user '$($job.Login.UserName)'" } else { ($text -replace '^Error: ', '').Trim() }; Write-DeviceLog $d "health check failed: $($d.HealthError)" }
     }
     # Repeats only where the last check worked, so a wrong password is never retried on its own.
     if ([datetime]::Now -ge $script:NextHealth -and -not $script:HealthJobs.Count) {
@@ -951,7 +956,7 @@ function Invoke-Tick {
             $msg = Update-DeviceState -Device $d -Reply $ok -Now $now -ReferenceUp (Test-ReferenceUp $d $watched $now) -MissesRequired $MissesRequired -SettleSeconds $SettleSeconds
             if ($msg -and $wasSafe) { Hide-SafeNotice }
             if ($msg) {
-                Write-Log "$($d.Name) [$($d.IP)]: $msg"
+                Write-DeviceLog $d $msg
                 if ($d.Phase -eq 'Safe') {
                     [Media.SystemSounds]::Asterisk.Play()
                     if (-not @($script:Devices | Where-Object { Test-DeviceBusy $_ }).Count) {
@@ -961,7 +966,7 @@ function Invoke-Tick {
             }
             if ($d.Phase -eq 'Rebooting' -and $now - $d.PhaseStart -ge $SlowSeconds) {
                 Set-Phase $d 'Failed' $now $(if ($d.WentDown) { "Did not come back within $SlowSeconds s." } else { "No outage seen within $SlowSeconds s. Check if it rebooted." })
-                Write-Log "$($d.Name) [$($d.IP)]: $($d.Detail)"
+                Write-DeviceLog $d $d.Detail
             }
         }
         if (-not $d.Task) { $d.Task = $d.Ping.SendPingAsync($d.IP, 900) }
@@ -981,20 +986,20 @@ function Invoke-Tick {
         $phase = if ($res.Result -eq 'Failed') { 'Failed' } elseif ($d.Action -eq 'reboot') { 'Rebooting' } elseif ($res.Result -eq 'Confirmed') { 'ShuttingDown' } else { 'Unconfirmed' }
         $d.Misses = 0; $d.WentDown = $false
         Set-Phase $d $phase (Get-MonotonicSeconds) $res.Message
-        Write-Log "$($d.Name) [$($d.IP)]: $($res.Message)"
+        Write-DeviceLog $d $res.Message
     }
     if (-not $script:Job -and $script:Queue.Count) {
         $d = $script:Queue.Dequeue()
         if (Test-JustReplied $d) {
             Set-Phase $d 'Sending'
-            Write-Log "$($d.Name) [$($d.IP)]: connecting over SSH as $($d.Credential.UserName)"
+            Write-DeviceLog $d "connecting over SSH as $($d.Credential.UserName)"
             $script:Job = Start-ShutdownJob $d.IP $d.Credential $d.OS $d.Action
             $script:Job.Device = $d
         }
         else {
             $d.Credential = $null
             Set-Phase $d 'Failed' (Get-MonotonicSeconds) 'It stopped answering ping before the command was sent. Nothing was sent.'
-            Write-Log "$($d.Name) [$($d.IP)]: $($d.Detail)"
+            Write-DeviceLog $d $d.Detail
         }
     }
 
@@ -1124,6 +1129,7 @@ if (-not $script:HaveSsh) { Show-Notice 'One-time setup: the Posh-SSH module is 
 if ($ConfigProblem) { Write-Log "Config: $ConfigProblem"; Show-Notice "Your device file was not used. $ConfigProblem" 60 }
 $timer.Start()
 $null = $ui.Pass.Focus()
+$splash.Close()
 $null = $window.ShowDialog()
 $timer.Stop()
 exit 0
