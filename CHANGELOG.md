@@ -11,6 +11,7 @@
 - **Termix comes from the project's own address**, `ghcr.io/termix-ssh/termix`, instead of its author's personal one. Both got the same image when this was written, so nothing is urgent. `update` keeps an existing install on the old address; `sudo ./patfixit.sh deploy termix` moves it and keeps its data. **Run Termix 26.12.2 or newer:** older versions have published security flaws. **Still on 2.8 or older?** Start 2.9 once first, see [Troubleshooting](docs/TROUBLESHOOTING.md#common-situations). The new address has no versions before 26.10.0, so a `PIN_TERMIX` below that no longer works. If you have a newer pin, run `deploy termix` once; until then `update` leaves Termix as it is and says so.
 
 ### Fixed
+- **Two PatFixIt folders on one machine took over each other's apps.** Containers have the same names in both, so a `deploy` or `update` from the second folder replaced the first one's container and started it with other data, and `remove` took it down. This happens for example when Fleet works in `/root/patfixit` and the script in `/home/<user>/patfixit`. Now `deploy` and `update` leave such an app alone and name the other folder, `remove` only takes it off this folder's list, and `purge` is refused. [How to get back to one folder](docs/TROUBLESHOOTING.md#two-patfixit-folders-on-one-machine).
 - Console: SAFE TO UNPLUG could be shown wrongly when this PC lost its network, when the SSH connection dropped while the power-off was being sent, and when the PC slept or its clock changed. Now the device must confirm the command (otherwise: "Not confirmed"), another device on the same network must answer all the time (otherwise: "Cannot verify"), and time is measured with a clock that a time change can't move. SAFE is taken away when this PC can no longer check it.
 - Console: a slow SD card no longer makes a power-off look failed while the device is shutting down. If writing the disk doesn't finish, nothing is powered off.
 - Console: a device that stopped answering while it waited its turn is no longer sent the command.
@@ -25,6 +26,7 @@
 - `rustdesk` is no longer in the catalog. **An existing RustDesk isn't touched:** it keeps its data, key and settings, and `deploy`, `update`, `backup`, `remove` and `migrate-store` still work for it. A new one can't be deployed.
 
 ### Not tested
+- `restore`, and "Restart all", "Stop all" and "Start all" in the menu, don't check yet whether an app belongs to another PatFixIt folder.
 - A real connection between two devices through the KuKu relay, and the KuKu Remote app itself.
 - The Console on many kinds of device. The maintainer ran 8 manual tests on a real device on 25 December 2026, with a normal power-off, a reboot, a wrong password, a lost connection and a sleeping PC. All passed.
 - Upgrading a real Termix 2.8 through 2.9. The steps follow Termix's release notes.

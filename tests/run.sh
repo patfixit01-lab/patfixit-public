@@ -17,6 +17,7 @@ case "$*" in
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     "manifest inspect"*) [[ -n "${FAKE_MANIFEST:-}" ]] && cat "$FAKE_MANIFEST" ;;
     "image inspect "[!-]*) [[ -z "${FAKE_NO_IMAGE:-}" ]] || exit 1 ;;
+    *'project.working_dir"}} patfixit_'*) c="${*: -1}"; [[ -z "${FAKE_FOREIGN:-}" || "$c" != "$FAKE_FOREIGN" ]] || echo "/root/patfixit/data/${app%%_*}" ;;
     *RestartCount*) if [[ "${FAKE_CRASH:-}" == "$app" ]]; then date +%s%N; else echo 0; fi ;;
     inspect*) [[ "${!var:-}" == missing ]] && { echo; exit 1; }; echo "${!var:-running}" ;;
     logs*) echo "fatal: example crash" ;;
@@ -951,6 +952,26 @@ t "logs: 4 MB is not yet too big"           'head -c 4000000 /dev/zero > "$LOG_F
 t "logs: the nightly script rotates them too" 'nightly_backup_script > "$BASE/nightly"; head -c 6000000 /dev/zero > "$LOG_DIR/backup.log"; bash "$BASE/nightly" >> "$LOG_DIR/backup.log" 2>&1 && [[ -e $LOG_DIR/backup.log.1 && $(list_backups | wc -l) -eq 1 ]] && grep -aq "backup OK" "$LOG_DIR/backup.log.1"'
 t "logs: so does the scheduled health check" 'health_check_script > "$BASE/health"; head -c 6000000 /dev/zero > "$LOG_DIR/health.log"; bash "$BASE/health" >/dev/null 2>&1; [[ -e $LOG_DIR/health.log.1 && ! -s $LOG_DIR/health.log ]]'
 t "logs: a folder that can't be written doesn't stop anything" 'mv() { return 1; }; LOG_MAX_KB=1; head -c 2000 /dev/zero | tr "\0" x > "$LOG_FILE"; ensure_layout && [[ $(stat -c %s "$LOG_FILE") -eq 2000 ]]'
+
+# Two PatFixIt folders on one machine: containers have the same names in both
+t "another folder's app: deploy leaves it alone" \
+  'export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   if out=$(deploy_app it-tools 2>&1); then exit 1; fi
+   grep -q "patfixit_it-tools.*/root/patfixit" <<< "$out" && ! grep -qE "compose (pull|up)" "$FAKE_LOG" && [[ ! -e "$DATA/it-tools" ]]'
+t "another folder's app: a helper container counts too" \
+  'export FAKE_FOREIGN=patfixit_immich_redis; container_names() { printf "patfixit_immich\npatfixit_immich_redis\n"; }; : > "$FAKE_LOG"
+   ! deploy_app immich && ! grep -qE "compose (pull|up)" "$FAKE_LOG"'
+t "another folder's app: update leaves it alone" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   ! update_containers it-tools && ! grep -qE "compose (pull|up)" "$FAKE_LOG"'
+t "another folder's app: remove only drops it from this list" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   remove_app it-tools && [[ -z "$(app_port_of it-tools)" && -d "$DATA/it-tools" ]] && ! grep -qE "compose down|docker rm" "$FAKE_LOG"'
+t "another folder's app: purge is refused and nothing changes" \
+  'deploy_app it-tools; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   ! remove_app it-tools purge && [[ -n "$(app_port_of it-tools)" && -d "$DATA/it-tools" ]] && ! grep -qE "compose down|docker rm" "$FAKE_LOG"'
+t "this folder's own app deploys, updates and is removed as before" \
+  'deploy_app it-tools && deploy_app it-tools && update_containers it-tools && : > "$FAKE_LOG" && remove_app it-tools && grep -q "compose down" "$FAKE_LOG"'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

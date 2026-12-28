@@ -1632,8 +1632,26 @@ redeploy_retired() {  # redeploy_retired NAME -> newest image, with the compose 
     log "✅ $name is running"
 }
 
+foreign_owner() {  # foreign_owner NAME -> "CONTAINER FOLDER" when another PATFIXIT_HOME made one of the app's containers; 1 if none
+    local c dir
+    for c in "$1" $(app_helpers "$1" "$(container_names)"); do
+        dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "patfixit_$c" 2>/dev/null) || continue
+        if [[ "$dir" == /* && "$dir" != "$DATA/$1" && ! "$dir" -ef "$DATA/$1" ]]; then echo "patfixit_$c $dir"; return 0; fi
+    done
+    return 1
+}
+
+not_foreign() {  # not_foreign NAME -> 1 with a message when the app belongs to another PATFIXIT_HOME
+    local owner; owner=$(foreign_owner "$1") || return 0
+    # Names are the same in every PATFIXIT_HOME: going on would replace that container and start with this folder's data
+    error "❌ $1 was left alone: the container ${owner%% *} belongs to another PatFixIt folder, ${owner#* }"
+    error "   To work on it there: sudo env PATFIXIT_HOME=$(dirname "$(dirname "${owner#* }")") $0 ...   More: docs/TROUBLESHOOTING.md"
+    return 1
+}
+
 deploy_app() {
     local name=$1
+    not_foreign "$name" || return 1
     if is_retired_app "$name"; then redeploy_retired "$name"; return; fi
     is_known_app "$name" || { error "❌ Unknown app: $name (see: $0 list)"; return 1; }
     pin_ok "$name" || return 1
@@ -1778,6 +1796,12 @@ deploy_many() {  # deploy_many APP... ; returns 1 if any failed
 remove_app() {  # remove_app NAME [purge]
     local name=$1 purge=${2:-} dir="$DATA/$1"
     is_managed_app "$name" || { error "❌ '$name' isn't deployed here (see: $0 status)"; return 1; }
+    if ! not_foreign "$name"; then
+        [[ "$purge" != purge ]] || return 1
+        sed -i "/^$name /d" "$APPS_FILE"
+        log "🗑️ $name is no longer listed here. Its container goes on running, and the data in $dir is kept"
+        return 0
+    fi
     if [[ -f "$dir/docker-compose.yml" ]]; then
         (cd "$dir" && "${COMPOSE[@]}" down >> "$LOG_FILE" 2>&1) || docker rm -f "patfixit_$name" >/dev/null 2>&1
     else
@@ -1843,6 +1867,7 @@ rollback_app_images() {  # rollback_app_images NAME SAVED... -> 1 back on the pr
 update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and rolled back, 2 broken, 3 not updated (pull failed), 4 not updated (no verified backup)
     local name=$1 dir="$DATA/$1" s cname ref img saved=() rc file="$DATA/$1/docker-compose.yml"
     [[ -f "$file" ]] || { warn "⚠️ $name: no compose file — skipped"; return 0; }
+    not_foreign "$name" || return 3
     pin_ok "$name" || return 3
     mapfile -t saved < <(app_containers "$name")
     for s in "${saved[@]}"; do
@@ -1945,7 +1970,7 @@ update_containers() {  # update_containers [APP...] -> one app at a time (defaul
     echo >&2
     log "Done: $ok app(s) up to date"
     [[ ${#rolled[@]} -eq 0 ]]  || warn "⏪ Rolled back (new image failed): ${rolled[*]}"
-    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed, or a wrong PIN_ setting): ${skipped[*]}"
+    [[ ${#skipped[@]} -eq 0 ]] || warn "⚠️ Not updated (pull failed, a wrong PIN_ setting, or it belongs to another PatFixIt folder): ${skipped[*]}"
     [[ ${#no_backup[@]} -eq 0 ]] || error "❌ Not updated without a verified backup: ${no_backup[*]}"
     [[ ${#still_down[@]} -eq 0 ]]  || error "❌ Not running after update and rollback: ${still_down[*]} — see $LOG_FILE"
     if [[ ${#rolled[@]} -gt 0 || ${#still_down[@]} -gt 0 || ${#no_backup[@]} -gt 0 ]]; then
