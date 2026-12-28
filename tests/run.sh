@@ -14,6 +14,8 @@ echo "docker $*" >> "$FAKE_LOG"
 app="${*: -1}"; app="${app#patfixit_}"; var="FAKE_STATE_${app//-/_}"
 case "$*" in
     "compose version"*) exit 0 ;;
+    "compose --help") [[ -z "${FAKE_PULL:-}" ]] || echo "      --progress string  Set type of progress output (auto, tty, plain, json, quiet)" ;;
+    "compose --progress json pull") cat "$FAKE_PULL"; sleep "${FAKE_PULL_SECONDS:-0}"; exit "${FAKE_PULL_RC:-0}" ;;
     "version --format"*) echo "${FAKE_MINAPI:-1.24}" ;;
     "manifest inspect"*) [[ -n "${FAKE_MANIFEST:-}" ]] && cat "$FAKE_MANIFEST" ;;
     "image inspect "[!-]*) [[ -z "${FAKE_NO_IMAGE:-}" ]] || exit 1 ;;
@@ -1006,6 +1008,32 @@ t "looking works while another run changes apps" \
   'require_root() { :; }; need_docker() { :; }; exec 8>> "$LOCK_FILE"; flock 8; main status && main inventory && main list'
 t "no menu entry changes apps without the lock" \
   '! grep -nE "(clear;|run_and_pause|&& \{|^ +)( *)(deploy_many|restore_backup|update_containers|compose_each (restart|stop|up)|remove_app|cleanup_docker *(;;|$)) *" <(sed -n "/^# =* MENUS/,/^# =* HOST & NETWORK/p" "$SCRIPT") | grep -v with_change_lock | grep -v -- --dry-run | grep .'
+
+# How far a download is. The lines are what Docker Compose 5.8.1 really says
+cat > "$TMP/pull.json" <<'JSON'
+{"id":"Image a/b:1","status":"Working","text":"Pulling"}
+{"id":"l1","parent_id":"Image a/b:1","status":"Working","text":"Pulling fs layer","details":"0B"}
+{"id":"l2","parent_id":"Image a/b:1","status":"Working","text":"Pulling fs layer","details":"0B"}
+{"id":"l1","parent_id":"Image a/b:1","status":"Working","text":"Downloading","details":"1MB","current":1048576,"total":6000000,"percent":17}
+{"id":"l1","parent_id":"Image a/b:1","status":"Done","text":"Download complete","details":"0B","percent":100}
+{"id":"l2","parent_id":"Image a/b:1","status":"Working","text":"Downloading","details":"4MB","current":4000000,"total":14000000,"percent":29}
+JSON
+t "a download says how far it is" \
+  'export FAKE_PULL="$TMP/pull.json"; PULL_EVERY=0; out=$(deploy_app it-tools 2>&1) || exit 1
+   grep -q "it-tools: 10 MB downloaded, 1 of 2 parts done" <<< "$out" && ! grep -q "{" <<< "$out"'
+t "a quick download says nothing extra" \
+  'export FAKE_PULL="$TMP/pull.json"; out=$(deploy_app it-tools 2>&1) && ! grep -q "MB downloaded" <<< "$out"'
+t "a download that hangs says so" \
+  'export FAKE_PULL="$TMP/pull.json" FAKE_PULL_SECONDS=4; PULL_EVERY=1; out=$(deploy_app it-tools 2>&1) || exit 1
+   grep -q "nothing new for" <<< "$out"'
+t "a download that fails is still noticed, and the log says why" \
+  'export FAKE_PULL="$TMP/pull$$" FAKE_PULL_RC=1; echo "{\"error\":true,\"message\":\"no such manifest\"}" > "$FAKE_PULL"
+   out=$(deploy_app it-tools 2>&1); grep -q "Could not pull the image" <<< "$out" && grep -q "no such manifest" "$LOG_FILE"'
+t "an update shows its download, and one that fails changes nothing" \
+  'deploy_app it-tools; export FAKE_PULL="$TMP/pull.json"; PULL_EVERY=0
+   out=$(update_containers it-tools 2>&1) || exit 1; grep -q "10 MB downloaded" <<< "$out" || exit 1
+   export FAKE_PULL_RC=1; : > "$FAKE_LOG"; ! update_containers it-tools && ! grep -q "compose up" "$FAKE_LOG"'
+t "an older Compose downloads as before" 'deploy_app it-tools && grep -q "docker compose pull -q" "$FAKE_LOG"'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
