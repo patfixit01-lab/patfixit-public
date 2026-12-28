@@ -48,6 +48,29 @@ Full script log: `~/patfixit/logs/patfixit.log` (under your `PATFIXIT_HOME`). Ne
 
 **Docker daemon not reachable.** `sudo systemctl start docker`, then `sudo ./patfixit.sh diagnose`.
 
+## Two PatFixIt folders on one machine
+
+"… was left alone: the container … belongs to another PatFixIt folder" means that this app was deployed from a different `PATFIXIT_HOME`. The usual cause: the script was started once as root (or by [Fleet](https://github.com/patfixit01-lab/patfixit-fleet)) and once with `sudo` by a normal user. Each has its own data, passwords and list of apps, but container names exist only once per machine.
+
+See which folder each container uses:
+
+```bash
+sudo docker ps -a --filter name=patfixit_ --format '{{.Names}}  {{.Label "com.docker.compose.project.working_dir"}}'
+```
+
+Choose one folder and keep it. If Fleet controls this machine, choose the folder in `/usr/local/lib/patfixit-fleet/engine.json`. Stop any PatFixIt run first, and **copy both folders to a safe place** before you change anything: each may hold data that the other doesn't.
+
+Then, for each app that uses the wrong folder (here with `/root/patfixit` as the one to keep):
+
+```bash
+sudo docker rm -f patfixit_<app>                                     # also its helpers, e.g. patfixit_immich_db. Data in the folders stays
+sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh deploy <app>     # starts it with the data in that folder
+```
+
+From then on, always start the script with `sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh`.
+
+`restore`, and "Restart all", "Stop all" and "Start all" in the menu, don't check this yet. Don't use them until only one folder is left.
+
 ## Disk space
 
 The full stack's images are about 32 GB, so plan for 40 GB+ free. Where the space goes, all read-only:
