@@ -31,7 +31,7 @@ pass=0; fail=0; n=0
 t() {  # t DESCRIPTION SNIPPET  (the snippet's exit code decides)
     local out; n=$((n + 1))
     if out=$(env PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/docker.log" PATFIXIT_HOME="$TMP/home$n" PATFIXIT_IP=192.0.2.10 \
-        PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true SCRIPT="$SCRIPT" TMP="$TMP" \
+        PATFIXIT_STARTUP_WAIT=2 NON_INTERACTIVE=true PATFIXIT_LOCK="$TMP/change.lock" SCRIPT="$SCRIPT" TMP="$TMP" \
         bash -c 'source "$SCRIPT"; ensure_layout; load_config; detect_compose
                  '"$2" 2>&1 < /dev/null); then
         pass=$((pass + 1)); echo "ok   $1"
@@ -972,6 +972,40 @@ t "another folder's app: purge is refused and nothing changes" \
    ! remove_app it-tools purge && [[ -n "$(app_port_of it-tools)" && -d "$DATA/it-tools" ]] && ! grep -qE "compose down|docker rm" "$FAKE_LOG"'
 t "this folder's own app deploys, updates and is removed as before" \
   'deploy_app it-tools && deploy_app it-tools && update_containers it-tools && : > "$FAKE_LOG" && remove_app it-tools && grep -q "compose down" "$FAKE_LOG"'
+
+t "another folder's app: start, stop and restart all leave it alone" \
+  'deploy_app it-tools; deploy_app ntfy; export FAKE_FOREIGN=patfixit_it-tools; ran=""
+   docker() { if [[ "$1" == compose && "$2" != version ]]; then ran+=" $(basename "$PWD")"; echo "$(basename "$PWD") $*" >> "$TMP/each"; else command docker "$@"; fi; }
+   for w in "up -d" stop restart; do : > "$TMP/each"; if compose_each $w; then exit 1; fi; grep -q "^ntfy" "$TMP/each" || exit 1; ! grep -q "^it-tools" "$TMP/each" || exit 1; done'
+t "another folder's app: restore stops before it changes anything" \
+  'deploy_app it-tools; echo x > "$DATA/it-tools/mine"; backup_now || exit 1; export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"
+   f=$(ls "$BACKUP"/patfixit_*.tar.gz | head -n 1)
+   if out=$(restore_backup "$f" 2>&1); then exit 1; fi
+   grep -q "Nothing was changed" <<< "$out" && ! grep -qE "compose (stop|up)" "$FAKE_LOG" && [[ -f "$DATA/it-tools/mine" ]] && ! ls -d "$BASE"/pre-restore_* 2>/dev/null'
+t "uninstall removes only the containers of this folder" \
+  'docker() { case "$*" in "ps -a --filter name=^patfixit_ --format {{.Names}}") printf "patfixit_it-tools\npatfixit_ntfy\n" ;; *) command docker "$@" ;; esac; }
+   export FAKE_FOREIGN=patfixit_it-tools; : > "$FAKE_LOG"; remove_own_containers
+   grep -q "docker rm -f patfixit_ntfy" "$FAKE_LOG" && ! grep -q "rm -f.*it-tools" "$FAKE_LOG"'
+
+# One change at a time on this machine, whichever PATFIXIT_HOME it works in
+t "a second run is refused while one changes apps, and says who holds the lock" \
+  'exec 8>> "$LOCK_FILE"; flock 8; echo "PID 4711 in /root/patfixit" > "$LOCK_FILE"
+   if out=$(with_change_lock touch "$TMP/ran$$" 2>&1); then exit 1; fi
+   grep -q "4711 in /root/patfixit" <<< "$out" && [[ ! -e "$TMP/ran$$" ]]'
+t "the lock is free again after a run, also after one that failed" \
+  '! with_change_lock false && with_change_lock true && flock -n "$LOCK_FILE" true'
+t "a run that holds the lock can go on to its next step" 'inner() { with_change_lock true; }; with_change_lock inner && flock -n "$LOCK_FILE" true'
+t "the exit code of the run is kept" 'with_change_lock bash -c "exit 7"; [[ $? == 7 ]]'
+t "a lock that can not be opened stops the run" 'LOCK_FILE=/proc/nope/x; ! with_change_lock touch "$TMP/ran$$" && [[ ! -e "$TMP/ran$$" ]]'
+t "commands that change apps take the lock" \
+  'require_root() { :; }; setup_host() { :; }; need_docker() { :; }; ask_tty() { :; }; deploy_app ntfy; exec 8>> "$LOCK_FILE"; flock 8; : > "$FAKE_LOG"
+   for c in "deploy ntfy" deploy-all "remove ntfy" "purge ntfy" update "update ntfy" "restore x" migrate-store "migrate-store --cleanup"; do
+       if out=$(main $c 2>&1); then echo "$c went on"; exit 1; fi; grep -q "Another PatFixIt run" <<< "$out" || { echo "$c: $out"; exit 1; }; done
+   ! grep -qE "compose (pull|up|down)" "$FAKE_LOG" && [[ -n "$(app_port_of ntfy)" ]]'
+t "looking works while another run changes apps" \
+  'require_root() { :; }; need_docker() { :; }; exec 8>> "$LOCK_FILE"; flock 8; main status && main inventory && main list'
+t "no menu entry changes apps without the lock" \
+  '! grep -nE "(clear;|run_and_pause|&& \{|^ +)( *)(deploy_many|restore_backup|update_containers|compose_each (restart|stop|up)|remove_app|cleanup_docker *(;;|$)) *" <(sed -n "/^# =* MENUS/,/^# =* HOST & NETWORK/p" "$SCRIPT") | grep -v with_change_lock | grep -v -- --dry-run | grep .'
 
 echo; echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -69,7 +69,11 @@ sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh deploy <app>     # starts it
 
 From then on, always start the script with `sudo env PATFIXIT_HOME=/root/patfixit ./patfixit.sh`.
 
-`restore`, and "Restart all", "Stop all" and "Start all" in the menu, don't check this yet. Don't use them until only one folder is left.
+`restore` refuses to start while an app on this folder's list belongs to another one. Use `remove <app>` to take it off the list; its container goes on running.
+
+## "Another PatFixIt run is changing apps"
+
+Only one run at a time deploys, updates, removes or restores apps on a machine. The message names the process and its folder. It can be Fleet, another terminal, or a menu that is still working. Wait until it has finished and try again. The lock (`/run/patfixit.lock`) is free as soon as that run ends, also when it was killed, so never delete the file.
 
 ## Disk space
 
