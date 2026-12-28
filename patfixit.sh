@@ -1626,7 +1626,7 @@ redeploy_retired() {  # redeploy_retired NAME -> newest image, with the compose 
     local name=$1 dir="$DATA/$1" port
     port=$(app_port_of "$name"); port=${port:-$(saved_port "$name")}
     info "🚀 Redeploying $name (no longer in the catalog, so its settings stay as they are)..."
-    (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1) || warn "⚠️ Could not pull the image for $name — trying a cached copy"
+    pull_images "$name" || warn "⚠️ Could not pull the image for $name — trying a cached copy"
     (cd "$dir" && "${COMPOSE[@]}" up -d >> "$LOG_FILE" 2>&1) || { error "❌ $name failed to start — details in $LOG_FILE"; return 1; }
     record_app "$name" "${port:--}"
     stays_up "$name" || { error "❌ $name started but keeps crashing. Its last log lines:"; show_crash_log "$name"; return 1; }
@@ -1650,6 +1650,43 @@ with_change_lock() {  # with_change_lock CMD... -> one run at a time deploys, up
     CHANGE_LOCKED=false
     exec 7>&-   # a compose that still runs after a kill keeps the lock until it ends
     return "$rc"
+}
+
+PULL_EVERY=10   # seconds between two lines about a download
+
+pull_images() (  # pull_images NAME -> downloads the images of the app, and says how far it is
+    cd "$DATA/$1" || exit 1
+    if [[ "${COMPOSE[0]}" == docker ]] && grep -q 'json' <<< "$(docker compose --help 2>/dev/null)"; then
+        "${COMPOSE[@]}" --progress json pull 2>&1 | pull_progress "$1"
+        exit "${PIPESTATUS[0]}"
+    fi
+    "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1
+)
+
+pull_progress() {  # pull_progress NAME < what 'docker compose --progress json pull' says
+    local line part="" id key bytes done_ rc last=$SECONDS heard=$SECONDS
+    local -A got=() size_of=() over=()
+    while true; do
+        IFS= read -r -t "$(( PULL_EVERY > 0 ? PULL_EVERY : 1 ))" line; rc=$?
+        if (( rc > 128 )); then part+=$line; line=""   # nothing new for a while, maybe half a line
+        elif (( rc != 0 )) && [[ -z "$part$line" ]]; then break
+        else line=$part$line; part=""; heard=$SECONDS; fi
+        id=""; [[ "$line" =~ \"id\":\"([^\"]+)\" ]] && id=${BASH_REMATCH[1]}
+        case "$line" in
+            *'"error":true'*|*'"status":"Error"'*|*'"text":"Pulled"'*) printf '%s\n' "$line" >> "$LOG_FILE" ;;
+            *'"text":"Pulling fs layer"'*) size_of[$id]=${size_of[$id]:-0} ;;
+            *'"text":"Downloading"'*)
+                [[ "$line" =~ \"current\":([0-9]+) ]] && got[$id]=${BASH_REMATCH[1]}
+                [[ "$line" =~ \"total\":([0-9]+) ]] && size_of[$id]=${BASH_REMATCH[1]} ;;
+            *'"text":"Download complete"'*|*'"text":"Pull complete"'*) got[$id]=${size_of[$id]:-0}; over[$id]=1 ;;
+        esac
+        (( SECONDS - last >= PULL_EVERY && ${#size_of[@]} > 0 )) || continue
+        last=$SECONDS; bytes=0; done_=0
+        for key in "${!size_of[@]}"; do bytes=$((bytes + ${got[$key]:-0})); done_=$((done_ + ${over[$key]:-0})); done
+        line="⬇️ $1: $((bytes / 1000000)) MB downloaded, $done_ of ${#size_of[@]} parts done"
+        (( SECONDS - heard < PULL_EVERY || rc <= 128 )) || line+=" (nothing new for $((SECONDS - heard)) seconds)"
+        info "$line"
+    done
 }
 
 made_elsewhere() {  # made_elsewhere CONTAINER -> its app folder when another PATFIXIT_HOME made it; 1 if not
@@ -1697,7 +1734,7 @@ deploy_app() {
     write_compose "$name" "$bind" "$port" "$dir" || { error "❌ Could not write $file"; return 1; }
 
     info "🚀 Deploying $name..."
-    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+    if ! pull_images "$name"; then
         warn "⚠️ Could not pull the image for $name — trying a cached copy"
     fi
     if [[ "$guarded" == true ]] && images_changed "$file" "${saved[@]}" && ! ensure_backup "$name"; then
@@ -1901,7 +1938,7 @@ update_app() {  # update_app NAME -> 0 updated or already current, 1 failed and 
     done
     cp -p "$file" "$file.previous" || return 3
     apply_pin "$name" "$file" || { mv "$file.previous" "$file"; return 3; }
-    if ! (cd "$dir" && "${COMPOSE[@]}" pull -q >> "$LOG_FILE" 2>&1); then
+    if ! pull_images "$name"; then
         mv "$file.previous" "$file"
         warn "⚠️ $name: could not pull new images — left as it was${APP_PINS[$name]:+ (does version ${APP_PINS[$name]} exist?)}"; return 3
     fi
